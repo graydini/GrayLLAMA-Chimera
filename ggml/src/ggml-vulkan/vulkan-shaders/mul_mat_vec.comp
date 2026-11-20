@@ -68,12 +68,30 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 
         const vec4 b = load_b(j, iybs, iqs, lastiter, OOB_y, OOB_z, OOB_w);
 #endif
+
+#if defined(DATA_A_PQ2_0)
+        // The 2-bit codes are 0..3 and the dequantizer turns them into c-1.
+        // dot(b, c-1) == dot(b, c) - sum(b), and sum(b) does not depend on the row,
+        // so it is cheaper to fold the -1 into one correction per (j, i) instead of
+        // subtracting 1.0 from every dequantized weight of every row.
+        const float bsum = (bv0.x + bv0.y + bv0.z + bv0.w) + (bv1.x + bv1.y + bv1.z + bv1.w);
+#endif
         uint ibi = first_row*p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
             ibi += p.ncols;
 
 #if K_PER_ITER == 8
+#if defined(DATA_A_PQ2_0)
+            const uint bits0 = uint(data_a[a_offset + ib].qs[iqs / 4u]);
+            const uint bits1 = uint(data_a[a_offset + ib].qs[iqs / 4u + 1u]);
+            const vec4 c0 = vec4(bits0 & 3u, (bits0 >> 2u) & 3u, (bits0 >> 4u) & 3u, bits0 >> 6u);
+            const vec4 c1 = vec4(bits1 & 3u, (bits1 >> 2u) & 3u, (bits1 >> 4u) & 3u, bits1 >> 6u);
+
+            const FLOAT_TYPE rowtmp = dot(c0, bv0) + dot(c1, bv1) - bsum;
+
+            temp[j][n] += rowtmp * float(data_a[a_offset + ib].d);
+#else
             vec4 v = dequantize4(ib, iqs, a_offset);
             vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
 
@@ -91,6 +109,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
                 rowtmp *= dm.x;
 
             temp[j][n] += rowtmp;
+#endif
 #else
             if (!OOB_w) {
                 const vec4 v = dequantize4(ib, iqs, a_offset);

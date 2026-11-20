@@ -1,0 +1,87 @@
+#version 450
+
+// Out-of-place orthonormal Walsh-Hadamard transform for wide rotations (1024-4096).
+// The 64-512 kernel in fwht.comp keeps four rows per workgroup in registers, which at
+// these widths would need N/block_size live values per thread and 4*N floats of shared
+// memory. Here one workgroup handles one row: each thread holds N/BLOCK_SIZE values,
+// the strided ones are combined in registers, and only the BLOCK_SIZE-wide stages go
+// through shared memory.
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint N = 4096;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rows;
+    uint src_offset;
+    uint dst_offset;
+    float scale;
+};
+
+layout(binding = 0, std430) readonly buffer A { float data_a[]; };
+layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+
+const uint EL_W = N / BLOCK_SIZE;
+
+shared float shmem[N];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+
+    if (row >= n_rows) {
+        return;
+    }
+
+    const uint row_offset = row * N;
+
+    float reg[EL_W];
+
+    // element tid of every BLOCK_SIZE-wide chunk stays in this thread
+    [[unroll]]
+    for (uint i = 0; i < EL_W; ++i) {
+        reg[i] = data_a[src_offset + row_offset + i * BLOCK_SIZE + tid] * scale;
+    }
+
+    // stages below BLOCK_SIZE pair threads that hold neighbouring chunks
+    [[unroll]]
+    for (uint h = 1; h < BLOCK_SIZE; h <<= 1) {
+        [[unroll]]
+        for (uint i = 0; i < EL_W; ++i) {
+            shmem[i * BLOCK_SIZE + tid] = reg[i];
+        }
+        barrier();
+        [[unroll]]
+        for (uint i = 0; i < EL_W; ++i) {
+            const float val = reg[i];
+            const float other = shmem[i * BLOCK_SIZE + (tid ^ h)];
+            reg[i] = (tid & h) == 0 ? val + other : other - val;
+        }
+        barrier();
+    }
+
+    // strides of at least BLOCK_SIZE stay within one thread's registers
+    [[unroll]]
+    for (uint h = BLOCK_SIZE; h < N; h <<= 1) {
+        const uint step = h / BLOCK_SIZE;
+        [[unroll]]
+        for (uint j = 0; j < EL_W; j += 2 * step) {
+            [[unroll]]
+            for (uint k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k] = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+
+    [[unroll]]
+    for (uint i = 0; i < EL_W; ++i) {
+        data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+    }
+}

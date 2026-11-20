@@ -2990,7 +2990,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.kvarn.swa_value_bits = 0;
     result.kv_tail_tokens = "0";
     result.kv_tail_type   = GGML_TYPE_F16;
-    result.n_outputs_max = params.n_parallel;
+    // the draft context inherits the target sequence ids, which include the /decision
+    // branches above the slots, and a context reserves one output row per sequence
+    const int32_t n_dec_seq = std::max(0, params.n_seq_decision);
+    result.n_outputs_max = params.n_parallel + n_dec_seq;
     result.n_outputs_max_per_seq = 1;
 
     if (params_spec.n_ubatch > 0) {
@@ -3016,7 +3019,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.n_ubatch = (int32_t) std::max<int64_t>(128,
                     std::min<int64_t>(INT32_MAX, (int64_t) params.n_parallel * per_seq));
         }
-        result.n_outputs_max = params.n_parallel * per_seq;
+        result.n_outputs_max = params.n_parallel * per_seq + n_dec_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
         }

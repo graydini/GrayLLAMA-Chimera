@@ -1,0 +1,27 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_pq2_0 data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    // eight 128-wide blocks per workgroup, four values per thread
+    const uint ib = gl_WorkGroupID.x * 8u + gl_LocalInvocationID.x / 32u;
+    if (ib >= p.nel / 128u) {
+        return;
+    }
+
+    const uint il = gl_LocalInvocationID.x % 32u;
+    const uint b_idx = gl_WorkGroupID.x * 1024u + 128u * (gl_LocalInvocationID.x / 32u) + 4u * il;
+
+    const uint bits = uint(data_a[ib].qs[il]);
+    const float d = float(data_a[ib].d);
+
+    data_b[b_idx    ] = D_TYPE(d * (float(bits & 3u) - 1.0f));
+    data_b[b_idx + 1] = D_TYPE(d * (float((bits >> 2u) & 3u) - 1.0f));
+    data_b[b_idx + 2] = D_TYPE(d * (float((bits >> 4u) & 3u) - 1.0f));
+    data_b[b_idx + 3] = D_TYPE(d * (float(bits >> 6u) - 1.0f));
+}

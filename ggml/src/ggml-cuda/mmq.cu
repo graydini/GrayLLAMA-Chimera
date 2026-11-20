@@ -440,9 +440,14 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             mmq_supported = turing_mma_available(cc);
             break;
 #endif
+        case GGML_TYPE_PQ2_0:
+            // The ternary tiles are tuned and instantiated for Ampere and newer only.
+            // Without a config for the current arch the tile selector has no J to use
+            // and the caller asserts, so older archs have to stay on the mat-vec path.
+            mmq_supported = ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+            break;
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
-        case GGML_TYPE_PQ2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:

@@ -379,7 +379,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HYPER_CONNECTION_FIXED_IDENTITY,      false);
         std::vector<uint32_t> recurrent;
         for (uint32_t il = 0; il < n_layer; ++il) {
-            recurrent.push_back(il % 2 == 0);
+            recurrent.push_back((!mtp || il + 1 < n_layer) && il % 2 == 0);
         }
         ms.add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, recurrent);
     }

@@ -12,7 +12,8 @@ This repository is a fork of [Anbeeld/beellama.cpp](https://github.com/Anbeeld/b
 [BeeLlama features](#beellama-features-from-anbeeld) is Anbeeld's work and unchanged here; the merge this fork
 contributes is listed under [What this fork adds](#what-this-fork-adds) — a GPU-resident MoE expert cache, Qwen
 prefill routing hooks, single-pass constrained decisions over text and images, the Maple architecture, and native
-low-bit backend kernels (Vulkan PQ2_0 ternary, pre-dp4a CUDA dequant mat-vec, token-batched K-quant CPU dots).
+low-bit backend kernels (Vulkan PQ2_0 ternary, pre-dp4a CUDA dequant mat-vec, Pascal PTQ1_0 ternary
+decode, token-batched K-quant CPU dots).
 
 ## BeeLlama features (from Anbeeld)
 
@@ -38,6 +39,7 @@ For the full feature and public-repo comparison, read [docs/beellama-features.md
 - **Native PQ2_0 ternary kernels on Vulkan**: dequant and mat-vec for the 128-wide 2-bit ternary block, deliberately kept off the mmq type list, whose layout has no PQ2_0 (adding it produced wrong results). Without them every Bonsai 2 ternary matmul fell back to the CPU. On a Radeon MI25 the 9B went from PP 1.5 / TG 1.2 t/s to PP 209 / TG 23 t/s. The gfx900 pass then replaced the dense 4096x4096 f32 rotations of the wide FWHT layers with dedicated kernels (`fwht_large.comp`, n = 1024/2048/4096), folded ternary `-1` into a per-column `bsum`, and moved PQ2_0 workgroups to 8 rows: `llama-bench` tg128 47.3 → 50.2 t/s, MTP 48.3 → 56.4 t/s, greedy output byte-identical to the CPU backend.
 - **PQ2_0 on CUDA below Ampere**: the PQ2_0 mmq configs and instances are compiled only for Ampere and newer, so the type is gated on the compiled arch and pre-Ampere cards serve it from the dequant mat-vec path instead of asserting with no tile selected.
 - **Dequant mat-vec on pre-dp4a NVIDIA**: the dequant-then-mat-vec path is enabled for Q4_K/Q5_K/Q6_K on cards without dp4a (Maxwell and older), with a four-row block width that amortizes one dequant over four rows (~1.34x over one row on a GTX 750 Ti; eight rows regressed). `GGML_CUDA_DQ_ROWS` still overrides both.
+- **PTQ1_0 ternary on pre-Ampere CUDA**: the 128-wide ternary type was gated behind `turing_mma_available()` for prefill and had no fast mat-vec, so Bonsai 2 27B decoded at 6.5 t/s on a GTX 1070: each thread read its `block_q8_1` activations as 32 scattered 4-byte loads out of 36-byte blocks, and the trit decode was repeated per output column. The activation layout is now written planar-transposed and a dedicated small-batch kernel consumes it, with `PTQ1_0` rows added to the Pascal DP4A mmq table so prefill stays on the tile path. The same 520-token prompt went pp 70.5 → 116.4 t/s and tg 6.5 → 14.4 t/s.
 - **Token-batched K-quant dots**: q3_K, q4_K, q5_K, q6_K and iq4_xs dots share the weight-side decode across token groups of four or more, which is what routed MoE prefill produces (`tokens * top_k / experts` rows rarely reached the old eight-row batched path). Other architectures keep the plain loop, and the fallback is guarded so MSVC x86 builds link.
 - **MTP draft context for decisions**: the draft context inherits the target's sequence ids, which include the branches `--decision-seqs` reserves, so it is sized for them; speculative decoding and parallel decisions share one server.
 
@@ -46,7 +48,9 @@ The first four of these are merged from [GenerelSchwerz/llama.cpp](https://githu
 [graydini/llama.cpp](https://github.com/graydini/llama.cpp) (`multimodal-decision`), and
 [stamsam/llama.cpp](https://github.com/stamsam/llama.cpp); the Vulkan row-tile fix was written here to make the
 expert cache dispatch correctly, and so was the backend kernel work (PQ2_0 on Vulkan and CUDA, the pre-dp4a dequant
-mat-vec, and the token-batched K-quant dots). Feature documentation for all of them is in the
+mat-vec, the Pascal PTQ1_0 decode (its activation layout and small-batch kernel ported from
+[PrismML-Eng/llama.cpp#218](https://github.com/PrismML-Eng/llama.cpp/pull/218)), and the
+token-batched K-quant dots). Feature documentation for all of them is in the
 [Merged feature usage](#merged-feature-usage) section below and in [docs/beellama-args.md](docs/beellama-args.md).
 
 ## KV Cache Quantization

@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "mmvq-ptq1_0.cuh"
 #include <cstdint>
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -50,7 +51,7 @@ static __device__ __forceinline__ float nvfp4_native_scale_error(
 #endif // CUDART_VERSION >= 12080
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 
-template <bool scaled = false, bool paired = false>
+template <bool scaled = false, bool paired = false, bool pt = false>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const float * x_ptr, void * vy_ptr,
@@ -98,6 +99,25 @@ static __global__ void quantize_q8_1(
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    if constexpr (pt) {
+        // planar-transposed layout consumed by the PTQ1_0 mat-vec path, see mmvq-ptq1_0.cuh;
+        // same quantization and the same bytes per row as block_q8_1
+        const int64_t row_cont = ((int64_t) i3*ne2.z + i2) * ne1 + i1;
+        char * ycol = (char *) vy + row_cont * (ne0 * 9 / 8);
+        const int64_t nblk = ne0 / QK_PTQ1_0;
+        const int64_t kb   = i0 / QK_PTQ1_0;
+        const int     e    = i0 % QK_PTQ1_0;
+        ycol[((e / 16)*nblk + kb) * 16 + (e % 16)] = q;
+
+        if (iqs > 0) {
+            return;
+        }
+
+        half2 * ds = (half2 *) (ycol + 8*nblk*16) + kb*4 + e / QK8_1;
+        *ds = make_half2(d, sum);
+        return;
+    }
 
     y[ib].qs[iqs] = q;
 
@@ -585,6 +605,11 @@ void quantize_row_q8_1_cuda(
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    if (ptq1_0_pt_enabled() && type_src0 == GGML_TYPE_PTQ1_0) {
+        GGML_ASSERT(ne0 % QK_PTQ1_0 == 0);
+        ggml_cuda_kernel_launch(quantize_q8_1<false, false, true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, (const float *) nullptr, (const float *) nullptr);
+        return;
+    }
     ggml_cuda_kernel_launch(quantize_q8_1<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv, (const float *) nullptr, (const float *) nullptr);
     GGML_UNUSED(type_src0);
 }

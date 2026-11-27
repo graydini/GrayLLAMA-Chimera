@@ -844,6 +844,12 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
+    // inkling2: the distance from each query to each K/V cell, I32 [n_kv, n_tokens]; null for other archs
+    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_tokens]
+    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_tokens]
+    uint32_t      rel_extent       = 0;
+    uint32_t      rel_extent_swa   = 0;
+
     const llama_cparams cparams;
 
     const llama_memory_hybrid_iswa_context * mctx;
@@ -1487,7 +1493,24 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kq_mask_override = nullptr) const;
+
+    // hybrid-iswa models build their own kq_b: forward to the ISWA attention of the input
+    ggml_tensor * build_attn(
+            llm_graph_input_mem_hybrid_iswa * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_b,
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
+                  float   kq_scale,
+                    int   il,
+            ggml_tensor * kq_mask_override = nullptr) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 
@@ -1570,6 +1593,8 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
+    // the same inputs plus the per-cell relative-position distances of the full-attention and SWA layers
+    llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa_rel(uint32_t extent, uint32_t extent_swa) const;
 
     //
     // pooling

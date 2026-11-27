@@ -1694,6 +1694,14 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     inp_attn->mctx = mctx->get_attn();
     inp_attn->set_input(ubatch);
 
+    if (self_rel_pos && self_rel_pos->buffer) {
+        mctx->get_attn()->get_base()->set_input_relative_pos(self_rel_pos, ubatch, rel_extent);
+    }
+
+    if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
+        mctx->get_attn()->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, rel_extent_swa);
+    }
+
     inp_rs->set_history();
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
@@ -1769,6 +1777,16 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
     res &= reuse_tail(attn_ctx->get_base(), false);
     res &= reuse_tail(attn_ctx->get_swa(), true);
+
+    if (self_rel_pos) {
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    }
+
+    if (self_rel_pos_swa) {
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+        res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -4648,7 +4666,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * kq_mask_override) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
@@ -4777,7 +4796,7 @@ ggml_tensor * llm_graph_context::build_attn(
         }
     }
 
-    const auto & kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+    const auto & kq_mask = kq_mask_override ? kq_mask_override : (is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask());
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : use_kvarn ?
@@ -4999,6 +5018,23 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     return cur;
+}
+
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_mem_hybrid_iswa * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * wo_s,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_mla,
+            float     kq_scale,
+            int       il,
+        ggml_tensor * kq_mask_override) const {
+    return build_attn(inp->get_attn(), wo, wo_b, wo_s, q_cur, k_cur, v_cur, kq_b, sinks, v_mla, kq_scale, il, kq_mask_override);
 }
 
 llm_graph_input_attn_cross * llm_graph_context::build_attn_inp_cross() const {
@@ -5482,6 +5518,25 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
     return (llm_graph_input_mem_hybrid_iswa *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa_rel(uint32_t extent, uint32_t extent_swa) const {
+    auto * inp = build_inp_mem_hybrid_iswa();
+
+    const auto * attn_ctx = inp->mctx->get_attn();
+
+    inp->rel_extent     = extent;
+    inp->rel_extent_swa = extent_swa;
+
+    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    ggml_set_input(inp->self_rel_pos);
+    ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+
+    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+    ggml_set_input(inp->self_rel_pos_swa);
+    ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+
+    return inp;
 }
 
 void llm_graph_context::build_dense_out(

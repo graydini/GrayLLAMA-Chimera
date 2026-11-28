@@ -1873,14 +1873,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return {dev, &pimpl->gpu_buft_list.at(dev)};
     };
 
-    // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
-
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+
+    // assign the input layer
+    // Upstream always keeps the input layer on the CPU on the assumption that the token
+    // embedding table is cheap to read. That breaks for a big vocabulary with a small quant
+    // type: a 248k x 4096 token_embd at 2.13 bpw is ~258 MiB, and it is read once per token, so
+    // leaving it on the CPU turns every decode step into a host->device transfer of the table
+    // through a host-mapped buffer. On gfx8 with a down-trained PCIe link that host traffic
+    // dominated decode. Keep the table on the same device as the first repeating layer when the
+    // model is fully offloaded; with partial offload the first layer still runs on the CPU and
+    // needs the host copy for its input.
+    if (act_gpu_layers >= n_layer_all + 1 && !devices.empty()) {
+        pimpl->dev_input = pimpl->dev_layer.front();
+    } else {
+        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
     }
 
     // assign the output layer

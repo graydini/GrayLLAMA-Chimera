@@ -69,7 +69,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const vec4 b = load_b(j, iybs, iqs, lastiter, OOB_y, OOB_z, OOB_w);
 #endif
 
-#if defined(DATA_A_PQ2_0)
+#if defined(DATA_A_PQ2_0) || defined(DATA_A_PTQ1_0)
         // The 2-bit codes are 0..3 and the dequantizer turns them into c-1.
         // dot(b, c-1) == dot(b, c) - sum(b), and sum(b) does not depend on the row,
         // so it is cheaper to fold the -1 into one correction per (j, i) instead of
@@ -82,7 +82,21 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
 #if K_PER_ITER == 8
-#if defined(DATA_A_PQ2_0)
+#if defined(DATA_A_PTQ1_0)
+            // Same -1 folding as PQ2_0: digits are 0..2 and dequant is (digit-1)*d.
+            const vec4 f0 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 1u)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 2u)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 3u)));
+            const vec4 f1 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 4u)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 5u)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 6u)),
+                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 7u)));
+
+            const FLOAT_TYPE rowtmp = dot(f0, bv0) + dot(f1, bv1) - bsum;
+
+            temp[j][n] += rowtmp * float(data_a[a_offset + ib].d);
+#elif defined(DATA_A_PQ2_0)
             const uint bits0 = uint(data_a[a_offset + ib].qs[iqs / 4u]);
             const uint bits1 = uint(data_a[a_offset + ib].qs[iqs / 4u + 1u]);
             const vec4 c0 = vec4(bits0 & 3u, (bits0 >> 2u) & 3u, (bits0 >> 4u) & 3u, bits0 >> 6u);

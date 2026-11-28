@@ -1,0 +1,128 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// PTQ1_0 packs 120 values in qs as a 16-byte chunk then an 8-byte chunk, five base-3
+// trits per byte, and the last 8 values in two high bytes at four trits each.
+//
+// Two things make this kernel work at much more than a byte per weight:
+//  * one byte feeds the five weights it encodes, so each byte is loaded once instead of
+//    being gathered five times out of its trit planes;
+//  * the activation chunk for a block is loaded once and reused across every row in the
+//    workgroup, and the per-row accumulators are statically indexed so they stay in
+//    registers. A dynamic row index would put the accumulator in scratch memory and turn
+//    every weight into a scratch load plus store.
+//
+// The digits are a pure function of (byte, plane) with only 5*256 of them, so they are
+// expanded once per workgroup into shared memory, already centred on zero: the ternary
+// dequant is (digit - 1) * d, and d can be applied once per block at the end.
+shared float ptq1_lut[5u * 256u];
+
+void init_ptq1_lut() {
+    const uint nlin = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+    const uint lin  = gl_LocalInvocationID.x + gl_LocalInvocationID.y * gl_WorkGroupSize.x;
+    for (uint k = lin; k < 5u * 256u; k += nlin) {
+        ptq1_lut[k] = float(ptq1_0_trit(k & 255u, k >> 8u)) - 1.0f;
+    }
+    barrier();
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    // Linear across the whole workgroup: the y dimension is part of the K split, and
+    // reduce_result sums every subgroup, so ignoring y would duplicate each partial.
+    const uint tid = gl_LocalInvocationID.x + gl_LocalInvocationID.y * gl_WorkGroupSize.x;
+    const uint blocks_per_wg = (gl_WorkGroupSize.x * gl_WorkGroupSize.y) / 8u;
+    const uint byte_start = tid % 8u;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    [[unroll]] for (uint jcol = 0; jcol < NUM_COLS; ++jcol) {
+        const uint b_base = jcol * p.batch_stride_b;
+
+        for (uint i = tid / 8u; i < num_blocks_per_row; i += blocks_per_wg) {
+            FLOAT_TYPE acc[NUM_ROWS];
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                acc[r] = FLOAT_TYPE(0);
+            }
+
+            // first qs chunk: 16 bytes, 5 trits each, 80 values
+            [[unroll]] for (uint m = byte_start; m < 16u; m += 8u) {
+                [[unroll]] for (uint t = 0; t < 5u; ++t) {
+                    const uint b_idx = b_base + b_offset + i * QUANT_K + t * 16u + m;
+                    const FLOAT_TYPE bval = FLOAT_TYPE(data_b[b_idx]);
+                    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                        if (r < num_rows) {
+                            const uint q_byte = uint(data_a[a_offset + (first_row + r) * num_blocks_per_row + i].qs[m]);
+                            acc[r] += ptq1_lut[t * 256u + q_byte] * bval;
+                        }
+                    }
+                }
+            }
+
+            // second qs chunk: 8 bytes, 5 trits each, 40 values
+            [[unroll]] for (uint m = byte_start; m < 8u; m += 8u) {
+                [[unroll]] for (uint t = 0; t < 5u; ++t) {
+                    const uint b_idx = b_base + b_offset + i * QUANT_K + 80u + t * 8u + m;
+                    const FLOAT_TYPE bval = FLOAT_TYPE(data_b[b_idx]);
+                    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                        if (r < num_rows) {
+                            const uint q_byte = uint(data_a[a_offset + (first_row + r) * num_blocks_per_row + i].qs[16u + m]);
+                            acc[r] += ptq1_lut[t * 256u + q_byte] * bval;
+                        }
+                    }
+                }
+            }
+
+            // high bytes: 2 bytes, 4 trits each, 8 values
+            [[unroll]] for (uint h = byte_start; h < 2u; h += 8u) {
+                [[unroll]] for (uint t = 0; t < 4u; ++t) {
+                    const uint b_idx = b_base + b_offset + i * QUANT_K + 120u + t * 2u + h;
+                    const FLOAT_TYPE bval = FLOAT_TYPE(data_b[b_idx]);
+                    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                        if (r < num_rows) {
+                            const uint q_byte = uint(data_a[a_offset + (first_row + r) * num_blocks_per_row + i].qs[24u + h]);
+                            acc[r] += ptq1_lut[t * 256u + q_byte] * bval;
+                        }
+                    }
+                }
+            }
+
+            // one scale covers the whole block
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                if (r < num_rows) {
+                    temp[jcol][r] += float(data_a[a_offset + (first_row + r) * num_blocks_per_row + i].d) * acc[r];
+                }
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    init_ptq1_lut();
+
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}

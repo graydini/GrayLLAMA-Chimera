@@ -353,6 +353,61 @@ struct block_pq2_0_packed16
 #define DATA_A_QUANT_LEGACY
 #endif
 
+// PTQ1_0: ternary, group 128, base-3 trits five per byte. The 24 bytes of qs carry
+// 120 values as trit planes over a 16-byte chunk and then an 8-byte chunk, and the
+// 2 high bytes carry the last 8 values as four trit planes. qh is flattened into qs
+// here because the two are contiguous in the file and a flat view avoids ever passing
+// a float16-bearing struct by value (which the shader language forbids).
+// One fp16 scale covers all 128 weights.
+#define QUANT_K_PTQ1_0 128
+#define QUANT_R_PTQ1_0 1
+
+struct block_ptq1_0
+{
+    uint8_t qs[26];  // 24 trit bytes, then the 2 high-trit bytes
+    float16_t d;     // scale: last in the file layout, not first
+};
+
+struct block_ptq1_0_packed16
+{
+    uint16_t qs[13];
+    float16_t d;
+};
+
+// byte of the flat qs/qh view that holds the ternary digit at position t (0..127)
+uint ptq1_0_byteidx(const uint t) {
+    if (t < 80u)  { return t % 16u; }                  // 16-byte chunk, trit planes
+    if (t < 120u) { return 16u + (t - 80u) % 8u; }     // 8-byte chunk, trit planes
+    return 24u + (t - 120u) % 2u;                       // high part, 4 trits per byte
+}
+
+// which trit plane (base-3 digit position) the byte at t belongs to
+uint ptq1_0_plane(const uint t) {
+    if (t < 80u)  { return t / 16u; }
+    if (t < 120u) { return (t - 80u) / 8u; }
+    return (t - 120u) / 2u;
+}
+
+// The uint8 wrap in the multiply is part of the base-3 extraction, not an accident:
+// the CPU reference is (uint8_t)(byte * 3^n) then ((uint16_t)q * 3) >> 8.
+uint ptq1_0_trit(const uint v, const uint n) {
+    const uint pow3[5] = {1u, 3u, 9u, 27u, 81u};
+    return (((v * pow3[n]) & 0xFFu) * 3u) >> 8u;
+}
+
+// blk is a block expression (buffer element), not a value: the macro keeps the read
+// inside the buffer so no struct copy is needed.
+#define PTQ1_0_DIGIT(blk, t) ptq1_0_trit(uint((blk).qs[ptq1_0_byteidx(t)]), ptq1_0_plane(t))
+
+#if defined(DATA_A_PTQ1_0)
+#define QUANT_K QUANT_K_PTQ1_0
+#define QUANT_R QUANT_R_PTQ1_0
+#define QUANT_AUXF 1
+#define A_TYPE block_ptq1_0
+#define A_TYPE_PACKED16 block_ptq1_0_packed16
+#define DATA_A_QUANT_LEGACY
+#endif
+
 #define QUANT_K_Q8_1 32
 #define QUANT_R_Q8_1 1
 

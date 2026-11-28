@@ -118,51 +118,88 @@ void main() {
 
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
-    for (uint t = 0; t < n_tokens; t++) {
-        const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const uint k_off = q_off;
-        const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
-        const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
-        const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
+    // The per-token step is a serial chain of two dependent subgroup reductions.
+    // With s' = g*s + k*delta, attn = q.s' = (q*g).s + delta*(q.k), so kv, (q*g).s and
+    // (q.k) all read the *old* state and are independent: the reductions issue together
+    // and delta/attn only need a multiply-add after them. The q/k loads for token t+1 are
+    // issued before the compute of token t so their latency hides under the reductions.
+    uint q_off = iq3 * sq3 + iq1 * sq1;
+    uint v_off = seq_id * sv3 + head_id * sv1;
+    uint gb_off = seq_id * sb3 + head_id * sb1;
 
-        FLOAT_TYPE k_reg[ROWS_PER_LANE];
-        FLOAT_TYPE q_reg[ROWS_PER_LANE];
+    FLOAT_TYPE k_cur[ROWS_PER_LANE];
+    FLOAT_TYPE q_cur[ROWS_PER_LANE];
+    FLOAT_TYPE g_cur[ROWS_PER_LANE];
+    FLOAT_TYPE v_cur = FLOAT_TYPE(data_v[v_off + col]);
+    FLOAT_TYPE beta_cur = FLOAT_TYPE(data_beta[gb_off]);
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+        const uint i = r * LANES_PER_COLUMN + lane;
+        k_cur[r] = FLOAT_TYPE(data_k[q_off + i]);
+        q_cur[r] = FLOAT_TYPE(data_q[q_off + i]);
+    }
+    if (KDA == 0) {
+        const FLOAT_TYPE g0 = FLOAT_TYPE(data_g[gb_off]);
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) { g_cur[r] = g0; }
+    } else {
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            g_cur[r] = FLOAT_TYPE(data_g[gb_off * S_V + r * LANES_PER_COLUMN + lane]);
+        }
+    }
+
+    for (uint t = 0; t < n_tokens; t++) {
+        // Prefetch token t+1 (clamped on the last iteration so no out-of-range reads).
+        const uint tn = min(t + 1u, n_tokens - 1u);
+        const uint q_off_n  = iq3 * sq3 + tn * sq2 + iq1 * sq1;
+        const uint v_off_n  = seq_id * sv3 + tn * sv2 + head_id * sv1;
+        const uint gb_off_n = seq_id * sb3 + tn * sb2 + head_id * sb1;
+
+        FLOAT_TYPE k_nxt[ROWS_PER_LANE];
+        FLOAT_TYPE q_nxt[ROWS_PER_LANE];
+        FLOAT_TYPE g_nxt[ROWS_PER_LANE];
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             const uint i = r * LANES_PER_COLUMN + lane;
-            k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
-            q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
+            k_nxt[r] = FLOAT_TYPE(data_k[q_off_n + i]);
+            q_nxt[r] = FLOAT_TYPE(data_q[q_off_n + i]);
         }
+        if (KDA == 0) {
+            const FLOAT_TYPE g1 = FLOAT_TYPE(data_g[gb_off_n]);
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) { g_nxt[r] = g1; }
+        } else {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                g_nxt[r] = FLOAT_TYPE(data_g[gb_off_n * S_V + r * LANES_PER_COLUMN + lane]);
+            }
+        }
+        const FLOAT_TYPE v_nxt    = FLOAT_TYPE(data_v[v_off_n + col]);
+        const FLOAT_TYPE beta_nxt = FLOAT_TYPE(data_beta[gb_off_n]);
 
         FLOAT_TYPE g_exp[ROWS_PER_LANE];
         if (KDA == 0) {
-            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                g_exp[r] = g_val;
-            }
+            const FLOAT_TYPE ge = exp(g_cur[0]);
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) { g_exp[r] = ge; }
         } else {
-            const uint g_base = gb_off * S_V;
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                const uint i = r * LANES_PER_COLUMN + lane;
-                g_exp[r] = exp(FLOAT_TYPE(data_g[g_base + i]));
-            }
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) { g_exp[r] = exp(g_cur[r]); }
         }
 
-        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
-
+        FLOAT_TYPE gs_shard[ROWS_PER_LANE];
         FLOAT_TYPE kv_shard = 0.0;
+        FLOAT_TYPE b_shard  = 0.0;
+        FLOAT_TYPE a_shard  = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+            gs_shard[r] = g_exp[r] * s_shard[r];
+            kv_shard += gs_shard[r] * k_cur[r];
+            b_shard  += gs_shard[r] * q_cur[r];
+            a_shard  += k_cur[r] * q_cur[r];
         }
-        FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+        const FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+        const FLOAT_TYPE qs_col = reduce_partial(b_shard);
+        const FLOAT_TYPE qk_col = reduce_partial(a_shard);
 
-        FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+        const FLOAT_TYPE delta_col = (v_cur - kv_col) * beta_cur;
+        const FLOAT_TYPE attn_col  = qs_col + delta_col * qk_col;
 
-        FLOAT_TYPE attn_partial = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
-            attn_partial += s_shard[r] * q_reg[r];
+            s_shard[r] = gs_shard[r] + k_cur[r] * delta_col;
         }
-        FLOAT_TYPE attn_col = reduce_partial(attn_partial);
 
         if (lane == 0) {
             data_dst[attn_off + col] = attn_col * scale;
@@ -179,6 +216,14 @@ void main() {
                 }
             }
         }
+
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            k_cur[r] = k_nxt[r];
+            q_cur[r] = q_nxt[r];
+            g_cur[r] = g_nxt[r];
+        }
+        v_cur = v_nxt;
+        beta_cur = beta_nxt;
     }
 
     if (K == 1u) {

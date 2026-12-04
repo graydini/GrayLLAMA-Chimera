@@ -169,3 +169,6 @@ AGENTS.local.md
 /artifacts/
 /release-packages/*/
 /servers
+
+# Local run logs
+/logs/

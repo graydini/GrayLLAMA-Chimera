@@ -368,6 +368,22 @@ for the request shape, schema types, and the image (`contexts` + `images`) path.
 `graydini/llama.cpp@multimodal-decision`; the multimodal path uses the same
 `mtmd` projector as `/v1/chat/completions`.
 
+## Runtime loop window
+
+| Argument | Env var | Default | Behavior |
+|---|---|---|---|
+| `--loop-start N` | - | `-1` (off) | First trunk block of the re-executed loop window. Enable together with `--loop-end` and `--loop-count > 1`. |
+| `--loop-end N` | - | `-1` (off) | One past the last trunk block of the loop window. |
+| `--loop-count N` | - | `1` | How many times the window `[--loop-start, --loop-end)` executes. Each revisit is a separate cache slot that aliases the physical block's weights and keeps its own attention KV, convolution and recurrent state, so the context is shared across passes rather than multiplied. A checkpoint that carries `loop.*` GGUF keys (Qwen3.5 hybrids, Maple) sets the window itself; the flags override it. |
+
+Chunked attention for prefill is environment-only:
+
+| Env var | Default | Behavior |
+|---|---|---|
+| `GGML_BONSAI_CHUNK_WIN` | `0` (disabled) | Local window around the query chunk for queries that reach full chunk depth. |
+| `GGML_BONSAI_CHUNK_TAIL` | `2048` | Newest positions per sequence that always keep exact attention. |
+| `GGML_BONSAI_CHUNK_SINK` | `64` | Leading positions every query keeps in addition to its window. |
+
 ## CUDA FlashAttention build policy
 
 | Argument | Env var | Default | Behavior |

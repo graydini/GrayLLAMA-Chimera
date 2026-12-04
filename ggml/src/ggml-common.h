@@ -237,6 +237,77 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+// Q1_SYM32K: 1-bit symmetric K-scale type.
+// 8 sub-blocks of 32; effective scale of sub s = d * scales4[s] (unsigned int4,
+// even index in the low nibble); value = bit ? +0.5*d*sc : -0.5*d*sc.
+#define QK1_SYM32K_SUB   32
+#define QK1_SYM32K_SUPER 8
+#define QK1_SYM32K (QK1_SYM32K_SUB * QK1_SYM32K_SUPER) // 256 elements
+typedef struct {
+    ggml_half d;                             // fp16 super-scale
+    uint8_t   scales[QK1_SYM32K_SUPER / 2];  // 8 x 4-bit unsigned sub-scales
+    uint8_t   qs[QK1_SYM32K / 8];            // 1 bit/elem, 8 per byte, LSB first
+} block_q1_sym32k;                           // 38 bytes / 256 elements = 1.1875 bpw
+static_assert(sizeof(block_q1_sym32k) == sizeof(ggml_half) + QK1_SYM32K_SUPER/2 + QK1_SYM32K/8, "wrong q1_sym32k block size/padding");
+#define QR1_SYM32K 8                             // elems per qs byte
+#define QI1_SYM32K (QK1_SYM32K / (4 * QR1_SYM32K)) // 8 x 32-bit words of qs; one word == one sub-block
+
+// Q2_SYM32K4: 2-bit symmetric K-scale type (type id 56). 8 sub-blocks of 32;
+// the sub-scales are 4-bit UNSIGNED nibbles (even index in the low nibble,
+// exactly Q1_SYM32K's convention). value = (code - 1.5) * d * sc4[s].
+// qs is SEQUENTIAL LSB-first: byte b holds elems 4b..4b+3 at shifts 0/2/4/6.
+// 70 bytes / 256 = 2.1875 bpw.
+#define QK2_SYM32K_SUB   32
+#define QK2_SYM32K_SUPER 8
+#define QK2_SYM32K (QK2_SYM32K_SUB * QK2_SYM32K_SUPER) // 256 elements
+#define QR2_SYM32K 4                             // elems per qs byte
+#define QI2_SYM32K (QK2_SYM32K / (4 * QR2_SYM32K)) // 16 x 32-bit words of qs; two words == one sub-block
+typedef struct {
+    ggml_half d;                             // fp16 super-scale
+    uint8_t   scales[QK2_SYM32K_SUPER / 2];  // 8 x 4-bit unsigned sub-scales
+    uint8_t   qs[QK2_SYM32K / 4];            // 2 bits/elem, shifts 0/2/4/6
+} block_q2_sym32k4;
+static_assert(sizeof(block_q2_sym32k4) == sizeof(ggml_half) + QK2_SYM32K_SUPER/2 + QK2_SYM32K/4, "wrong q2_sym32k4 block size/padding");
+
+// Ternary (levels -1/0/+1) with mask+sign coding -- "Qt_sym_ms_g32_sq4_sg8".
+// Codes are not a fixed width: a 1-bit zero/non-zero mask per weight, plus ONE
+// sign bit per non-zero. Exactly QKT_MS32K_NZTOT non-zeros per block keeps the
+// sign field fixed-size, so blocks have a constant stride and need no offset
+// table -- that budget is what makes the coding affordable.
+// A sub-block's signs do NOT start at a fixed offset: the budget is per BLOCK,
+// so sub-blocks vary in how many non-zeros they use. Decoders walk the mask in
+// order advancing a running sign index (vectorised: popcount of all preceding
+// mask bits in the block). Everything needed is inside the block.
+// 2 + 4 + 32 + 16 = 54 bytes / 256 weights = 1.6875 bpw.
+#define QKT_MS32K_SUB   32
+#define QKT_MS32K_SUPER 8
+#define QKT_MS32K (QKT_MS32K_SUB * QKT_MS32K_SUPER) // 256 elements
+#define QKT_MS32K_NZ    16
+#define QKT_MS32K_NZTOT (QKT_MS32K_NZ * QKT_MS32K_SUPER) // 128 non-zeros per block, exact
+typedef struct {
+    ggml_half d;                           // fp16 super-scale
+    uint8_t   scales[QKT_MS32K_SUPER / 2]; // 8 x 4-bit unsigned sub-scales
+    uint8_t   mask[QKT_MS32K / 8];         // 256 bits, 1 = non-zero, LSB-first
+    uint8_t   signs[QKT_MS32K_NZTOT / 8];  // 128 bits, 1 = negative, LSB-first
+} block_qt_ms32k4;
+static_assert(sizeof(block_qt_ms32k4) == sizeof(ggml_half) + QKT_MS32K_SUPER/2 + QKT_MS32K/8 + QKT_MS32K_NZTOT/8, "wrong qt_ms32k4 block size/padding");
+
+// Q4_SYM16K: 4-bit symmetric K-scale type. 8 sub-blocks of 16 (NOT 32);
+// nibble order is PAIRWISE: byte j of a sub-block holds elements 2j (low
+// nibble) and 2j+1 (high). value = (code - 7.5) * d * scales[s] (int8 sub-scales).
+#define QK4_SYM16K_SUB   16
+#define QK4_SYM16K_SUPER 8
+#define QK4_SYM16K (QK4_SYM16K_SUB * QK4_SYM16K_SUPER) // 128 elements
+typedef struct {
+    ggml_half d;                             // fp16 super-scale
+    int8_t    scales[QK4_SYM16K_SUPER];      // 8 x int8 sub-scales
+    uint8_t   qs[QK4_SYM16K / 2];            // 4 bits/elem, pairwise, low nibble first
+} block_q4_sym16k;                           // 74 bytes / 128 elements = 4.625 bpw
+static_assert(sizeof(block_q4_sym16k) == sizeof(ggml_half) + QK4_SYM16K_SUPER + QK4_SYM16K/2, "wrong q4_sym16k block size/padding");
+#define QR4_SYM16K 2                             // elems per qs byte
+#define QI4_SYM16K (QK4_SYM16K / (4 * QR4_SYM16K)) // 16 x 32-bit words of qs; two words == one sub-block
+
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

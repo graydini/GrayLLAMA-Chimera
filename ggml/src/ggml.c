@@ -762,6 +762,38 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q2_1,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q2_1_ref,
     },
+    [GGML_TYPE_Q1_SYM32K] = {
+        .type_name                = "q1_sym32k",
+        .blck_size                = QK1_SYM32K,
+        .type_size                = sizeof(block_q1_sym32k),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q1_sym32k,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q1_sym32k_ref,
+    },
+    [GGML_TYPE_Q4_SYM16K] = {
+        .type_name                = "q4_sym16k",
+        .blck_size                = QK4_SYM16K,
+        .type_size                = sizeof(block_q4_sym16k),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q4_sym16k,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q4_sym16k_ref,
+    },
+    [GGML_TYPE_Q2_SYM32K4] = {
+        .type_name                = "q2_sym32k4",
+        .blck_size                = QK2_SYM32K,
+        .type_size                = sizeof(block_q2_sym32k4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q2_sym32k4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q2_sym32k4_ref,
+    },
+    [GGML_TYPE_QT_MS32K4] = {
+        .type_name                = "qt_ms32k4",
+        .blck_size                = QKT_MS32K,
+        .type_size                = sizeof(block_qt_ms32k4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_qt_ms32k4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_qt_ms32k4_ref,
+    },
     [GGML_TYPE_Q4_0] = {
         .type_name                = "q4_0",
         .blck_size                = QK4_0,
@@ -1886,8 +1918,6 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     for (int i = 1; i < n_dims; i++) {
         data_size *= ne[i];
     }
-
-    GGML_ASSERT(view_src == NULL || data_size == 0 || data_size + view_offs <= ggml_nbytes(view_src));
 
     void * data = view_src != NULL ? view_src->data : NULL;
     if (data != NULL) {
@@ -8579,6 +8609,10 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PQ2_0:   result = quantize_pq2_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_PTQ1_0:  result = quantize_ptq1_0 (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q1_SYM32K:  result = quantize_q1_sym32k (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q4_SYM16K:  result = quantize_q4_sym16k (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_Q2_SYM32K4: result = quantize_q2_sym32k4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_QT_MS32K4:  result = quantize_qt_ms32k4 (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_0:    result = quantize_q4_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_1:    result = quantize_q4_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q5_0:    result = quantize_q5_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

@@ -445,6 +445,11 @@ extern "C" {
         GGML_TYPE_PQ2_0   = 142, // ternary, group 128 (upstream Q2_0 is group 64)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128, trits packed base-3, five per byte
         GGML_TYPE_F8_E4M3 = 49, // upstream GGUF id 43 is mapped at the file boundary
+        // Millie fork types (54-57, as numbered by the file that produced them)
+        GGML_TYPE_Q1_SYM32K  = 54,
+        GGML_TYPE_Q4_SYM16K  = 55,
+        GGML_TYPE_Q2_SYM32K4 = 56,
+        GGML_TYPE_QT_MS32K4  = 57,
         GGML_TYPE_COUNT   = 144,
     };
 

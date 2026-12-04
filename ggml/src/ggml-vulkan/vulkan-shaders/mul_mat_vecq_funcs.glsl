@@ -4,6 +4,57 @@
 
 #include "types.glsl"
 
+#if defined(DATA_A_SYM)
+uint sym_spread1(uint n) {      // 4 bits of a nibble -> bytes
+    return (n * 0x00204081) & 0x01010101;
+}
+uint sym_spread4(uint u) {      // 4 nibbles of a 16-bit value -> bytes
+    u = (u | (u << 8)) & 0x00FF00FF;
+    return (u | (u << 4)) & 0x0F0F0F0F;
+}
+int32_t sym_signed(uint v, uint m) { // per byte: 2*v - m, bytes of 2*v must be < 128
+    return int32_t((((v << 1) | 0x80808080) - m) ^ 0x80808080);
+}
+#endif // DATA_A_SYM helpers
+
+#if defined(DATA_A_Q1_SYM32K)
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8;
+    const uint s    = ib_a % 8;
+    const uint q16  = uint(data_a_packed16[ib_k].qs[2 * s + iqs]); // 16 bits = 16 elems, LSB first
+
+    int32_t sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const int32_t q = sym_signed(sym_spread1((q16 >> (4 * l)) & 0xF), 0x01010101); // 2b - 1
+        sum += dotPacked4x8EXT(q, cache_b_qs[l]);
+    }
+
+    const uint scb = uint(data_a[ib_k].scales[s >> 1]);
+    const float sc = float((s & 1) != 0 ? (scb >> 4) : (scb & 0xF));
+    return FLOAT_TYPE(0.5f * float(data_a[ib_k].d) * sc * float(cache_b_ds.x) * float(sum));
+}
+#endif
+
+#if defined(DATA_A_Q4_SYM16K)
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    // 128-element blocks: 32-wide block ib_a covers sub-blocks 2*(ib_a%4) and +1,
+    // and the 16-element half iqs is exactly one sub-block with its own scale.
+    const uint ib_k = ib_a / 4;
+    const uint s    = 2 * (ib_a % 4) + iqs;
+
+    int32_t sum = 0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        // pairwise nibbles: uint16 l of the sub-block = elems 4l..4l+3 in order
+        const uint u = uint(data_a_packed16[ib_k].qs[4 * s + l]);
+        const int32_t q = sym_signed(sym_spread4(u), 0x0F0F0F0F); // 2c - 15
+        sum += dotPacked4x8EXT(q, cache_b_qs[l]);
+    }
+
+    const float sc = float(data_a[ib_k].scales[s]);
+    return FLOAT_TYPE(0.5f * float(data_a[ib_k].d) * sc * float(cache_b_ds.x) * float(sum));
+}
+#endif
+
 #if defined(DATA_A_Q2_0)
 FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(data_a[ib / 2].d);

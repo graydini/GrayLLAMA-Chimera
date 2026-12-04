@@ -53,6 +53,8 @@ const std::vector<std::string> type_names = {
     "q2_0",
     "pq2_0",
     "ptq1_0",
+    "q1_sym32k",
+    "q4_sym16k",
     "q4_0",
     "q4_1",
     "q5_0",
@@ -676,7 +678,28 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         string_to_spv(shader_name + "_quant_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
 
         if (!coopmat2) {
-            string_to_spv(shader_name + "_quant_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+            std::map<std::string, std::string> quant_f32_dict = {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}};
+            // fp32-only devices have no fp16 arithmetic, but f16 packing is core GLSL: the
+            // staged B tile can still be stored as packed halves, halving the B-side
+            // shared-memory traffic of the dequant matmul.
+            // Packed-LDS variants, both measured regressions on the RX 580 and both off:
+            //   B_PACKED16  pp512 63.05 / pp2048 62.25  (baseline 66.97 / 65.91)
+            //   A_PACKED16  pp512 61.70 / pp2048 60.43
+            // Halving the staged tile width did not buy anything: the activation tile is
+            // broadcast to the lanes of a wave, and the weight tile's extra bytes are hidden
+            // behind the FMA stream, so pack/unpack ALU was pure added cost. That means this
+            // kernel is issue/ALU bound, not shared-memory-byte bound. Re-enable either define
+            // here to re-measure.
+            // LDS_SWIZZLE measured a regression: pp512 55.43 / pp2048 53.32 vs 66.79 / 65.72.
+            // The XOR costs more address ALU and destroys the linear slot locality than the
+            // 2-way bank aliasing it removes. Shader code kept behind the unset define.
+            (void) quant_f32_dict;
+            string_to_spv(shader_name + "_quant_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), quant_f32_dict), fp16, coopmat, coopmat2, f16acc);
+
+            // Same quant matmul with prefill-only INT8 activation tiles (GGML_VK_ACT8).
+            if (!dot2 && !coopmat && !f16acc) {
+                string_to_spv(shader_name + "_quant_a8_f32", source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"ACT8_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+            }
         }
     }
 }

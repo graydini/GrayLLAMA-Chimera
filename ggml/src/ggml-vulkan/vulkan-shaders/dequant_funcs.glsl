@@ -4,6 +4,45 @@
 
 #include "types.glsl"
 
+#if defined(DATA_A_Q1_SYM32K)
+float sym_subscale(uint ib, uint s, uint a_offset) {
+    const uint sc = uint(data_a[a_offset + ib].scales[s >> 1]);
+    return float((s & 1) != 0 ? (sc >> 4) : (sc & 0xF));
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs / 8]);
+    const uint sh = iqs % 8;
+    const float sc = sym_subscale(ib, iqs / 32, a_offset);
+    return sc * (vec2((b >> sh) & 1, (b >> (sh + 1)) & 1) - 0.5f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs / 8]);
+    const uint sh = iqs % 8; // 0 or 4
+    const float sc = sym_subscale(ib, iqs / 32, a_offset);
+    return sc * (vec4((b >> sh) & 1, (b >> (sh + 1)) & 1, (b >> (sh + 2)) & 1, (b >> (sh + 3)) & 1) - 0.5f);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_Q4_SYM16K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    // pairwise nibbles: byte iqs/2 holds elems iqs (low) and iqs+1 (high)
+    const uint b = uint(data_a[a_offset + ib].qs[iqs / 2]);
+    const float sc = float(data_a[a_offset + ib].scales[iqs / 16]);
+    return sc * (vec2(b & 0xF, b >> 4) - 7.5f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint u = uint(data_a_packed16[a_offset + ib].qs[iqs / 4]);
+    const float sc = float(data_a[a_offset + ib].scales[iqs / 16]);
+    return sc * (vec4(u & 0xF, (u >> 4) & 0xF, (u >> 8) & 0xF, (u >> 12) & 0xF) - 7.5f);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
 #if defined(DATA_A_F32)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return data_a[a_offset + ib];

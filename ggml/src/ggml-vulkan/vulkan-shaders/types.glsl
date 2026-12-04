@@ -535,6 +535,65 @@ struct block_tq2_0_packed16
 #define DATA_A_QUANT_K
 #endif
 
+// Q1_SYM32K (54): 256 elems, 8 sub-blocks of 32, 4-bit unsigned sub-scales
+// (even sub-block in the low nibble), fp16 super-scale. 1 bit per element,
+// LSB first: value = d * sc[s] * (bit ? 0.5 : -0.5). 38 bytes.
+#define QUANT_K_Q1_SYM32K 256
+#define QUANT_R_Q1_SYM32K 1
+
+struct block_q1_sym32k
+{
+    float16_t d;
+    uint8_t scales[4];
+    uint8_t qs[32];
+};
+
+struct block_q1_sym32k_packed16
+{
+    float16_t d;
+    uint16_t scales[2];
+    uint16_t qs[16];
+};
+
+#if defined(DATA_A_Q1_SYM32K)
+#define QUANT_K QUANT_K_Q1_SYM32K
+#define QUANT_R QUANT_R_Q1_SYM32K
+#define A_TYPE block_q1_sym32k
+#define A_TYPE_PACKED16 block_q1_sym32k_packed16
+#define DATA_A_QUANT_K
+#define DATA_A_SYM
+#endif
+
+// Q4_SYM16K (55): 128 elems, 8 sub-blocks of 16, int8 sub-scales, fp16
+// super-scale. Nibbles are PAIRWISE: byte j of a sub-block holds elems 2j (low
+// nibble) and 2j+1 (high). value = d * scales[s] * (code - 7.5). 74 bytes.
+#define QUANT_K_Q4_SYM16K 128
+#define QUANT_R_Q4_SYM16K 1
+
+struct block_q4_sym16k
+{
+    float16_t d;
+    int8_t scales[8];
+    uint8_t qs[64];
+};
+
+struct block_q4_sym16k_packed16
+{
+    float16_t d;
+    int16_t scales[4];
+    uint16_t qs[32];
+};
+
+#if defined(DATA_A_Q4_SYM16K)
+#define QUANT_K QUANT_K_Q4_SYM16K
+#define QUANT_R QUANT_R_Q4_SYM16K
+#define A_TYPE block_q4_sym16k
+#define A_TYPE_PACKED16 block_q4_sym16k_packed16
+#define DATA_A_QUANT_K
+#define DATA_A_SYM
+#endif
+
+
 #define QUANT_K_Q3_K 256
 
 struct block_q3_K

@@ -397,6 +397,13 @@ extern "C" {
         const char * moe_cache_profile; // routing profile CSV from llama-moe-trace (NULL = disabled)
         int32_t      moe_cache_slots;   // experts cached per layer (0 = disabled)
 
+        // Re-execute the trunk blocks [loop_start, loop_end) `loop_count` times (Qwen3.5
+        // hybrid models). The revisits share the weights but keep their own KV and
+        // recurrent state. loop_count <= 1 disables the window.
+        int32_t      loop_start;
+        int32_t      loop_end;
+        int32_t      loop_count;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

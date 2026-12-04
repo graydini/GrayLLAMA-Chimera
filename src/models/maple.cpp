@@ -1,5 +1,40 @@
 #include "models.h"
 
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+// Looped depth, after jasontitus/loopedqwen: the block is split into
+//   prelude layers [0, start)     run once
+//   core    layers [start, end)   run `passes` times
+//   coda    layers [end, n_layer) run once
+// Every extra pass re-enters from the prelude output ("anchor"). That is the
+// unguided form of the reference wrapper: its gated workspace entry is
+// zero-initialised, so with no trained adapter pass p >= 1 is bit-exactly the
+// anchor again, i.e. plain layer re-execution.
+//
+// The reference gives every pass its own KV cache slots. Here the passes share
+// the layer caches (a later pass overwrites the cells of the earlier one), so
+// the advertised context still fits: at 256K an extra full-attention cache slot
+// would cost ~285 MB per pass, and the 8 GB card has ~170 MB spare.
+float maple_loop_cd_from_env() {
+    const char * v = getenv("LLAMA_MAPLE_LOOP_CD");
+
+    return v ? (float) atof(v) : 0.0f;
+}
+
+// per-token RMS of a [n_embd, n_tokens] tensor -> [1, n_tokens]
+ggml_tensor * maple_rms(ggml_context * ctx, ggml_tensor * x) {
+    ggml_tensor * s = ggml_sqr(ctx, x);
+    s = ggml_sum_rows(ctx, s);
+    s = ggml_scale(ctx, s, 1.0f/(float) x->ne[0]);
+
+    return ggml_sqrt(ctx, s);
+}
+
+} // namespace
+
 void llama_model_maple::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
 
@@ -14,6 +49,34 @@ void llama_model_maple::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
 
     ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_clamp_exp, hparams.n_layer_all);
+
+    // Optional looped depth. The maple GGUFs carry no loop.* keys, so the window
+    // comes from the environment. The default [8, 16) is macro-blocks 2 and 3 of
+    // the TTTF x 6 stack: the same quarter-depth core the reference wrapper loops.
+    {
+        const int n = (int) hparams.n_layer();
+        int start  = 8;
+        int end    = 16;
+        int passes = 1;
+
+        if (const char * v = getenv("LLAMA_MAPLE_LOOP_START"))  start  = atoi(v);
+        if (const char * v = getenv("LLAMA_MAPLE_LOOP_END"))    end    = atoi(v);
+        if (const char * v = getenv("LLAMA_MAPLE_LOOP_PASSES")) passes = atoi(v);
+
+        if (start < 0 || start >= n || end <= start || end > n || passes <= 1) {
+            if (passes > 1) {
+                LLAMA_LOG_WARN("%s: ignoring loop window [%d, %d) x %d passes for %d layers\n",
+                        __func__, start, end, passes, n);
+            }
+        } else {
+            hparams.loop_start = (uint32_t) start;
+            hparams.loop_end   = (uint32_t) end;
+            hparams.loop_count = (uint32_t) passes;
+
+            LLAMA_LOG_INFO("%s: looping process: layers [%d, %d) x %d passes, loopcd omega = %.3f\n",
+                    __func__, start, end, passes, maple_loop_cd_from_env());
+        }
+    }
 
     switch (hparams.n_layer()) {
         case 24: type = LLM_TYPE_20B; break;
@@ -73,7 +136,12 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
     auto * inp_attn = build_attn_inp_kv_iswa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const int   loop_start  = (int) hparams.loop_start;
+    const int   loop_end    = (int) hparams.loop_end;
+    const int   loop_passes = hparams.loop_count > 1 ? (int) hparams.loop_count : 1;
+    const float loop_cd     = loop_passes > 1 ? maple_loop_cd_from_env() : 0.0f;
+
+    auto build_layer = [&](ggml_tensor * inpL, int il, bool last) -> ggml_tensor * {
         ggml_tensor * inpSA = inpL;
 
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -107,7 +175,7 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
             cb(cur, "attn_out", il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (last && inp_out_ids) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -135,7 +203,45 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
-        inpL = cur;
+        return cur;
+    };
+
+    int il = 0;
+
+    if (loop_passes > 1) {
+        for (; il < loop_start; ++il) {
+            inpL = build_layer(inpL, il, false);
+        }
+
+        ggml_tensor * anchor = inpL;
+        ggml_tensor * m_prev = anchor;
+
+        for (int p = 0; p < loop_passes; ++p) {
+            const bool last_pass = p == loop_passes - 1;
+
+            ggml_tensor * cur = anchor;
+            for (int j = loop_start; j < loop_end; ++j) {
+                // the output-row gather belongs to the model's last layer only
+                cur = build_layer(cur, j, last_pass && j == n_layer - 1);
+            }
+
+            m_prev = inpL;
+            inpL   = cur;
+        }
+
+        if (loop_cd != 0.0f) {
+            // LoopCD-Hidden (arXiv:2610.02185): extrapolate along the loop
+            // direction, then restore the RMS of the final pass output.
+            ggml_tensor * h = ggml_add(ctx0, inpL, ggml_scale(ctx0, ggml_sub(ctx0, inpL, m_prev), loop_cd));
+            h = ggml_mul(ctx0, h, ggml_div(ctx0, maple_rms(ctx0, inpL), maple_rms(ctx0, h)));
+            inpL = h;
+        }
+
+        il = loop_end;
+    }
+
+    for (; il < n_layer; ++il) {
+        inpL = build_layer(inpL, il, il == n_layer - 1);
     }
 
     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);

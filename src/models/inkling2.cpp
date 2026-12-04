@@ -154,6 +154,13 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+
+        // the MAPLE files carry per-expert .scale tensors (gate_up and down) and store those experts
+        // inflated by 1/scale; the loader needs the tensors created to consume all 744 in the file, and
+        // build_moe_ffn applies them (see the call below). Layers 20-23 have no scale tensor and hold
+        // normal weights, so a missing tensor must stay valid rather than abort the load.
+        layer.ffn_up_exps_s    = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
+        layer.ffn_down_exps_s  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
     }
 }
 
@@ -378,6 +385,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
         table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
 
+        // [head, body, query, stream] from the gather, permuted into [n_kv, n_q, n_head, n_stream]
         ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
         kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
         kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
@@ -385,10 +393,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
 
-        // fold the relative-position bias into the mask so that the (much faster) flash-attention path stays available
+        // Fold the bias into the attention mask: this architecture is iSWA, which only runs on the
+        // flash-attention path (the non-flash path collapses the output to token 0), and the vulkan
+        // kernel asserts mask->ne[2] == 1, so the mask must stay broadcast over heads.
         ggml_tensor * kq_mask = is_swa ? attn->self_kq_mask_swa : attn->self_kq_mask;
 
-        // the bias must be the higher-rank operand of the add, the mask broadcasts over the heads
         const bool mask_f16 = kq_mask->type == GGML_TYPE_F16;
         ggml_tensor * mask_f32 = mask_f16 ? ggml_cast(ctx0, kq_mask, GGML_TYPE_F32) : kq_mask;
         kq_mask = ggml_add(ctx0, kq_b, mask_f32);
@@ -439,6 +448,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             il,
             nullptr,
             layer.ffn_gate_up_exps,
+            // the expert tensors of the MAPLE files are stored inflated by 1/scale: measured
+            // block scales are ~200-11000 where a normal weight block is ~0.03, and
+            // 445 * 6e-5 = 0.027. Layers without a .scale tensor (20-23) store normal weights,
+            // so the scale must be applied where the file carries it and skipped where it does not.
             layer.ffn_up_exps_s,
             layer.ffn_gate_exps_s,
             layer.ffn_down_exps_s);

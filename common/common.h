@@ -664,6 +664,9 @@ struct common_params {
 
     std::string moe_cache_profile = ""; // MoE expert cache routing profile CSV (empty = disabled)
     int32_t     moe_cache_slots   = 0;  // MoE expert cache slots per layer (0 = disabled)
+    int32_t     loop_start        = -1; // first block of the re-executed loop window
+    int32_t     loop_end          = -1; // one past the last block of the loop window
+    int32_t     loop_count        = 1;  // how many times the loop window executes
 
     bool single_turn       = false; // single turn chat conversation
 

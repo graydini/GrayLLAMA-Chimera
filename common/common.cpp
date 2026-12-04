@@ -1938,6 +1938,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.moe_cache_profile = params.moe_cache_profile.c_str();
     }
     mparams.moe_cache_slots = params.moe_cache_slots;
+    mparams.loop_start      = params.loop_start;
+    mparams.loop_end        = params.loop_end;
+    mparams.loop_count      = params.loop_count;
 
     return mparams;
 }

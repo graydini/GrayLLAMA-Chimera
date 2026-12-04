@@ -1,6 +1,9 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -28,6 +31,128 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // Optional runtime loop window: execute the trunk blocks [loop_start, loop_end)
+    // `loop_count` times. Every revisit is its own cache slot with its own KV, convolution and
+    // recurrent state, placed after the physical blocks and aliasing their weights, so the same
+    // GGUF runs looped without a conversion step. The slots are indexed by physical block, so
+    // execution order lives in `loop_plan`.
+    uint32_t loop_start_kv = 0, loop_end_kv = 0, loop_count_kv = 0;
+    if (params.loop_count <= 1 &&
+            ml.get_key(LLM_KV_LOOP_START, loop_start_kv, false) &&
+            ml.get_key(LLM_KV_LOOP_END,   loop_end_kv,   false) &&
+            ml.get_key(LLM_KV_LOOP_COUNT, loop_count_kv, false)) {
+        // a grafted checkpoint carries its own window, so it runs looped without extra flags
+        hparams.loop_start = loop_start_kv;
+        hparams.loop_end   = loop_end_kv;
+        hparams.loop_count = loop_count_kv;
+    } else if (params.loop_count > 1) {
+        hparams.loop_start = (uint32_t) params.loop_start;
+        hparams.loop_end   = (uint32_t) params.loop_end;
+        hparams.loop_count = (uint32_t) params.loop_count;
+    }
+    if (hparams.loop_count > 1) {
+        const int32_t n_phys = (int32_t) hparams.n_layer();
+        const int32_t start  = (int32_t) hparams.loop_start;
+        const int32_t end    = (int32_t) hparams.loop_end;
+        const int32_t count  = (int32_t) hparams.loop_count;
+        if (start < 0 || end <= start || end > n_phys) {
+            throw std::runtime_error(format("%s: invalid loop window [%d, %d) for %d blocks",
+                    __func__, start, end, n_phys));
+        }
+        const uint32_t width = (uint32_t) (end - start);
+        const uint64_t extra = (uint64_t) (count - 1) * width;
+        const int32_t  nextn = (int32_t) hparams.n_layer_nextn;
+        if (n_phys + extra + nextn > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error(format("%s: loop window needs %llu cache slots, the maximum is %d",
+                    __func__, (unsigned long long) (n_phys + extra + nextn), LLAMA_MAX_LAYERS));
+        }
+        // The trailing NextN/MTP block keeps its place behind the trunk: it moves past the
+        // revisit slots so that n_layer() stays the logical trunk and the draft head still
+        // resolves to layers[n_layer()]. MTP stays usable on a looped trunk.
+        for (int32_t s = 0; s < nextn; ++s) {
+            const uint32_t dst = (uint32_t) (n_phys + extra + s);
+            const uint32_t src = (uint32_t) (n_phys + s);
+            hparams.n_head_arr[dst]        = hparams.n_head_arr[src];
+            hparams.n_head_kv_arr[dst]     = hparams.n_head_kv_arr[src];
+            hparams.n_ff_arr[dst]          = hparams.n_ff_arr[src];
+            hparams.n_ff_exp_arr[dst]      = hparams.n_ff_exp_arr[src];
+            hparams.n_expert_used_arr[dst] = hparams.n_expert_used_arr[src];
+            hparams.is_swa_impl[dst]       = hparams.is_swa_impl[src];
+            hparams.is_recr_impl[dst]      = hparams.is_recr_impl[src];
+        }
+        for (uint32_t s = 0; s < extra; ++s) {
+            const uint32_t dst = (uint32_t) n_phys + s;
+            const uint32_t src = (uint32_t) start + s % width;
+            hparams.n_head_arr[dst]        = hparams.n_head_arr[src];
+            hparams.n_head_kv_arr[dst]     = hparams.n_head_kv_arr[src];
+            hparams.n_ff_arr[dst]          = hparams.n_ff_arr[src];
+            hparams.n_ff_exp_arr[dst]      = hparams.n_ff_exp_arr[src];
+            hparams.n_expert_used_arr[dst] = hparams.n_expert_used_arr[src];
+            hparams.is_swa_impl[dst]       = hparams.is_swa_impl[src];
+            hparams.is_recr_impl[dst]      = hparams.is_recr_impl[src];
+        }
+        hparams.n_layer_all   = (uint32_t) (n_phys + extra + nextn);
+        hparams.loop_start    = (uint32_t) start;
+        hparams.loop_end      = (uint32_t) end;
+        hparams.loop_count    = (uint32_t) count;
+        loop_slots            = (uint32_t) extra;
+
+        layer_tensor_sources.resize(hparams.n_layer_all);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            layer_tensor_sources[il] = physical_layer(il);
+        }
+
+        // execution order: prelude, the window, its extra revisits, the postlude
+        loop_plan.reserve(hparams.n_layer_all);
+        for (int32_t il = 0; il < start; ++il) {
+            loop_plan.push_back((uint32_t) il);
+        }
+        for (int32_t pass = 0; pass < count; ++pass) {
+            for (uint32_t il = 0; il < width; ++il) {
+                loop_plan.push_back(pass == 0 ? (uint32_t) start + il : (uint32_t) n_phys + (pass - 1)*width + il);
+            }
+        }
+        for (int32_t il = end; il < n_phys; ++il) {
+            loop_plan.push_back((uint32_t) il);
+        }
+        LLAMA_LOG_INFO("%s: loop window [%d, %d) x %d -> %u cache slots from %d physical blocks, %d NextN block(s) kept at slot %d\n",
+                __func__, start, end, count, hparams.n_layer_all, n_phys, nextn, n_phys + extra);
+    }
+
+    // Optional mHC routers: two residual streams mixed in and out of every trunk block inside
+    // [mhc_start, mhc_end). They travel with the checkpoint as hc_attn_fn/hc_ffn_fn, which is
+    // how the trained loop control of a parent model is reused without a conversion step.
+    uint32_t mhc_start = 0, mhc_end = 0, mhc_streams = 0, mhc_iters = 0;
+    if (ml.get_key(ml.arch_name + ".mhc.start", mhc_start, false)) {
+        ml.get_key(ml.arch_name + ".mhc.end",            mhc_end,     true);
+        ml.get_key(ml.arch_name + ".mhc.streams",        mhc_streams, true);
+        ml.get_key(ml.arch_name + ".mhc.iterations",     mhc_iters,   true);
+        ml.get_key(ml.arch_name + ".mhc.pre_scale",      hparams.mhc_pre_scale,      false);
+        ml.get_key(ml.arch_name + ".mhc.fixed_identity", hparams.mhc_fixed_identity, false);
+        if (mhc_end <= mhc_start || mhc_end > hparams.n_layer() || mhc_streams != 2 ||
+                mhc_iters == 0 || mhc_iters > 20) {
+            throw std::runtime_error(format("%s: unsupported mHC configuration [%u, %u) streams=%u iters=%u",
+                    __func__, mhc_start, mhc_end, mhc_streams, mhc_iters));
+        }
+        hparams.mhc_start              = mhc_start;
+        hparams.mhc_end                = mhc_end;
+        hparams.dsv4_hc_mult           = mhc_streams;
+        hparams.dsv4_hc_sinkhorn_iters = mhc_iters;
+        LLAMA_LOG_INFO("%s: mHC routers on physical blocks [%u, %u), %u streams, %u sinkhorn iterations\n",
+                __func__, mhc_start, mhc_end, mhc_streams, mhc_iters);
+    }
+}
+
+uint32_t llama_model_qwen35::physical_layer(uint32_t il) const {
+    // logical trunk slots are the physical blocks followed by the revisit slots; the NextN
+    // block(s) sit behind them and are their own physical block
+    const uint32_t n_trunk = hparams.n_layer();
+    if (loop_slots == 0 || il < n_trunk - loop_slots || il >= n_trunk) {
+        return il;
+    }
+    const uint32_t width = hparams.loop_end - hparams.loop_start;
+    return hparams.loop_start + (il - (n_trunk - loop_slots)) % width;
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -94,29 +219,30 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, flags);
     };
 
-    auto load_block_mtp = [&](int il) {
+    // il is the cache slot, tid the physical block the tensors are named after
+    auto load_block_mtp = [&](int il, int tid) {
         auto & layer = layers[il];
 
         // MTP block looks like a full-attention Qwen3.5 decoder block.
-        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", il), { n_embd }, mtp_flags);
-        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", il), { n_embd }, mtp_flags);
+        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", tid), { n_embd }, mtp_flags);
+        layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", tid), { n_embd }, mtp_flags);
 
-        create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, mtp_flags);
-        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", il), { n_embd_head_k * n_head, n_embd }, mtp_flags);
-        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
-        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, mtp_flags);
+        create_tensor_qkv(layer, tid, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, mtp_flags);
+        layer.wo          = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", tid), { n_embd_head_k * n_head, n_embd }, mtp_flags);
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", tid), { n_embd_head_k }, mtp_flags);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", tid), { n_embd_head_k }, mtp_flags);
 
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", il), {n_embd,   n_ff}, mtp_flags);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", il), {  n_ff, n_embd}, mtp_flags);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", il), {n_embd,   n_ff}, mtp_flags);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", tid), {n_embd,   n_ff}, mtp_flags);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", tid), {  n_ff, n_embd}, mtp_flags);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", tid), {n_embd,   n_ff}, mtp_flags);
 
         // NextN-specific tensors that define the MTP block.
-        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", il), { 2 * n_embd, n_embd }, mtp_flags);
-        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd },              mtp_flags);
-        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd },              mtp_flags);
-        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
-        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
-        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", tid), { 2 * n_embd, n_embd }, mtp_flags);
+        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", tid), { n_embd },              mtp_flags);
+        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", tid), { n_embd },              mtp_flags);
+        layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", tid), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", tid), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
+        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", tid), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
     };
 
     for (int i = 0; i < n_layer; ++i) {
@@ -126,8 +252,39 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
             load_block_trunk(i, trunk_flags);
         }
     }
+    // the NextN block(s) follow the logical trunk: physical block n_layer_phys + s
+    const int n_layer_phys = n_layer - (int) loop_slots;
     for (int i = n_layer; i < n_layer_all; ++i) {
-        load_block_mtp(i);
+        load_block_mtp(i, n_layer_phys + (i - n_layer));
+    }
+
+    if (hparams.mhc_end > hparams.mhc_start) {
+        const int64_t n_route = hparams.mhc_fixed_identity ? 4 : 8;
+        for (int il = 0; il < (int) hparams.n_layer(); ++il) {
+            const uint32_t physical = physical_layer((uint32_t) il);
+            if (physical < hparams.mhc_start || physical >= hparams.mhc_end) {
+                continue;
+            }
+            if (!layer_tensor_sources.empty() && layer_tensor_sources[il] != (uint32_t) il) {
+                // the revisit slot got a by-value copy of the physical layer before the routers
+                // existed, so hand it the physical layer's routers explicitly
+                layers[il].hc_attn_fn   = layers[physical].hc_attn_fn;
+                layers[il].hc_attn_fn_b = layers[physical].hc_attn_fn_b;
+                layers[il].hc_ffn_fn    = layers[physical].hc_ffn_fn;
+                layers[il].hc_ffn_fn_b  = layers[physical].hc_ffn_fn_b;
+                continue;
+            }
+            auto & layer = layers[il];
+            layer.hc_attn_fn   = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN, "weight", il), { 2*n_embd, n_route }, trunk_flags);
+            layer.hc_attn_fn_b = create_tensor(tn(LLM_TENSOR_HC_ATTN_FN, "bias",   il), { n_route },           trunk_flags);
+            layer.hc_ffn_fn    = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,  "weight", il), { 2*n_embd, n_route }, trunk_flags);
+            layer.hc_ffn_fn_b  = create_tensor(tn(LLM_TENSOR_HC_FFN_FN,  "bias",   il), { n_route },           trunk_flags);
+            for (const auto * router : { layer.hc_attn_fn, layer.hc_attn_fn_b, layer.hc_ffn_fn, layer.hc_ffn_fn_b }) {
+                if (router && router->type != GGML_TYPE_F32) {
+                    throw std::runtime_error("qwen35 mHC router tensors must be F32");
+                }
+            }
+        }
     }
 }
 
@@ -160,8 +317,65 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    // A loop window executes the cache slots in `loop_plan` order instead of 0..n_layer.
+    const auto & q35 = static_cast<const llama_model_qwen35 &>(model);
+    int n_exec = q35.loop_plan.empty() ? n_layer : (int) q35.loop_plan.size();
+    // LLAMA_LOOP_SKIP_PREFILL: a multi-token batch runs the trunk once and skips the loop
+    // revisits; decode still runs the full plan. Probe switch, not a default.
+    if (!q35.loop_plan.empty() && n_tokens > 1 && std::getenv("LLAMA_LOOP_SKIP_PREFILL")) {
+        n_exec = std::min(n_exec, (int) (hparams.n_layer() - q35.loop_slots));
+    }
+    const bool has_mhc = hparams.mhc_end > hparams.mhc_start;
+    // residual stream pair of the mHC blocks, live from the first router to the end of the window
+    ggml_tensor * streams = nullptr;
+    for (int ie = 0; ie < n_exec; ++ie) {
+        const int il = q35.loop_plan.empty() ? ie : (int) q35.loop_plan[ie];
+        const uint32_t physical = q35.physical_layer((uint32_t) il);
+        const bool mhc = has_mhc && physical >= hparams.mhc_start && physical < hparams.mhc_end;
         res->t_layer_inp[il] = inpL;
+
+        if (mhc && physical == hparams.mhc_start) {
+            // both streams start as copies of the residual; the routers diverge them
+            streams = ggml_reshape_3d(ctx0, ggml_concat(ctx0, inpL, inpL, 0), n_embd, 2, inpL->ne[1]);
+        }
+
+        if (mhc) {
+            routing attn_route = build_route(streams, model.layers[il].hc_attn_fn, model.layers[il].hc_attn_fn_b, il);
+            cur = build_norm(attn_route.input, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+
+            ggml_build_forward_expand(gf, cur);
+
+            if (hparams.is_recr(il)) {
+                cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            } else {
+                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            }
+
+            if (ie == n_exec - 1 && crop_before_nextn(inp_out_ids)) {
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+                streams = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0,
+                        ggml_reshape_2d(ctx0, streams, 2*n_embd, streams->ne[2]), inp_out_ids), n_embd, 2, cur->ne[1]);
+                attn_route.post = ggml_get_rows(ctx0, attn_route.post, inp_out_ids);
+                if (attn_route.mix) {
+                    attn_route.mix = ggml_get_rows(ctx0, attn_route.mix, inp_out_ids);
+                }
+            }
+
+            streams = build_merge(streams, cur, attn_route);
+
+            routing ffn_route = build_route(streams, model.layers[il].hc_ffn_fn, model.layers[il].hc_ffn_fn_b, il);
+            cur = build_norm(ffn_route.input, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_post_norm", il);
+            cur = build_layer_ffn(cur, il);
+            cb(cur, "ffn_out", il);
+            streams = build_merge(streams, cur, ffn_route);
+
+            ggml_tensor * stream_a = ggml_view_2d(ctx0, streams, n_embd, streams->ne[2], streams->nb[2], 0);
+            ggml_tensor * stream_b = ggml_view_2d(ctx0, streams, n_embd, streams->ne[2], streams->nb[2], streams->nb[1]);
+            cur = ggml_scale(ctx0, ggml_add(ctx0, stream_a, stream_b), 0.5f);
+            cur = build_cvec(cur, il);
+        } else {
 
         ggml_tensor * inpSA = inpL;
 
@@ -179,7 +393,7 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (ie == n_exec - 1 && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -203,13 +417,68 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         cur = ggml_add(ctx0, cur, ffn_residual);
         cb(cur, "post_ffn", il);
 
-        cur = build_cvec(cur, il);
+            cur = build_cvec(cur, il);
+        }
+
         cb(cur, "l_out", il);
 
         // Input for next layer
         inpL = cur;
     }
     build_output(inpL, inp_out_ids);
+}
+
+llama_model_qwen35::graph::routing llama_model_qwen35::graph::build_route(
+        ggml_tensor * residual, ggml_tensor * weight, ggml_tensor * bias, int il) {
+    const int64_t nt = residual->ne[2];
+    ggml_tensor * flat = ggml_reshape_2d(ctx0, residual, 2*n_embd, nt);
+    flat = ggml_rms_norm(ctx0, flat, 1e-6f);
+    ggml_tensor * logits = build_lora_mm(weight, flat);
+    if (logits->op == GGML_OP_MUL_MAT) {
+        ggml_prec_set_acc(logits, GGML_PREC_F32);
+    }
+    logits = ggml_add(ctx0, logits, bias);
+    auto row = [&](int i) {
+        return ggml_view_2d(ctx0, logits, 1, nt, logits->nb[1], i*logits->nb[0]);
+    };
+
+    routing result{};
+    ggml_tensor * a = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], 0);
+    ggml_tensor * b = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], residual->nb[1]);
+    result.input = ggml_add(ctx0, ggml_mul(ctx0, a, ggml_sigmoid(ctx0, row(0))), ggml_mul(ctx0, b, ggml_sigmoid(ctx0, row(1))));
+    if (hparams.mhc_pre_scale != 1.0f) {
+        result.input = ggml_scale(ctx0, result.input, hparams.mhc_pre_scale);
+    }
+    result.post = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_view_2d(ctx0, logits, 2, nt, logits->nb[1], 2*sizeof(float))), 2.0f);
+    if (!hparams.mhc_fixed_identity) {
+        ggml_tensor * mix[4];
+        for (int i = 0; i < 4; ++i) {
+            mix[i] = row(4 + i);
+        }
+        build_sinkhorn(ctx0, mix, hparams.dsv4_hc_sinkhorn_iters);
+        result.mix = ggml_concat(ctx0, ggml_concat(ctx0, mix[0], mix[1], 0), ggml_concat(ctx0, mix[2], mix[3], 0), 0);
+    }
+    cb(result.input, "mhc_input", il);
+    return result;
+}
+
+ggml_tensor * llama_model_qwen35::graph::build_merge(
+        ggml_tensor * residual, ggml_tensor * branch, const routing & route) {
+    const int64_t nt = branch->ne[1];
+    ggml_tensor * a = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], 0);
+    ggml_tensor * b = ggml_view_2d(ctx0, residual, n_embd, nt, residual->nb[2], residual->nb[1]);
+    ggml_tensor * next_a = a;
+    ggml_tensor * next_b = b;
+    if (route.mix) {
+        auto mix = [&](int i) { return ggml_view_2d(ctx0, route.mix, 1, nt, route.mix->nb[1], i*sizeof(float)); };
+        next_a = ggml_add(ctx0, ggml_mul(ctx0, a, mix(0)), ggml_mul(ctx0, b, mix(1)));
+        next_b = ggml_add(ctx0, ggml_mul(ctx0, a, mix(2)), ggml_mul(ctx0, b, mix(3)));
+    }
+    ggml_tensor * post_a = ggml_view_2d(ctx0, route.post, 1, nt, route.post->nb[1], 0);
+    ggml_tensor * post_b = ggml_view_2d(ctx0, route.post, 1, nt, route.post->nb[1], sizeof(float));
+    a = ggml_add(ctx0, next_a, ggml_mul(ctx0, branch, post_a));
+    b = ggml_add(ctx0, next_b, ggml_mul(ctx0, branch, post_b));
+    return ggml_reshape_3d(ctx0, ggml_concat(ctx0, a, b, 0), n_embd, 2, nt);
 }
 
 void llama_model_qwen35::graph_base::build_output(ggml_tensor * cur, ggml_tensor * inp_out_ids) {

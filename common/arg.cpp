@@ -3152,6 +3152,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_SLOTS"));
     add_opt(common_arg(
+        {"--loop-start"}, "N",
+        "first trunk block of the re-executed loop window (Qwen3.5 hybrid models, default: -1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_start = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-end"}, "N",
+        "one past the last trunk block of the re-executed loop window (default: -1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_end = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-count"}, "N",
+        "how many times the loop window [--loop-start, --loop-end) executes (default: 1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_count = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--prefill-experts"}, "N",
         "number of experts to use during prefill instead of the model value (default: model value)\n",
         [](common_params & params, int value) {

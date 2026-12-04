@@ -210,11 +210,6 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
             cb(cur, "attn_norm", il);
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
-            cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
-
             // Determine layer type and build appropriate attention mechanism
             if (hparams.is_recr(il)) {
                 // Linear attention layer (gated delta net)
@@ -300,7 +295,10 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
-    if (crop_after_nextn(inp_out_ids)) {
+    // Narrow the final hidden state to the requested output rows. This must happen
+    // after the last layer has run: cropping before it starves that layer's attention
+    // of the tokens it still has to write to the KV cache.
+    if (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids)) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 

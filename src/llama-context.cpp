@@ -3117,6 +3117,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         res = std::max<uint32_t>(n_tokens * 96,
                 64u * model.n_tensors() + 128u * model.hparams.n_layer() +
                 48u * model.hparams.dsv4_hc_sinkhorn_iters * n_mhc);
+    } else if (model.arch == LLM_ARCH_MAPLE && model.hparams.loop_count > 1) {
+        // the looped core is rebuilt on every pass and each visit costs about as many nodes as a layer
+        const uint32_t n_visit = (model.hparams.loop_end - model.hparams.loop_start) *
+                (model.hparams.loop_count - 1);
+        res = std::max<uint32_t>(1024u, 8u*model.n_tensors() + 128u*n_visit);
+    } else if (model.arch == LLM_ARCH_QWEN35 && model.hparams.loop_count > 1) {
+        // the loop window is visited several times, each visit rebuilds the block graph
+        res = std::max<uint32_t>(n_tokens * 48, 32u * model.n_tensors() + 48u * model.hparams.n_layer());
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||

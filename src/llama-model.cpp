@@ -2092,7 +2092,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.done_getting_tensors();
+    // A loop window rewrites the cache-slot layout but keeps the trailing MTP/NextN block: it is
+    // loaded into the slot after the revisit slots, so every tensor of the file is used.
+    ml.done_getting_tensors(false);
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -4089,6 +4091,9 @@ llama_model_params llama_model_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.moe_cache_profile           =*/ nullptr,
         /*.moe_cache_slots             =*/ 0,
+        /*.loop_start                  =*/ -1,
+        /*.loop_end                    =*/ -1,
+        /*.loop_count                  =*/ 1,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

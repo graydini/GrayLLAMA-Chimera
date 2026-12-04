@@ -3032,6 +3032,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -3689,6 +3695,15 @@ struct args_set_input_kq_mask {
     int64_t n_stream;
     int64_t n_tps;
     const std::vector<int64_t> * read_cells;
+
+    // Chunked attention for prefill (approaches list item 3). 0 = disabled. A query that
+    // sits at least chunk_tail positions behind the newest token of its sequence attends
+    // exactly to the first chunk_sink tokens plus its own local chunk_win window instead
+    // of the whole prefix. The newest chunk_tail tokens keep exact attention, so a decode
+    // step (one new token, always inside the tail) never takes the approximate path.
+    uint32_t chunk_win  = 0;
+    uint32_t chunk_tail = 2048;
+    uint32_t chunk_sink = 64;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -3713,10 +3728,15 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
 
+    // the max position in the batch for each sequence (chunked attention tail test)
+    llama_pos seq_pos_max_batch[LLAMA_MAX_SEQ];
+    std::fill(seq_pos_max_batch, seq_pos_max_batch + LLAMA_MAX_SEQ, -1);
+
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_pos_max_batch[seq_id] = std::max(seq_pos_max_batch[seq_id], ubatch->pos[i]);
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -3750,7 +3770,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (!alibi && args.chunk_win == 0) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -3821,6 +3841,15 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                             if (p0_ext.is_2d_gt(p1_x, p1_y)) {
                                 goto skip;
                             }
+                        }
+                    }
+                }
+
+                // chunked attention: older queries see the sinks and their local window
+                if (args.chunk_win > 0 && !is_2d) {
+                    if (seq_pos_max_batch[seq_id] - p1 >= (llama_pos) args.chunk_tail) {
+                        if (p0 >= (llama_pos) args.chunk_sink && (p1 - p0) >= (llama_pos) args.chunk_win) {
+                            goto skip;
                         }
                     }
                 }
@@ -3918,7 +3947,7 @@ void llama_kv_cache::set_input_kq_mask_mapped(
 
     //const int64_t t_start = ggml_time_us();
 
-    const args_set_input_kq_mask args = {
+    args_set_input_kq_mask args = {
         /*.hparams          =*/ hparams,
         /*.ubatch           =*/ ubatch,
         /*.v_cells          =*/ v_cells,
@@ -3930,6 +3959,15 @@ void llama_kv_cache::set_input_kq_mask_mapped(
         /*.n_tps            =*/ n_tps,
         /*.read_cells       =*/ read_cells.empty() ? nullptr : &read_cells,
     };
+
+    {
+        static const int64_t chunk_attn_win  = getenv("GGML_BONSAI_CHUNK_WIN")  ? atoi(getenv("GGML_BONSAI_CHUNK_WIN"))  : 0;
+        static const int64_t chunk_attn_tail = getenv("GGML_BONSAI_CHUNK_TAIL") ? atoi(getenv("GGML_BONSAI_CHUNK_TAIL")) : 2048;
+        static const int64_t chunk_attn_sink = getenv("GGML_BONSAI_CHUNK_SINK") ? atoi(getenv("GGML_BONSAI_CHUNK_SINK")) : 64;
+        args.chunk_win  = chunk_attn_win  > 0 ? (uint32_t) chunk_attn_win  : 0;
+        args.chunk_tail = chunk_attn_tail > 0 ? (uint32_t) chunk_attn_tail : 2048;
+        args.chunk_sink = chunk_attn_sink >= 0 ? (uint32_t) chunk_attn_sink : 64;
+    }
 
     if (dst->type == GGML_TYPE_F16) {
         set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);

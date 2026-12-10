@@ -17,6 +17,7 @@ def main() -> None:
     expected = {
         "release-dispatch.yml",
         "release-preview-dispatch.yml",
+        "release-queue-retry.yml",
         "release.yml",
     }
     actual = {path.name for path in WORKFLOWS.glob("*.y*ml")}
@@ -36,25 +37,30 @@ def main() -> None:
     )
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 0)):
+    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 2)):
         require(
             f"set(LLAMA_VERSION_{component} {value})" in cmake,
-            f"v0.5.0 metadata has the wrong {component.lower()} version",
+            f"v0.5.2 metadata has the wrong {component.lower()} version",
         )
 
     require(
         'option(LLAMA_BUILD_IS_DEV "llama: dev build" OFF)' in cmake,
-        "v0.5.0 must default to non-development build metadata",
+        "v0.5.2 must default to non-development build metadata",
     )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    require(changelog.startswith("# Changelog\n\n## v0.5.0\n"),
-            "the v0.5.0 entry must lead the changelog")
+    require(changelog.startswith("# Changelog\n\n## v0.5.2\n"),
+            "the v0.5.2 entry must lead the changelog")
+    require("\n## v0.5.1\n" in changelog,
+            "the prior v0.5.1 entry must remain in the changelog")
+    require("\n## v0.5.0\n" in changelog,
+            "the prior v0.5.0 entry must remain in the changelog")
     require("## v0.4.10" not in changelog,
             "v0.4.10 changes belong to the combined v0.5.0 release")
 
     release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
     preview_dispatch = (WORKFLOWS / "release-preview-dispatch.yml").read_text(encoding="utf-8")
     stable_dispatch = (WORKFLOWS / "release-dispatch.yml").read_text(encoding="utf-8")
+    queue_retry = (WORKFLOWS / "release-queue-retry.yml").read_text(encoding="utf-8")
     setup_ccache = (ACTIONS / "setup-ccache/action.yml").read_text(encoding="utf-8")
 
     require(
@@ -65,14 +71,13 @@ def main() -> None:
         "cache_channel: ${{ steps.meta.outputs.cache_channel }}" in release,
         "release metadata must expose the v* cache channel",
     )
-    require(
-        "cache_parent_channel: ${{ steps.meta.outputs.cache_parent_channel }}" in release,
-        "release metadata must expose the nearest compatible predecessor cache channel",
-    )
     require("ccache_ref" not in release, "cache channel and cache owner ref must not be conflated")
+    metadata = release.split("\n  release-meta:\n", 1)[1].split("\n  macos-arm64:\n", 1)[0]
     require(
-        release.find("- name: Prune stale release caches") < release.find("- name: Clone"),
-        "stale release caches must be pruned before checkout and cache restoration",
+        "- name: Prune stale release caches" in metadata
+        and metadata.index("- name: Resolve release metadata") < metadata.index("- name: Prune stale release caches")
+        and "CACHE_CHANNEL: ${{ steps.meta.outputs.cache_channel }}" in metadata,
+        "release metadata must validate the cache channel before pruning and before build jobs restore ccache",
     )
     require(
         "github.rest.repos.listBranches" in release
@@ -83,10 +88,6 @@ def main() -> None:
     require(
         'git merge-base --is-ancestor "${branch_commit}" "${source_sha}"' in release,
         "stable releases must verify that the matching v* branch is an ancestor of the tag",
-    )
-    require(
-        "resolve-release-cache-parent.py" in release,
-        "release metadata must resolve the predecessor cache channel from live version branches",
     )
     require(
         "cuda-architecture-compile" not in release,
@@ -112,8 +113,8 @@ def main() -> None:
         "release jobs must build the UI from the checked-out source",
     )
     require(
-        release.count("build/tools/ui/dist/index.html") == 6
-        and release.count(r"build\tools\ui\dist\index.html") == 1,
+        release.count("python3 .ci-workflow/.github/scripts/verify-source-ui.py") == 6
+        and release.count(r"python .ci-workflow\.github\scripts\verify-source-ui.py") == 1,
         "all seven application builds must require source-built UI output",
     )
     require(
@@ -173,7 +174,27 @@ def main() -> None:
     require("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" not in windows_cpu,
             "Windows CPU must not bypass the compiler/STL compatibility check")
 
+    setup_llvm = (ACTIONS / "windows-setup-llvm/action.yml").read_text(encoding="utf-8")
+    require(release.count("uses: ./.ci-workflow/.github/actions/windows-setup-llvm") == 2,
+            "Windows CPU and Vulkan must select compatible LLVM toolchains")
+    require('match_openmp: "true"' in windows_cpu
+            and "GGML_OPENMP_LLVM_VERSION" in setup_llvm
+            and "GGML_OPENMP_INSTALLER_SHA256" in setup_llvm,
+            "CPU LLVM must match the selected source OpenMP version and x64 installer hash")
+    require('$version = "22.1.8"' in setup_llvm and "Get-FileHash" in setup_llvm,
+            "Vulkan LLVM must support the current STL and verify installer integrity")
+    vulkan = release.split("\n  windows-vulkan:\n", 1)[1].split("\n  windows-cuda:\n", 1)[0]
+    require(vulkan.count(r'set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"') == 2
+            and vulkan.count(r'"%ProgramFiles%\LLVM\bin\clang.exe" --version || exit /b 1') == 2,
+            "Vulkan configuration and each build slice must prefer the installed LLVM")
+    require("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" not in vulkan,
+            "Vulkan must not bypass the STL compiler compatibility check")
+
     setup_cuda = (ACTIONS / "windows-setup-cuda/action.yml").read_text(encoding="utf-8")
+    for toolkit, component in (("12.8", "12.8.90"), ("13.5", "13.5.37")):
+        lane = setup_cuda.split(f"- name: Install Cuda Toolkit {toolkit}\n", 1)[1].split("\n    - name:", 1)[0]
+        require(f"cuda_nvml_dev-windows-x86_64-{component}-archive.zip" in lane,
+                f"CUDA {toolkit} must install the NVML development header required by ggml-cuda")
     require("choco install unzip" not in setup_cuda and "unzip '*.zip'" not in setup_cuda,
             "CUDA installation must not depend on Chocolatey unzip or wildcard extraction")
     require(setup_cuda.count("install-cuda-archives.ps1") == 5,
@@ -213,8 +234,8 @@ def main() -> None:
             "all 11 compilation job definitions must restore and checkpoint ccache")
     require(release.count("- name: Clone workflow-owned build helpers") == 11,
             "every build must load its CI helpers independently of the source revision")
-    require(release.count("restore-keys: release-${{ needs.release-meta.outputs.cache_parent_channel }}-") == setup_count,
-            "every backend/toolchain cache must retain the parent-channel fallback")
+    require("restore-keys: release-" not in release,
+            "builds must only restore ccache for the current release version")
     require("CACHE_SAVE_DEADLINE" not in release and "330 * 60" not in release,
             "the old job-start deadline must be removed")
     require(release.count("cache-build-deadline.py -- cmake --build") == build_count,
@@ -225,6 +246,16 @@ def main() -> None:
     require(oneapi_init in sycl_command
             and sycl_command.index(oneapi_init) < sycl_command.index("python3 "),
             "every Ubuntu SYCL compilation slice must initialize oneAPI in its own shell")
+    sycl_configure = sycl.split("      - name: Configure\n", 1)[1].split("      - name: Build with checkpoints\n", 1)[0]
+    for shell_block in (sycl_configure, sycl_command):
+        capture_node = 'ui_node_bin="$(dirname "$(command -v node)")"'
+        restore_node = 'export PATH="${ui_node_bin}:${PATH}"'
+        require(capture_node in shell_block and restore_node in shell_block
+                and shell_block.index(capture_node) < shell_block.index(oneapi_init)
+                < shell_block.index(restore_node),
+                "SYCL configure and build must preserve setup-node ahead of oneAPI's bundled npm")
+        require("node --version" in shell_block and "npm --version" in shell_block,
+                "the effective SYCL UI toolchain must be visible in configure and build logs")
     require(checkpoint_build.count("run: ${{ inputs.command }}") == 3,
             "all three slices must reuse the command including its toolchain environment setup")
     for number in (1, 2, 3):
@@ -275,6 +306,15 @@ def main() -> None:
                 f"{downstream} must wait for the successful-build decision")
     require('options: ["0", "1", "2"]' in release and "inputs.retry_root || github.run_id" in release,
             "automatic retries must have a bounded attempt and stable chain identity")
+    require("\n  workflow_dispatch:\n" in queue_retry and "\n  workflow_run:\n" not in queue_retry
+            and "github.ref == 'refs/heads/main'" in queue_retry,
+            "bot-dispatched releases must explicitly dispatch the main-owned retry workflow")
+    require("inputs.run_id" in queue_retry and "cancel-in-progress: false" in queue_retry,
+            "native queue retry controllers must serialize by target run")
+    require("actions: write" in queue_retry and "checks: read" in queue_retry
+            and "contents: write" not in queue_retry and "persist-credentials: false" in queue_retry
+            and "ref: ${{ github.workflow_sha }}" in queue_retry,
+            "native queue retry code and permissions must belong to the controller workflow")
     require(
         "needs.release-meta.outputs.cache_channel" in release,
         "release cache keys must use the branch cache channel",

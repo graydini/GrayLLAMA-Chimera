@@ -307,6 +307,70 @@ static_assert(sizeof(block_q4_sym16k) == sizeof(ggml_half) + QK4_SYM16K_SUPER + 
 #define QR4_SYM16K 2                             // elems per qs byte
 #define QI4_SYM16K (QK4_SYM16K / (4 * QR4_SYM16K)) // 16 x 32-bit words of qs; two words == one sub-block
 
+// ---- Millie 2 release packing (from tools/millie2: q4_bf16.comp / row.comp) ----
+// One superblock is 32 groups. q4: 16 weights per group, d half + int8 scale per
+// group, 8 code bytes per group. value = (code - 7.5) * d * scale.
+#define QK4_MILLIE2_SUB   16
+#define QK4_MILLIE2_SUPER 32
+#define QK4_MILLIE2 (QK4_MILLIE2_SUB * QK4_MILLIE2_SUPER) // 512 elements
+typedef struct {
+    ggml_half d;                            // fp16 super-scale
+    int8_t    scales[QK4_MILLIE2_SUPER];    // 32 x int8 group scale
+    uint8_t   qs[QK4_MILLIE2 / 2];          // 32 groups x 8 bytes, pairwise nibbles
+} block_q4_millie2;                          // 290 bytes / 512 elements
+static_assert(sizeof(block_q4_millie2) == 290, "wrong q4_millie2 block size/padding");
+
+// Ternary: 128 weights per group, 24 bytes per group = 16-byte non-zero mask +
+// 8-byte sign field indexed by the rank of the non-zero inside the group.
+// value is +/- d * scale, or zero when the mask bit is clear.
+#define QKT_MILLIE2_SUB   128
+#define QKT_MILLIE2_SUPER 32
+#define QKT_MILLIE2 (QKT_MILLIE2_SUB * QKT_MILLIE2_SUPER) // 4096 elements
+#define QKT_MILLIE2_NZ    64                             // sign budget per group
+#define QKT_MILLIE2_GROUP_BYTES 24
+typedef struct {
+    ggml_half d;                                          // fp16 super-scale
+    int8_t    scales[QKT_MILLIE2_SUPER];                  // 32 x int8 group scale
+    uint8_t   qs[QKT_MILLIE2_SUPER * QKT_MILLIE2_GROUP_BYTES]; // 768 bytes of mask+sign
+} block_tq_millie2;                                       // 802 bytes / 4096 elements
+static_assert(sizeof(block_tq_millie2) == 802, "wrong tq_millie2 block size/padding");
+
+// Row-aligned ternary: 2 release groups of 128 per 256-element block, each with
+// its own fp16 group scale (d * int8 scale folded together). Same mask/sign
+// bytes as the release packing, so repacking is a pure byte shuffle.
+#define QKT_MILLIE2G_SUB   128
+#define QKT_MILLIE2G_GROUPS 1
+#define QKT_MILLIE2G (QKT_MILLIE2G_SUB * QKT_MILLIE2G_GROUPS) // 128 elements
+typedef struct {
+    ggml_half d[QKT_MILLIE2G_GROUPS];                     // fp16 block scales
+    int8_t    sc[QKT_MILLIE2G_GROUPS];                    // int8 group scales
+    uint8_t   pad;                                        // keep qs 2-byte aligned
+    uint8_t   qs[QKT_MILLIE2G_GROUPS * QKT_MILLIE2_GROUP_BYTES]; // 24 bytes mask+sign
+} block_tq_millie2g;                                      // 28 bytes / 128 elements
+static_assert(sizeof(block_tq_millie2g) == 28, "wrong tq_millie2g block size/padding");
+
+// PLE-table ternary: 32 elements per block so a 160-wide row is 5 blocks.
+// d is the release scale (fp16 of d_super * int8 group scale); qs holds 4 x
+// 2-bit codes per byte: 0 = zero, 1 = +d, 2 = -d.
+#define QKT_MILLIE2P_SUB 32
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[QKT_MILLIE2P_SUB / 4]; // 8 bytes, 4 codes each, low bits first
+} block_tq_millie2p;
+static_assert(sizeof(block_tq_millie2p) == 10, "wrong tq_millie2p block size/padding");
+
+// Row-aligned q4: 4 release groups of 16 per 64-element block. ne[0] only has to
+// be a multiple of 64, which every projection width in this model satisfies.
+#define QK4_MILLIE2G_SUB    16
+#define QK4_MILLIE2G_GROUPS 4
+#define QK4_MILLIE2G (QK4_MILLIE2G_SUB * QK4_MILLIE2G_GROUPS) // 64 elements
+typedef struct {
+    ggml_half d[QK4_MILLIE2G_GROUPS];
+    int8_t    sc[QK4_MILLIE2G_GROUPS];
+    uint8_t   qs[QK4_MILLIE2G_GROUPS * (QK4_MILLIE2G_SUB/2)]; // 4 x 8 code bytes
+} block_q4_millie2g;                                      // 44 bytes / 64 elements
+static_assert(sizeof(block_q4_millie2g) == 44, "wrong q4_millie2g block size/padding");
+
 
 #define QK4_0 32
 typedef struct {

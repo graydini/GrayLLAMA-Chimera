@@ -43,6 +43,105 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_Q4_MILLIE2G)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs / 2u]);
+    const uint s = iqs / 16u;
+    const float sc = float(data_a[a_offset + ib].d[s]) * float(data_a[a_offset + ib].sc[s]);
+    return sc * (vec2(b & 0xF, b >> 4) - 7.5f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2u]);
+    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2u + 1u]);
+    const uint s = iqs / 16u;
+    const float sc = float(data_a[a_offset + ib].d[s]) * float(data_a[a_offset + ib].sc[s]);
+    return sc * (vec4(b0 & 0xF, b0 >> 4, b1 & 0xF, b1 >> 4) - 7.5f);
+}
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    const uint b = uint(data_a[a_offset + ib].qs[iqs / 2u]);
+    const uint s = iqs / 16u;
+    const float sc = float(data_a[a_offset + ib].d[s]) * float(data_a[a_offset + ib].sc[s]);
+    const float code = float((iqs & 1u) != 0u ? (b >> 4) : (b & 0xF));
+    return FLOAT_TYPE(sc * (code - 7.5f));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0f, 0);
+}
+#endif
+
+#if defined(DATA_A_TQ_MILLIE2G)
+uint tq_millie2g_word(uint ib, uint a_offset, uint w) {
+    return uint(data_a[a_offset + ib].qs[4u*w     ])
+         | uint(data_a[a_offset + ib].qs[4u*w + 1u]) << 8
+         | uint(data_a[a_offset + ib].qs[4u*w + 2u]) << 16
+         | uint(data_a[a_offset + ib].qs[4u*w + 3u]) << 24;
+}
+float tq_millie2g_value(uint ib, uint a_offset, uint idx) {
+    if (idx >= 128u) {
+        return 0.0f;
+    }
+    const uint w = idx / 32u;
+    const uint p = idx % 32u;
+    if (((tq_millie2g_word(ib, a_offset, w) >> p) & 1u) == 0u) {
+        return 0.0f;
+    }
+    uint rank = 0u;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        const uint mw = tq_millie2g_word(ib, a_offset, k);
+        if (k < w) {
+            rank += bitCount(mw);
+        } else if (k == w) {
+            rank += bitCount(mw & ((1u << p) - 1u));
+        }
+    }
+    const uint sw = 4u + rank / 32u;
+    const uint sign_word = tq_millie2g_word(ib, a_offset, sw);
+    return ((sign_word >> (rank % 32u)) & 1u) != 0u ? 1.0f : -1.0f;
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const float d = float(data_a[a_offset + ib].d) * float(data_a[a_offset + ib].sc);
+    return vec2(tq_millie2g_value(ib, a_offset, iqs), tq_millie2g_value(ib, a_offset, iqs + 1u)) * d;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const float d = float(data_a[a_offset + ib].d) * float(data_a[a_offset + ib].sc);
+    return vec4(tq_millie2g_value(ib, a_offset, iqs),
+                tq_millie2g_value(ib, a_offset, iqs + 1u),
+                tq_millie2g_value(ib, a_offset, iqs + 2u),
+                tq_millie2g_value(ib, a_offset, iqs + 3u)) * d;
+}
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    const float d = float(data_a[a_offset + ib].d) * float(data_a[a_offset + ib].sc);
+    return FLOAT_TYPE(tq_millie2g_value(ib, a_offset, iqs) * d);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0f, 0);
+}
+#endif
+
+#if defined(DATA_A_TQ_MILLIE2P)
+float tq_millie2p_value(uint ib, uint a_offset, uint idx) {
+    const uint bits = (uint(data_a[a_offset + ib].qs[idx / 4u]) >> (2u * (idx % 4u))) & 3u;
+    return bits == 0u ? 0.0f : (bits == 1u ? 1.0f : -1.0f);
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const float d = float(data_a[a_offset + ib].d);
+    return vec2(tq_millie2p_value(ib, a_offset, iqs), tq_millie2p_value(ib, a_offset, iqs + 1u)) * d;
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const float d = float(data_a[a_offset + ib].d);
+    return vec4(tq_millie2p_value(ib, a_offset, iqs),
+                tq_millie2p_value(ib, a_offset, iqs + 1u),
+                tq_millie2p_value(ib, a_offset, iqs + 2u),
+                tq_millie2p_value(ib, a_offset, iqs + 3u)) * d;
+}
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    return FLOAT_TYPE(tq_millie2p_value(ib, a_offset, iqs) * float(data_a[a_offset + ib].d));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0f, 0);
+}
+#endif
+
 #if defined(DATA_A_F32)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return data_a[a_offset + ib];
@@ -645,9 +744,35 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_F8_E4M3)
+FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
+    return FLOAT_TYPE(e4m3_to_fp32(data_a[a_offset + ib + iqs]));
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return vec2(e4m3_to_fp32(data_a[idx]), e4m3_to_fp32(data_a[idx + 1]));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
+                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+}
+vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib + iqs;
+    return vec4(e4m3_to_fp32(data_a[idx    ]), e4m3_to_fp32(data_a[idx + 1]),
+                e4m3_to_fp32(data_a[idx + 2]), e4m3_to_fp32(data_a[idx + 3]));
+}
+#endif
+
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(0, 0);
+}
+#endif
+
+#if defined(DATA_A_F8_E4M3)
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1.0, 0.0);
 }
 #endif
 

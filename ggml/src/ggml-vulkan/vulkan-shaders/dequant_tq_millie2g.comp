@@ -1,0 +1,54 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_tq_millie2g data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+uint tqg_word(uint ib, uint w) {
+    return uint(data_a[ib].qs[4u * w])
+         | uint(data_a[ib].qs[4u * w + 1u]) << 8
+         | uint(data_a[ib].qs[4u * w + 2u]) << 16
+         | uint(data_a[ib].qs[4u * w + 3u]) << 24;
+}
+
+void main() {
+    // eight threads per 128-weight block, 32 blocks per workgroup;
+    // thread t handles hpart of word t/2 (16 weights)
+    const uint ib = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x / 8u;
+
+    if (ib >= p.nel / 128u) {
+        return;
+    }
+
+    const uint t    = gl_LocalInvocationID.x % 8u;
+    const uint w    = t / 2u;
+    const uint hpart = t % 2u;
+
+    const float dsc = float(data_a[ib].d) * float(data_a[ib].sc);
+
+    const uint mask_w = tqg_word(ib, w);
+
+    uint prefix = 0u;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        if (k < w) {
+            prefix += bitCount(tqg_word(ib, k));
+        }
+    }
+
+    const uint b_idx = 128u * ib + 32u * w + 16u * hpart;
+
+    [[unroll]] for (uint p = 0u; p < 16u; ++p) {
+        const uint lp = 16u * hpart + p;
+        if (((mask_w >> lp) & 1u) == 0u) {
+            data_b[b_idx + p] = D_TYPE(0.0f);
+            continue;
+        }
+        const uint rank = prefix + uint(bitCount(mask_w & ((1u << lp) - 1u)));
+        const uint sign_word = tqg_word(ib, 4u + rank / 32u);
+        const float sgn = ((sign_word >> (rank % 32u)) & 1u) != 0u ? 1.0f : -1.0f;
+        data_b[b_idx + p] = D_TYPE(dsc * sgn);
+    }
+}

@@ -50,49 +50,11 @@ async function getFileAsBuffer(file: File): Promise<ArrayBuffer> {
 }
 
 /**
- * The PDF's own text page by page, for a PDF sent as page images: "[Page N]" before each page and an end line, or
- * an empty string when it has no usable text layer, as a scan has none.
- * @param file - The PDF file to process
- * @returns Promise resolving to the text layer, or ''
- */
-export async function convertPDFToTextLayer(file: File): Promise<string> {
-	if (!browser) {
-		return '';
-	}
-
-	try {
-		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
-		const pdf = await pdfjs.getDocument({ data: buffer }).promise;
-		const pages: string[] = [];
-
-		for (let i = 1; i <= pdf.numPages; i++) {
-			const page = await pdf.getPage(i);
-			const content = await page.getTextContent();
-			const text = content.items
-				.map((item) => ('str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : ''))
-				.join('');
-
-			pages.push(text.replace(/[ \t]+\n/g, '\n').trim());
-		}
-
-		if (pages.join('').replace(/\s/g, '').length < 80) {
-			return '';
-		}
-
-		return pages.map((text, i) => `[Page ${i + 1}]\n${text}`).join('\n') + '\n[End of text layer]';
-	} catch (error) {
-		console.warn('Could not read the PDF text layer:', error);
-
-		return '';
-	}
-}
-
-/**
  * Extract text content from a PDF file
  * @param file - The PDF file to process
  * @returns Promise resolving to the extracted text content
  */
-export async function convertPdfToText(file: File): Promise<string> {
+export async function convertPDFToText(file: File): Promise<string> {
 	if (!browser) {
 		throw new Error('PDF processing is only available in the browser');
 	}
@@ -128,13 +90,11 @@ export async function convertPdfToText(file: File): Promise<string> {
  * Convert PDF pages to PNG images as data URLs
  * @param file - The PDF file to convert
  * @param dpi - Rendering DPI (default: 108, the scale the app shipped with)
- * @param megapixels - Pixels a page may reach the model with, as the image size setting allows; a page is drawn at least that large (0: the DPI alone)
  * @returns Promise resolving to array of PNG data URLs
  */
-export async function convertPdfToImage(
+export async function convertPDFToImage(
 	file: File,
-	dpi: number = PDF_RENDERING.DEFAULT_DPI,
-	megapixels: number = 0
+	dpi: number = PDF_RENDERING.DEFAULT_DPI
 ): Promise<string[]> {
 	if (!browser) {
 		throw new Error('PDF processing is only available in the browser');
@@ -144,17 +104,10 @@ export async function convertPdfToImage(
 		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
 		const doc = await pdfjs.getDocument({ data: buffer }).promise;
 		const pages: Promise<string>[] = [];
-		const dpiScale = pdfDpiToScale(clampPdfDpi(dpi));
-		const defaultScale = pdfDpiToScale(PDF_RENDERING.DEFAULT_DPI);
+		const scale = pdfDpiToScale(clampPdfDpi(dpi));
 
 		for (let i = 1; i <= doc.numPages; i++) {
 			const page = await doc.getPage(i);
-			const base = page.getViewport({ scale: 1 });
-			// a scan's figures need the pixels the setting allows; the default 108 DPI makes a letter page 1.1 MP
-			const scale =
-				megapixels > 0
-					? Math.max(dpiScale, Math.sqrt((megapixels * 1e6) / (base.width * base.height)))
-					: dpiScale;
 			const viewport = page.getViewport({ scale });
 			const canvas = document.createElement('canvas');
 			const ctx = canvas.getContext('2d');
@@ -174,10 +127,7 @@ export async function convertPdfToImage(
 
 			pages.push(
 				task.promise.then(() => {
-					// a page drawn large is a scan photo by now: JPEG keeps it a few times smaller than PNG
-					return scale > defaultScale
-						? canvas.toDataURL(MimeTypeImage.JPEG, 0.92)
-						: canvas.toDataURL(MimeTypeImage.PNG);
+					return canvas.toDataURL(MimeTypeImage.PNG);
 				})
 			);
 		}
@@ -198,7 +148,7 @@ export async function convertPdfToImage(
  * @param file - The file to check
  * @returns True if the file is a PDF
  */
-export function isPdfMimeFile(file: File): boolean {
+export function isPdfFile(file: File): boolean {
 	return file.type === MimeTypeApplication.PDF;
 }
 

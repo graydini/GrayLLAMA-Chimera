@@ -124,12 +124,12 @@ std::unique_ptr<llm_graph_context> llama_model_sensenova_loop::build_arch_graph(
         if (!layers[hparams.n_layer()].nextn.eh_proj) {
             throw std::runtime_error("SenseNova Loop MTP weights are not loaded");
         }
-        return std::make_unique<llama_model_qwen35::graph_mtp>(*this, params);
+        return std::make_unique<llama_model_qwen35::graph_mtp>(params);
     }
     if (layers.empty() || !layers.front().attn_norm) {
         throw std::runtime_error("SenseNova Loop main model weights are not loaded");
     }
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::build_route(
@@ -185,16 +185,13 @@ ggml_tensor * llama_model_sensenova_loop::graph::build_merge(
     return ggml_reshape_3d(ctx0, ggml_concat(ctx0, a, b, 0), n_embd, 2, nt);
 }
 
-llama_model_sensenova_loop::graph::graph(const llama_model & model, const llm_graph_params & params) : graph_base(model, params) {
+llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : graph_base(params) {
     const auto & loop = static_cast<const llama_model_sensenova_loop &>(model);
     auto * inp = build_inp_mem_hybrid();
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
     ggml_tensor * streams = nullptr;
-
-    int sections[4];
-    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -214,7 +211,7 @@ llama_model_sensenova_loop::graph::graph(const llama_model & model, const llm_gr
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);

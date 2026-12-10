@@ -72,7 +72,7 @@ int main(int argc, char ** argv) {
     params.n_predict = 256;
 
     // reuse the standard arg parser; -o (out_file) holds the trace path
-    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) {
+    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
     // output path via env — the arg registry has no free slot for this example

@@ -103,11 +103,15 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 const bool unified = (mem_attn->get_kv_n_stream() == 1);
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
+                // The trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch so
+                // that the rollback snapshots remain valid. That only constrains batches that
+                // are themselves that short - i.e. decode batches. Applying it to a long prompt
+                // chunk under unified KV shatters the chunk into tiny ubatches (measured 5x on
+                // the 9B with --decision-seqs + MTP); a prompt chunk never rolls back.
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+                const bool     short_batch = balloc.get_n_tokens() <= (int64_t) n_rs_seq + 1;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, (n_rs_seq > 0 && short_batch) ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {

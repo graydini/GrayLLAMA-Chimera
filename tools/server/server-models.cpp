@@ -1105,6 +1105,96 @@ void server_models::load_startup_models() {
     }
 }
 
+void server_models::start_supervisor() {
+    bool expected = false;
+    if (!supervisor_started.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    std::thread([this]() {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            try {
+                supervise_tick();
+            } catch (const std::exception & e) {
+                SRV_WRN("model supervisor tick failed: %s\n", e.what());
+            }
+        }
+    }).detach();
+
+#if defined(_WIN32)
+    // The desktop that owns the card has to stay lit: with no active display the driver parks
+    // the GPU at P5 (~658 MHz of 1531 on a GTX 970) and CUDA throughput roughly halves. The
+    // engine runs in the console session, so it is the right process to hold the display on.
+    std::thread(display_hold_loop).detach();
+    SRV_INF("%s", "holding the display awake so the GPU does not drop out of its full clock state\n");
+#endif
+}
+
+void server_models::supervise_tick() {
+    const int64_t now = ggml_time_ms();
+    std::vector<std::string> to_unload;
+    std::vector<std::string> to_load;
+    {
+        std::unique_lock<std::mutex> lk(mutex);
+        if (is_reloading) {
+            return;
+        }
+        for (const auto & [name, inst] : mapping) {
+            const auto & meta = inst.meta;
+            if (meta.idle_unload_seconds <= 0 || inst.req_count != 0 || !meta.is_ready_or_sleep()) {
+                continue;
+            }
+            if (stopping_models.count(name) > 0) {
+                continue; // already on its way out
+            }
+            if (now - meta.last_used >= (int64_t) meta.idle_unload_seconds * 1000) {
+                to_unload.push_back(name);
+            }
+        }
+        for (const auto & [name, inst] : mapping) {
+            const auto & meta = inst.meta;
+            if (!meta.resident || meta.is_running()) {
+                continue;
+            }
+            if (std::find(to_unload.begin(), to_unload.end(), name) != to_unload.end()) {
+                continue;
+            }
+            // a request already waiting for this model will load it itself
+            if (!sched->queue_empty(lk)) {
+                continue;
+            }
+            // only when a slot is free: reloading a resident model while the transient one still
+            // holds the only slot would evict that one and make the two swap forever
+            if (!sched->has_capacity(lk)) {
+                continue;
+            }
+            to_load.push_back(name);
+        }
+    }
+    for (const auto & name : to_unload) {
+        SRV_INF("model name=%s passed its idle unload time, unloading it\n", name.c_str());
+        unload(name);
+    }
+    for (const auto & name : to_load) {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it == mapping.end() || it->second.meta.is_running()) {
+                continue;
+            }
+        }
+        SRV_INF("resident model name=%s is not loaded, loading it back\n", name.c_str());
+        std::thread([this, name]() {
+            try {
+                load(name);
+            } catch (const std::exception & e) {
+                SRV_WRN("could not reload resident model name=%s: %s\n", name.c_str(), e.what());
+            }
+        }).detach();
+    }
+}
+
 void server_models::update_meta(const std::string & name, const server_model_meta & meta) {
     std::lock_guard<std::mutex> lk(mutex);
     auto it = mapping.find(name);
@@ -1671,6 +1761,31 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
                 throw std::runtime_error("request cancelled while waiting for model name=" + name);
             }
 
+            // the model holding the slot may only have become evictable after we queued (it
+            // finished loading, or its request ended), and a freshly loaded model never fires
+            // the idle event that would free the slot: keep looking instead of waiting forever
+            if (queued && status == SERVER_MODEL_STATUS_UNLOADED &&
+                    !sched->has_capacity(lk) && evict_attempts < 8) {
+                std::string v = sched->pick_victim(lk, name);
+                if (!v.empty()) {
+                    evict_attempts++;
+                    SRV_INF("evicting idle LRU name=%s to make room for queued name=%s\n", v.c_str(), name.c_str());
+                    lk.unlock();
+                    unload(v);
+                    {
+                        // wait for the slot to actually free up, otherwise the next pass would
+                        // pick the same model again and spin
+                        std::unique_lock<std::mutex> lk_wait(mutex);
+                        cv.wait_for(lk_wait, std::chrono::seconds(30), [this, &v]() {
+                            auto it2 = mapping.find(v);
+                            return it2 == mapping.end() || !it2->second.meta.is_running();
+                        });
+                    }
+                    lk.lock();
+                    continue;
+                }
+            }
+
             // our turn: our model is at the head, and a slot really did free up
             if (status == SERVER_MODEL_STATUS_UNLOADED && sched->try_claim(lk, name)) {
                 lk.unlock();
@@ -1965,6 +2080,31 @@ static void res_err(std::unique_ptr<server_http_res> & res, const json & error_d
     res->data = safe_json_to_str({{ "error", error_data }});
 }
 
+// the model a request falls back to when it names none: the resident one (always hot), else the
+// first visible preset. keeps plain /v1/chat/completions clients working after the speech model
+// was used last, instead of failing them with "model name is missing from the request"
+static std::string default_model_name(server_models & models) {
+    auto all = models.get_all_meta();
+    std::string first_visible;
+    for (const auto & m : all) {
+        if (m.hidden) {
+            continue;
+        }
+        if (m.resident) {
+            return m.name;
+        }
+        if (first_visible.empty()) {
+            first_visible = m.name;
+        }
+    }
+    return first_visible;
+}
+
+// the speech routes must never fall back to the LLM: a speech request without a model is an error
+static bool is_speech_route(const std::string & path) {
+    return path.find("audio") != std::string::npos;
+}
+
 static bool router_validate_model(std::string & name, server_models & models, bool models_autoload, std::unique_ptr<server_http_res> & res) {
     if (name.empty()) {
         res_err(res, format_error_response("model name is missing from the request", ERROR_TYPE_INVALID_REQUEST));
@@ -2071,6 +2211,9 @@ void server_models_routes::init_routes() {
     this->proxy_get = [this](const server_http_req & req) {
         std::string method = "GET";
         std::string name = req.get_param("model");
+        if (name.empty() && !is_speech_route(req.path)) {
+            name = default_model_name(models);
+        }
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
         if (!router_validate_model(name, models, autoload, error_res)) {
@@ -2104,6 +2247,12 @@ void server_models_routes::init_routes() {
         std::string method = "POST";
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
+        if (name.empty() && !is_speech_route(req.path)) {
+            name = default_model_name(models);
+            if (!name.empty()) {
+                SRV_INF("request without a model, routing it to the default model name=%s\n", name.c_str());
+            }
+        }
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
         if (!router_validate_model(name, models, autoload, error_res)) {
@@ -2129,6 +2278,20 @@ void server_models_routes::init_routes() {
         // client may have dropped during the wait (page reload) and the session buffer must
         // still receive the generation for a later resume
         return models.proxy_request(req, method, name, true, waited && ticket != 0); // update last usage for POST request only
+    };
+
+    this->proxy_delete = [this](const server_http_req & req) {
+        std::string method = "DELETE";
+        std::string name = req.get_param("model");
+        bool autoload = is_autoload(params, req);
+        auto error_res = std::make_unique<server_http_res>();
+        if (!router_validate_model(name, models, autoload, error_res)) {
+            return error_res;
+        }
+        if (autoload) {
+            models.ensure_model_ready(name, req.should_stop);
+        }
+        return models.proxy_request(req, method, name, false);
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {

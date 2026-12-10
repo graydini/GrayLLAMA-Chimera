@@ -28,6 +28,77 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
         case 64: type = LLM_TYPE_27B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // Optional runtime loop window: execute the trunk blocks [loop_start, loop_end)
+    // `loop_count` times. Every revisit is its own cache slot with its own KV, convolution and
+    // recurrent state, placed after the physical blocks and aliasing their weights, so the same
+    // GGUF runs looped without a conversion step. The slots are indexed by physical block, so
+    // execution order lives in `loop_plan`.
+    if (params.loop_count > 1) {
+        const int32_t n_phys = (int32_t) hparams.n_layer();
+        const int32_t start  = params.loop_start;
+        const int32_t end    = params.loop_end;
+        const int32_t count  = params.loop_count;
+        if (start < 0 || end <= start || end > n_phys) {
+            throw std::runtime_error(format("%s: invalid loop window [%d, %d) for %d blocks",
+                    __func__, start, end, n_phys));
+        }
+        const uint32_t width = (uint32_t) (end - start);
+        const uint64_t extra = (uint64_t) (count - 1) * width;
+        if (n_phys + extra > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error(format("%s: loop window needs %llu cache slots, the maximum is %d",
+                    __func__, (unsigned long long) (n_phys + extra), LLAMA_MAX_LAYERS));
+        }
+        if (hparams.n_layer_nextn > 0) {
+            LLAMA_LOG_WARN("%s: the loop window replaces the NextN layout, MTP is disabled\n", __func__);
+        }
+        for (uint32_t s = 0; s < extra; ++s) {
+            const uint32_t dst = (uint32_t) n_phys + s;
+            const uint32_t src = (uint32_t) start + s % width;
+            hparams.n_head_arr[dst]        = hparams.n_head_arr[src];
+            hparams.n_head_kv_arr[dst]     = hparams.n_head_kv_arr[src];
+            hparams.n_ff_arr[dst]          = hparams.n_ff_arr[src];
+            hparams.n_ff_exp_arr[dst]      = hparams.n_ff_exp_arr[src];
+            hparams.n_expert_used_arr[dst] = hparams.n_expert_used_arr[src];
+            hparams.is_swa_impl[dst]       = hparams.is_swa_impl[src];
+            hparams.is_recr_impl[dst]      = hparams.is_recr_impl[src];
+        }
+        hparams.n_layer_all   = (uint32_t) (n_phys + extra);
+        hparams.n_layer_nextn = 0;
+        hparams.loop_start    = (uint32_t) start;
+        hparams.loop_end      = (uint32_t) end;
+        hparams.loop_count    = (uint32_t) count;
+        loop_slots            = (uint32_t) extra;
+
+        layer_tensor_sources.resize(hparams.n_layer_all);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            layer_tensor_sources[il] = physical_layer(il);
+        }
+
+        // execution order: prelude, the window, its extra revisits, the postlude
+        loop_plan.reserve(hparams.n_layer_all);
+        for (int32_t il = 0; il < start; ++il) {
+            loop_plan.push_back((uint32_t) il);
+        }
+        for (int32_t pass = 0; pass < count; ++pass) {
+            for (uint32_t il = 0; il < width; ++il) {
+                loop_plan.push_back(pass == 0 ? (uint32_t) start + il : (uint32_t) n_phys + (pass - 1)*width + il);
+            }
+        }
+        for (int32_t il = end; il < n_phys; ++il) {
+            loop_plan.push_back((uint32_t) il);
+        }
+        LLAMA_LOG_INFO("%s: loop window [%d, %d) x %d -> %u cache slots from %d physical blocks\n",
+                __func__, start, end, count, hparams.n_layer_all, n_phys);
+    }
+}
+
+uint32_t llama_model_qwen35::physical_layer(uint32_t il) const {
+    if (loop_slots == 0 || il < hparams.n_layer_all - loop_slots) {
+        return il;
+    }
+    const uint32_t width = hparams.loop_end - hparams.loop_start;
+    return hparams.loop_start + (il - (hparams.n_layer_all - loop_slots)) % width;
 }
 
 void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
@@ -160,7 +231,11 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    // A loop window executes the cache slots in `loop_plan` order instead of 0..n_layer.
+    const auto & q35 = static_cast<const llama_model_qwen35 &>(model);
+    const int n_exec = q35.loop_plan.empty() ? n_layer : (int) q35.loop_plan.size();
+    for (int ie = 0; ie < n_exec; ++ie) {
+        const int il = q35.loop_plan.empty() ? ie : (int) q35.loop_plan[ie];
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -179,7 +254,7 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (ie == n_exec - 1 && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }

@@ -2202,6 +2202,18 @@ struct llama_model_afmoe : public llama_model_base {
 };
 
 
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_beam : public llama_model_base {
     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2731,6 +2743,12 @@ struct llama_model_qwen35 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
 
     std::vector<uint32_t> layer_tensor_sources;
+
+    // number of extra cache slots created by the runtime loop window (0 = no loop), and the
+    // cache-slot execution order when the window is active
+    uint32_t loop_slots = 0;
+    std::vector<uint32_t> loop_plan;
+    uint32_t physical_layer(uint32_t il) const;
 
     struct graph_base : public llm_build_delta_net_base {
         graph_base(const llama_model & model, const llm_graph_params & params) :

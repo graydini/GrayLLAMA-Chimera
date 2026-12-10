@@ -3152,6 +3152,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_SLOTS"));
     add_opt(common_arg(
+        {"--loop-start"}, "N",
+        "first trunk block of the re-executed loop window (Qwen3.5 hybrid models, default: -1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_start = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-end"}, "N",
+        "one past the last trunk block of the re-executed loop window (default: -1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_end = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-count"}, "N",
+        "how many times the loop window [--loop-start, --loop-end) executes (default: 1 = off)\n",
+        [](common_params & params, int value) {
+            params.loop_count = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--prefill-experts"}, "N",
         "number of experts to use during prefill instead of the model value (default: model value)\n",
         [](common_params & params, int value) {
@@ -5095,6 +5116,116 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.tts_speaker_file = value;
         }
     ).set_examples({LLAMA_EXAMPLE_TTS}));
+    add_opt(common_arg(
+        {"--tts-voices-dir"}, "PATH",
+        "directory of reference voices listed by /v1/voices and served by /v1/voices/<id>\n"
+        "used by POST /v1/audio/speech (wav, mp3, flac)",
+        [](common_params & params, const std::string & value) {
+            params.tts_voices_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TTS_VOICES_DIR"));
+    add_opt(common_arg(
+        {"--tts-ui-dir"}, "PATH",
+        "directory of static files served under /audio/ (the audio UI); leaves / for the built-in web UI",
+        [](common_params & params, const std::string & value) {
+            params.tts_ui_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TTS_UI_DIR"));
+
+    add_opt(common_arg(
+        {"--voxcpm-model"}, "PATH",
+        "serve the VoxCPM voice engine from this binary instead of loading an LLM: "
+        "/v1/audio/speech, /v1/voices and /v1/voices/<id> on --host/--port",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_model = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_MODEL"));
+    add_opt(common_arg(
+        {"--voxcpm-voices-dir"}, "PATH",
+        "prompt/reference feature store used by the VoxCPM voice engine (manifest.json + prompt_feat.bin)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_voices_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_VOICES_DIR"));
+    add_opt(common_arg(
+        {"--voxcpm-catalog-dir"}, "PATH",
+        "CelebVox2 root with aac/<speaker>/**/*.m4a; every mapped speaker with audio is served by /v1/voices",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_catalog_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CATALOG_DIR"));
+    add_opt(common_arg(
+        {"--voxcpm-catalog-csv"}, "PATH",
+        "speaker id -> name map for the catalog (defaults to <catalog-dir>/voxceleb2_to_names.csv)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_catalog_csv = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CATALOG_CSV"));
+    add_opt(common_arg(
+        {"--voxcpm-cache-dir"}, "PATH",
+        "where reference clips are transcoded to wav on first use (defaults under --voxcpm-voices-dir)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_cache_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CACHE_DIR"));
+    add_opt(common_arg(
+        {"--voxcpm-ffmpeg"}, "PATH",
+        "ffmpeg executable used to transcode catalog clips (m4a is not decodable without it)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_ffmpeg = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_FFMPEG"));
+    add_opt(common_arg(
+        {"--voxcpm-ytdlp"}, "PATH",
+        "yt-dlp executable used to fetch YouTube reference clips (default: next to ffmpeg, then PATH)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_ytdlp = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_YTDLP"));
+    add_opt(common_arg(
+        {"--voxcpm-timesteps"}, "N",
+        "default inference timesteps for the VoxCPM voice engine (default: 6)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_timesteps = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_TIMESTEPS"));
+    add_opt(common_arg(
+        {"--voxcpm-chunk-target-chars"}, "N",
+        "chars of text one VoxCPM pass speaks; longer text is split on sentence boundaries "
+        "and each part continues the audio of the part before it (default: 240)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_chunk_target_chars = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CHUNK_TARGET_CHARS"));
+    add_opt(common_arg(
+        {"--voxcpm-chunk-max-chars"}, "N",
+        "hard ceiling for one VoxCPM part; only a single run-on sentence ever reaches it (default: 400)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_chunk_max_chars = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CHUNK_MAX_CHARS"));
+    add_opt(common_arg(
+        {"--voxcpm-max-decode-steps"}, "N",
+        "decode budget for one VoxCPM pass, in ~0.16 s frames; the engine's own cap of 64-128 "
+        "truncates a part mid-word, so this has to sit above it (default: 1200)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_max_decode_steps = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_MAX_DECODE_STEPS"));
+    add_opt(common_arg(
+        {"--voxcpm-threads"}, "N",
+        "CPU threads for the VoxCPM voice engine (default: 4)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm_threads = std::stoi(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_THREADS"));
+    add_opt(common_arg(
+        {"--voxcpm-cpu"},
+        "keep the VoxCPM voice engine on the CPU",
+        [](common_params & params) {
+            params.voxcpm_cpu = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VOXCPM_CPU"));
 
     //
     // diffusion params
@@ -5415,6 +5546,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"models-resident"}, "0|1",
+        "in server router mode, keep this model hot: it is loaded at startup, reloaded as soon as the card has room, never idle-unloaded, and only given up when another model needs its slot",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_MODELS_RESIDENT).set_preset_only());
+
+    args.push_back(common_arg(
+        {"models-idle-seconds"}, "N",
+        "in server router mode, unload this model after N seconds without requests (0 = never); used for models that are only needed briefly, like a speech model",
+        [](common_params &, int) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_MODELS_IDLE_SECONDS).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

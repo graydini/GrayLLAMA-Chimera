@@ -1938,6 +1938,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.moe_cache_profile = params.moe_cache_profile.c_str();
     }
     mparams.moe_cache_slots = params.moe_cache_slots;
+    mparams.loop_start      = params.loop_start;
+    mparams.loop_end        = params.loop_end;
+    mparams.loop_count      = params.loop_count;
 
     return mparams;
 }
@@ -1947,7 +1950,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel + params.n_seq_decision; // decision sequences sit above the slots
-    cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    cparams.n_rs_seq          = getenv("LLAMA_RS_SEQ_0") ? 0 : params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

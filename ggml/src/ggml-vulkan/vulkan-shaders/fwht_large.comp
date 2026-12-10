@@ -6,11 +6,19 @@
 // memory. Here one workgroup handles one row: each thread holds N/BLOCK_SIZE values,
 // the strided ones are combined in registers, and only the BLOCK_SIZE-wide stages go
 // through shared memory.
+//
+// The stages below the subgroup width are a butterfly between lanes that already hold
+// the pair in registers, so they run as a shuffle and never touch shared memory: on a
+// 64-wide subgroup only the last two shared-memory stages (h = 64, 128 of 256) remain,
+// down from eight, which removes six 16 KB shared-memory round trips and twelve barriers
+// per row.
 
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 layout(constant_id = 1) const uint N = 4096;
+layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -47,21 +55,32 @@ void main() {
         reg[i] = data_a[src_offset + row_offset + i * BLOCK_SIZE + tid] * scale;
     }
 
-    // stages below BLOCK_SIZE pair threads that hold neighbouring chunks
+    // stages below BLOCK_SIZE pair threads that hold neighbouring chunks. While the
+    // partner is inside the subgroup the pair is already in registers and shuffles,
+    // so shared memory is only used for the wider strides.
     [[unroll]]
     for (uint h = 1; h < BLOCK_SIZE; h <<= 1) {
-        [[unroll]]
-        for (uint i = 0; i < EL_W; ++i) {
-            shmem[i * BLOCK_SIZE + tid] = reg[i];
+        if (h < SUBGROUP_SIZE) {
+            [[unroll]]
+            for (uint i = 0; i < EL_W; ++i) {
+                const float val = reg[i];
+                const float other = subgroupShuffleXor(val, h);
+                reg[i] = (tid & h) == 0 ? val + other : other - val;
+            }
+        } else {
+            [[unroll]]
+            for (uint i = 0; i < EL_W; ++i) {
+                shmem[i * BLOCK_SIZE + tid] = reg[i];
+            }
+            barrier();
+            [[unroll]]
+            for (uint i = 0; i < EL_W; ++i) {
+                const float val = reg[i];
+                const float other = shmem[i * BLOCK_SIZE + tid ^ h];
+                reg[i] = (tid & h) == 0 ? val + other : other - val;
+            }
+            barrier();
         }
-        barrier();
-        [[unroll]]
-        for (uint i = 0; i < EL_W; ++i) {
-            const float val = reg[i];
-            const float other = shmem[i * BLOCK_SIZE + (tid ^ h)];
-            reg[i] = (tid & h) == 0 ? val + other : other - val;
-        }
-        barrier();
     }
 
     // strides of at least BLOCK_SIZE stay within one thread's registers

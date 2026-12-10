@@ -60,6 +60,8 @@ uint mm_load_vec_a() {
     case GGML_TYPE_Q5_1:
         return 8u;
     case GGML_TYPE_Q2_0:
+    case GGML_TYPE_PQ2_0:
+    case GGML_TYPE_PTQ1_0:
     case GGML_TYPE_Q5_0:
     case GGML_TYPE_Q8_0:
     case GGML_TYPE_Q2_K:
@@ -97,6 +99,8 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 // Unpacked struct aliases
 layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
 layout (binding = 0) readonly buffer BUF_Q2_0     { block_q2_0 data[];     } a_q2_0;
+layout (binding = 0) readonly buffer BUF_PQ2_0    { block_pq2_0 data[];    } a_pq2_0;
+layout (binding = 0) readonly buffer BUF_PTQ1_0   { block_ptq1_0 data[];   } a_ptq1_0;
 layout (binding = 0) readonly buffer BUF_Q2_K     { block_q2_K data[];     } a_q2_k;
 layout (binding = 0) readonly buffer BUF_Q3_K     { block_q3_K data[];     } a_q3_k;
 layout (binding = 0) readonly buffer BUF_Q4_K     { block_q4_K data[];     } a_q4_k;
@@ -105,6 +109,7 @@ layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
 // Packed16 aliases
+layout (binding = 0) readonly buffer BUF_PTQ1_0_P16 { block_ptq1_0_packed16 data[]; } a_ptq1_0_p16;
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
 layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
 layout (binding = 0) readonly buffer BUF_Q8_0_P16   { block_q8_0_packed16 data[];   } a_q8_0_p16;
@@ -186,13 +191,31 @@ layout(constant_id = 12) const uint SHMEM_STRIDE_PAD = 4;
 layout(constant_id = 13) const bool APPLY_SLM_A_RESHAPE = false;
 #endif
 #else
-const uint SHMEM_STRIDE_PAD = 1;
+const uint SHMEM_STRIDE_PAD = 1u;
 const bool APPLY_SLM_A_RESHAPE = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
+#ifdef A_PACKED16
+// fp32-only (no fp16 arithmetic) variant: the dequantized weight tile is kept as packed
+// f16 bit patterns, two values per 4-byte slot. packHalf2x16/unpackHalf2x16 are core
+// GLSL packing and need no shaderFloat16 support. The dequantized ternary weight is
+// d * {-1,0,+1} with d an f16, so the packed value is exact.
+shared uint buf_a16[BM * SHMEM_STRIDE];
+#else
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+#endif
+#ifdef B_PACKED16
+// fp32-only (no fp16 arithmetic) variant: the staged B tile is kept as packed f16
+// bit patterns, so a slot holds two values in 4 bytes instead of 8. unpackHalf2x16
+// and packHalf2x16 are core GLSL packing and need no shaderFloat16 support. Besides
+// halving the B-side shared-memory bytes per FMA, this makes the BK/2+1 slot stride
+// an odd 32-bit word stride, which removes the even-stride bank aliasing of the
+// float2 layout.
+shared uint buf_b16[BN * SHMEM_STRIDE];
+#else
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+#endif
 
 #define NUM_WARPS (BLOCK_SIZE / WARP)
 
@@ -386,10 +409,12 @@ void main() {
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint j = 0; j < TM; j++) {
                 #if defined(DATA_A_F32) || defined(DATA_A_F16)
-                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];
-                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];
+                    cache_a[wsir * TM + j].xy = buf_a[a_shmem_index(warp_r * WM + wsir * WSUBM + tiwr * TM + j, 2 * i)];
+                    cache_a[wsir * TM + j].zw = buf_a[a_shmem_index(warp_r * WM + wsir * WSUBM + tiwr * TM + j, 2 * i + 1)];
+                #elif defined(A_PACKED16)
+                    cache_a[wsir * TM + j] = unpackHalf2x16(buf_a16[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i]);
                 #else
-                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                    cache_a[wsir * TM + j] = buf_a[a_shmem_index(warp_r * WM + wsir * WSUBM + tiwr * TM + j, i)];
                 #endif
                 }
             }
@@ -397,10 +422,12 @@ void main() {
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                 #if defined(DATA_A_F32) || defined(DATA_A_F16)
-                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];
-                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];
+                    cache_b.xy = buf_b[b_shmem_index(warp_c * WN + wsic * WSUBN + tiwc * TN + cc, 2 * i)];
+                    cache_b.zw = buf_b[b_shmem_index(warp_c * WN + wsic * WSUBN + tiwc * TN + cc, 2 * i + 1)];
+                #elif defined(B_PACKED16)
+                    cache_b = unpackHalf2x16(buf_b16[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i]);
                 #else
-                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                    cache_b = buf_b[b_shmem_index(warp_c * WN + wsic * WSUBN + tiwc * TN + cc, i)];
                 #endif
 
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {

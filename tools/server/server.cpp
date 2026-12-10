@@ -5,6 +5,7 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-voxcpm.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -132,11 +133,16 @@ static bool server_prepare_params(common_params & params, server_role_type role_
     }
 
     // decision branches fork from the prompt with llama_memory_seq_cp; a unified KV cache lets
-    // them share the prompt's cells instead of copying them between per-sequence streams
-    if (params.n_seq_decision > 0 && !params.kv_unified) {
+    // them share the prompt's cells instead of copying them between per-sequence streams.
+    // Sharing is only an optimisation: with -no-kvu the fork copies the cells and everything
+    // still works. Keep the forced unified pool off when the user asked for the per-sequence
+    // layout, because unified KV multiplies the cost of speculative decoding's recurrent
+    // snapshots and nextn rows on every prompt chunk (measured 6x slower prefill on the 9B).
+    if (params.n_seq_decision > 0 && !params.kv_unified && getenv("LLAMA_NO_KVU") == nullptr) {
         SRV_INF("--decision-seqs %d: enabling the unified KV cache\n", params.n_seq_decision);
         params.kv_unified = true;
     }
+
 
     // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c
     // or with -c 0 for max context

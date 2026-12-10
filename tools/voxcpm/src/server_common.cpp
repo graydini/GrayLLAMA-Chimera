@@ -1,0 +1,1529 @@
+#include "voxcpm/server_common.h"
+
+#include "voxcpm/audio_io.h"
+#include "voxcpm/context.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+
+namespace voxcpm {
+
+namespace {
+
+using json = nlohmann::json;
+
+[[noreturn]] void fail(const std::string& message) {
+    throw std::runtime_error(message);
+}
+
+int env_int_or_default(const char* name, int default_value) {
+    const char* raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') {
+        return default_value;
+    }
+
+    try {
+        return std::max(1, std::stoi(raw));
+    } catch (const std::exception&) {
+        return default_value;
+    }
+}
+
+std::filesystem::path manifest_path_for(const std::string& root, const std::string& id) {
+    return std::filesystem::path(root) / id / "manifest.json";
+}
+
+std::filesystem::path prompt_path_for(const std::string& root, const std::string& id) {
+    return std::filesystem::path(root) / id / "prompt_feat.bin";
+}
+
+std::filesystem::path reference_path_for(const std::string& root, const std::string& id) {
+    return std::filesystem::path(root) / id / "reference_feat.bin";
+}
+
+constexpr int32_t kAudioStartToken = 101;
+constexpr int32_t kRefAudioStartToken = 103;
+constexpr int32_t kRefAudioEndToken = 104;
+
+enum class PaddingMode {
+    Left,
+    Right,
+};
+
+struct PreparedConditioning {
+    std::vector<int32_t> full_text_tokens;
+    std::vector<int32_t> text_mask;
+    std::vector<int32_t> feat_mask;
+    std::vector<float> feat;
+};
+
+size_t skip_ascii_whitespace(const std::string& text, size_t pos) {
+    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
+        ++pos;
+    }
+    return pos;
+}
+
+std::pair<std::string, bool> strip_hifi_control_prefix(const std::string& text) {
+    const size_t start = skip_ascii_whitespace(text, 0);
+    if (start >= text.size()) {
+        return {text, false};
+    }
+
+    size_t content_start = std::string::npos;
+    size_t close_pos = std::string::npos;
+    size_t close_len = 0;
+    if (text.compare(start, 1, "(") == 0) {
+        content_start = start + 1;
+        close_pos = text.find(')', content_start);
+        close_len = 1;
+    } else if (text.compare(start, 3, "（") == 0) {
+        content_start = start + 3;
+        close_pos = text.find("）", content_start);
+        close_len = 3;
+    }
+    if (close_pos == std::string::npos) {
+        return {text, false};
+    }
+
+    const size_t next = skip_ascii_whitespace(text, close_pos + close_len);
+    return {text.substr(next), true};
+}
+
+void write_binary_file(const std::filesystem::path& path, const std::vector<float>& values) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) {
+        fail("Failed to open file for writing: " + path.string());
+    }
+    out.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
+}
+
+std::vector<float> read_binary_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        fail("Failed to open file for reading: " + path.string());
+    }
+    const std::streamsize size = in.tellg();
+    if (size < 0 || (size % static_cast<std::streamsize>(sizeof(float))) != 0) {
+        fail("Invalid prompt feature blob: " + path.string());
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<float> values(static_cast<size_t>(size) / sizeof(float), 0.0f);
+    in.read(reinterpret_cast<char*>(values.data()), size);
+    return values;
+}
+
+void pad_audio_for_patch_alignment(std::vector<float>& audio, size_t patch_len, PaddingMode mode) {
+    if (patch_len == 0 || audio.empty() || (audio.size() % patch_len) == 0) {
+        return;
+    }
+    const size_t padding = patch_len - (audio.size() % patch_len);
+    if (mode == PaddingMode::Left) {
+        audio.insert(audio.begin(), padding, 0.0f);
+    } else {
+        audio.insert(audio.end(), padding, 0.0f);
+    }
+}
+
+std::vector<float> extract_prompt_features(AudioVAE& audio_vae,
+                                           VoxCPMBackend& backend,
+                                           std::vector<float> audio,
+                                           int sample_rate,
+                                           int patch_size,
+                                           int feat_dim) {
+    VoxCPMContext graph_ctx(ContextType::Graph, 32768, 262144);
+    ggml_tensor* latent = audio_vae.encode(graph_ctx, backend, audio, sample_rate);
+    if (!latent) {
+        fail("Failed to build AudioVAE encode graph");
+    }
+
+    ggml_cgraph* graph = graph_ctx.new_graph();
+    ggml_tensor* patch_major = ggml_cont(graph_ctx.raw_context(), ggml_transpose(graph_ctx.raw_context(), latent));
+    graph_ctx.build_forward(graph, patch_major);
+    backend.reserve_compute_memory(graph, "server.audio_vae.encode");
+    backend.alloc_graph(graph, "server.audio_vae.encode");
+    const auto& preprocessed = audio_vae.last_preprocessed_audio();
+    backend.tensor_set(audio_vae.last_input_tensor(), preprocessed.data(), 0, preprocessed.size() * sizeof(float));
+    if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+        fail("AudioVAE encode failed");
+    }
+
+    const int total_patches = static_cast<int>(latent->ne[0]);
+    const int latent_dim = static_cast<int>(latent->ne[1]);
+    if (latent_dim != feat_dim) {
+        fail("Prompt latent dim mismatch");
+    }
+    if (total_patches % patch_size != 0) {
+        fail("Prompt latent patches are not divisible by patch size");
+    }
+
+    const int audio_length = total_patches / patch_size;
+    std::vector<float> features(static_cast<size_t>(audio_length) * patch_size * feat_dim, 0.0f);
+    backend.tensor_get(patch_major, features.data(), 0, features.size() * sizeof(float));
+    return features;
+}
+
+PreparedConditioning build_conditioning(ChineseCharSplitTokenizer& split_tokenizer,
+                                        const std::string& effective_target_text,
+                                        const PromptFeatures& prompt,
+                                        int patch_size,
+                                        int feat_dim) {
+    const int prompt_audio_length = prompt.prompt_audio_length;
+    const int reference_audio_length = prompt.reference_audio_length;
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    const std::string main_text =
+        prompt_audio_length > 0 ? prompt.prompt_text + effective_target_text : effective_target_text;
+
+    std::vector<int32_t> text_tokens = split_tokenizer.encode(main_text, false);
+    text_tokens.push_back(kAudioStartToken);
+
+    const size_t total_frames = static_cast<size_t>(reference_audio_length) + 2 +
+                                static_cast<size_t>(text_tokens.size()) +
+                                static_cast<size_t>(prompt_audio_length);
+    PreparedConditioning prepared;
+    prepared.full_text_tokens.reserve(total_frames);
+    prepared.text_mask.reserve(total_frames);
+    prepared.feat_mask.reserve(total_frames);
+    prepared.feat.reserve(total_frames * frame_stride);
+
+    const auto append_zero_frame = [&]() {
+        prepared.feat.insert(prepared.feat.end(), frame_stride, 0.0f);
+    };
+    const auto append_feat_frames = [&](const std::vector<float>& frames, int frame_count) {
+        prepared.feat.insert(prepared.feat.end(),
+                             frames.begin(),
+                             frames.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(frame_count) * frame_stride));
+    };
+
+    if (reference_audio_length > 0) {
+        prepared.full_text_tokens.push_back(kRefAudioStartToken);
+        prepared.text_mask.push_back(1);
+        prepared.feat_mask.push_back(0);
+        append_zero_frame();
+
+        for (int i = 0; i < reference_audio_length; ++i) {
+            prepared.full_text_tokens.push_back(0);
+            prepared.text_mask.push_back(0);
+            prepared.feat_mask.push_back(1);
+        }
+        append_feat_frames(prompt.reference_feat, reference_audio_length);
+
+        prepared.full_text_tokens.push_back(kRefAudioEndToken);
+        prepared.text_mask.push_back(1);
+        prepared.feat_mask.push_back(0);
+        append_zero_frame();
+    }
+
+    for (int32_t token : text_tokens) {
+        prepared.full_text_tokens.push_back(token);
+        prepared.text_mask.push_back(1);
+        prepared.feat_mask.push_back(0);
+        append_zero_frame();
+    }
+
+    if (prompt_audio_length > 0) {
+        for (int i = 0; i < prompt_audio_length; ++i) {
+            prepared.full_text_tokens.push_back(0);
+            prepared.text_mask.push_back(0);
+            prepared.feat_mask.push_back(1);
+        }
+        append_feat_frames(prompt.prompt_feat, prompt_audio_length);
+    }
+
+    return prepared;
+}
+
+std::vector<float> decode_audio(AudioVAE& audio_vae,
+                                VoxCPMBackend& backend,
+                                const std::vector<float>& features,
+                                int total_patches,
+                                int feat_dim) {
+    VoxCPMContext graph_ctx(ContextType::Graph, 32768, 262144);
+    ggml_tensor* latent = graph_ctx.new_tensor_2d(GGML_TYPE_F32, total_patches, feat_dim);
+    ggml_set_input(latent);
+    ggml_tensor* audio = audio_vae.decode(graph_ctx, backend, latent);
+    if (!audio) {
+        fail("Failed to build AudioVAE decode graph");
+    }
+
+    ggml_cgraph* graph = graph_ctx.new_graph();
+    graph_ctx.build_forward(graph, audio);
+    backend.reserve_compute_memory(graph, "server.audio_vae.decode");
+    backend.alloc_graph(graph, "server.audio_vae.decode");
+    backend.tensor_set(latent, features.data(), 0, features.size() * sizeof(float));
+    audio_vae.prepare_decode_inputs(backend);
+    if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+        fail("AudioVAE decode failed");
+    }
+
+    std::vector<float> waveform(static_cast<size_t>(ggml_nelements(audio)));
+    backend.tensor_get(audio, waveform.data(), 0, waveform.size() * sizeof(float));
+    return waveform;
+}
+
+std::vector<float> decode_audio_from_patch_major_frames(AudioVAE& audio_vae,
+                                                        VoxCPMBackend& backend,
+                                                        const std::vector<float>& frames,
+                                                        int patch_size,
+                                                        int feat_dim) {
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    if (frames.empty() || (frames.size() % frame_stride) != 0) {
+        return {};
+    }
+
+    const int total_frames = static_cast<int>(frames.size() / frame_stride);
+    const int total_patches = total_frames * patch_size;
+
+    VoxCPMContext graph_ctx(ContextType::Graph, 32768, 262144);
+    ggml_tensor* patch_major = graph_ctx.new_tensor_2d(GGML_TYPE_F32, feat_dim, total_patches);
+    ggml_set_input(patch_major);
+    ggml_tensor* latent = ggml_cont(graph_ctx.raw_context(), ggml_transpose(graph_ctx.raw_context(), patch_major));
+    ggml_tensor* audio = audio_vae.decode(graph_ctx, backend, latent);
+    if (!audio) {
+        fail("Failed to build AudioVAE decode graph from patch-major frames");
+    }
+
+    ggml_cgraph* graph = graph_ctx.new_graph();
+    graph_ctx.build_forward(graph, audio);
+    backend.reserve_compute_memory(graph, "server.audio_vae.decode.patch_major");
+    backend.alloc_graph(graph, "server.audio_vae.decode.patch_major");
+    backend.tensor_set(patch_major, frames.data(), 0, frames.size() * sizeof(float));
+    audio_vae.prepare_decode_inputs(backend);
+    if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+        fail("AudioVAE decode from patch-major frames failed");
+    }
+
+    std::vector<float> waveform(static_cast<size_t>(ggml_nelements(audio)));
+    backend.tensor_get(audio, waveform.data(), 0, waveform.size() * sizeof(float));
+    return waveform;
+}
+
+std::vector<float> decode_audio_from_output_pool(AudioVAE& audio_vae,
+                                                 VoxCPMBackend& backend,
+                                                 const VoxCPMOutputPool& output_pool,
+                                                 int frame_offset,
+                                                 int frame_count,
+                                                 int patch_size,
+                                                 int feat_dim) {
+    if (frame_count <= 0) {
+        return {};
+    }
+    ggml_tensor* latent_seq = output_pool.latent_seq();
+    if (latent_seq == nullptr) {
+        return {};
+    }
+
+    const int total_patches = frame_count * patch_size;
+    const int patch_offset = frame_offset * patch_size;
+    if (patch_offset < 0 || patch_offset + total_patches > output_pool.shape().max_latent_patches * patch_size) {
+        return {};
+    }
+    if (output_pool.shape().feat_dim != feat_dim || output_pool.shape().patch_size != patch_size) {
+        fail("Output pool shape does not match AudioVAE decode request");
+    }
+
+    VoxCPMContext graph_ctx(ContextType::Graph, 32768, 262144);
+    ggml_tensor* latent = output_pool.make_audio_vae_latent_view(graph_ctx.raw_context(), frame_offset, frame_count);
+    if (latent == nullptr) {
+        return {};
+    }
+    ggml_tensor* audio = audio_vae.decode(graph_ctx, backend, latent);
+    if (!audio) {
+        fail("Failed to build AudioVAE decode graph");
+    }
+
+    ggml_cgraph* graph = graph_ctx.new_graph();
+    graph_ctx.build_forward(graph, audio);
+    backend.reserve_compute_memory(graph, "server.audio_vae.decode.output_pool");
+    backend.alloc_graph(graph, "server.audio_vae.decode.output_pool");
+    audio_vae.prepare_decode_inputs(backend);
+    if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+        fail("AudioVAE decode from output pool failed");
+    }
+
+    std::vector<float> waveform(static_cast<size_t>(ggml_nelements(audio)));
+    backend.tensor_get(audio, waveform.data(), 0, waveform.size() * sizeof(float));
+    return waveform;
+}
+
+int stateful_audio_decode_patch_threshold(const AudioVAE& audio_vae) {
+    constexpr int kDefaultCudaAudioDecodePatchThreshold = 2048;
+    constexpr int kConditionedCudaAudioDecodePatchThreshold = 1024;
+    const bool has_sr_conditioning = std::any_of(audio_vae.weights().decoder_blocks.begin(),
+                                                 audio_vae.weights().decoder_blocks.end(),
+                                                 [](const DecoderBlockWeights& block) {
+                                                     return block.sr_cond.active();
+                                                 });
+    if (has_sr_conditioning || audio_vae.config().num_decoder_blocks() >= 6) {
+        return kConditionedCudaAudioDecodePatchThreshold;
+    }
+    return kDefaultCudaAudioDecodePatchThreshold;
+}
+
+int stateful_audio_decode_max_window_patches(const AudioVAE& audio_vae) {
+    constexpr int kDefaultMaxWindowPatches = 1024;
+    constexpr int kConditionedMaxWindowPatches = 1024;
+    const bool has_sr_conditioning = std::any_of(audio_vae.weights().decoder_blocks.begin(),
+                                                 audio_vae.weights().decoder_blocks.end(),
+                                                 [](const DecoderBlockWeights& block) {
+                                                     return block.sr_cond.active();
+                                                 });
+    if (has_sr_conditioning || audio_vae.config().num_decoder_blocks() >= 6) {
+        return kConditionedMaxWindowPatches;
+    }
+    return kDefaultMaxWindowPatches;
+}
+
+int stateful_audio_decode_chunk_frames(const AudioVAE& audio_vae, int patch_size) {
+    const int max_window_frames =
+        std::max(1, stateful_audio_decode_max_window_patches(audio_vae) / std::max(1, patch_size));
+    const int requested_chunk_frames = env_int_or_default("VOXCPM_AUDIO_DECODE_CHUNK_FRAMES", 0);
+    if (requested_chunk_frames > 0) {
+        return std::min(requested_chunk_frames, max_window_frames);
+    }
+    // Decode memory follows the chunk, not the utterance. At the full window a
+    // 203-frame take built a 1.75 GiB graph and failed to allocate on a card
+    // shared with another process; 32 frames keeps the graph near 275 MiB.
+    constexpr int kDefaultDecodeChunkFrames = 32;
+    return std::min(kDefaultDecodeChunkFrames, max_window_frames);
+}
+
+bool should_use_stateful_audio_decode(const VoxCPMBackend& backend,
+                                      const AudioVAE& audio_vae,
+                                      int total_patches) {
+    // Every GPU take goes through the chunked, state-carrying decode. The old
+    // patch-count threshold sent short/medium takes down the one-shot path,
+    // which builds a graph for the whole utterance: that is the allocation
+    // that fails with cudaMalloc OOM and takes the process with it.
+    VOXCPM_UNUSED(total_patches);
+    return backend.is_gpu() && audio_vae.supports_streaming_decode(backend);
+}
+
+void append_stateful_decoded_chunk(std::vector<float>& waveform,
+                                   std::vector<float>& chunk_waveform,
+                                   int chunk_start,
+                                   int new_frames,
+                                   int skip_frames,
+                                   int patch_len) {
+    const int discard_frames = std::max(0, std::min(new_frames, skip_frames - chunk_start));
+    const size_t discard = static_cast<size_t>(discard_frames) * static_cast<size_t>(patch_len);
+    if (chunk_waveform.size() > discard) {
+        chunk_waveform.erase(chunk_waveform.begin(),
+                             chunk_waveform.begin() + static_cast<std::ptrdiff_t>(discard));
+    } else {
+        chunk_waveform.clear();
+    }
+
+    const int keep_frames = std::max(0, new_frames - discard_frames);
+    const size_t keep = static_cast<size_t>(keep_frames) * static_cast<size_t>(patch_len);
+    if (chunk_waveform.size() > keep) {
+        chunk_waveform.resize(keep);
+    }
+    waveform.insert(waveform.end(), chunk_waveform.begin(), chunk_waveform.end());
+}
+
+std::vector<float> decode_audio_stateful_from_patch_major_frames(AudioVAE& audio_vae,
+                                                                 VoxCPMBackend& backend,
+                                                                 const std::vector<float>& frames,
+                                                                 int skip_frames,
+                                                                 int chunk_frames,
+                                                                 int patch_size,
+                                                                 int feat_dim,
+                                                                 int patch_len) {
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    const int total_frames = static_cast<int>(frames.size() / frame_stride);
+    if (frames.empty() || (frames.size() % frame_stride) != 0 || skip_frames < 0 || skip_frames > total_frames) {
+        return {};
+    }
+
+    AudioVAEStreamingDecodeState stream_state;
+    if (!audio_vae.initialize_streaming_decode_state(backend, stream_state)) {
+        return {};
+    }
+
+    std::vector<float> waveform;
+    waveform.reserve(static_cast<size_t>(std::max(0, total_frames - skip_frames)) * static_cast<size_t>(patch_len));
+    for (int chunk_start = 0; chunk_start < total_frames; chunk_start += chunk_frames) {
+        const int new_frames = std::min(chunk_frames, total_frames - chunk_start);
+        const int total_patches = new_frames * patch_size;
+        const size_t begin = static_cast<size_t>(chunk_start) * frame_stride;
+        const size_t end = static_cast<size_t>(chunk_start + new_frames) * frame_stride;
+        std::vector<float> chunk_frames_host(frames.begin() + static_cast<std::ptrdiff_t>(begin),
+                                             frames.begin() + static_cast<std::ptrdiff_t>(end));
+
+        VoxCPMContext graph_ctx(ContextType::Graph, 65536, 262144);
+        ggml_tensor* patch_major = graph_ctx.new_tensor_2d(GGML_TYPE_F32, feat_dim, total_patches);
+        ggml_set_input(patch_major);
+        ggml_tensor* latent = ggml_cont(graph_ctx.raw_context(), ggml_transpose(graph_ctx.raw_context(), patch_major));
+        ggml_tensor* audio = audio_vae.decode_streaming(graph_ctx, backend, latent, stream_state);
+        if (!audio) {
+            fail("Failed to build stateful AudioVAE decode graph from patch-major frames");
+        }
+
+        ggml_cgraph* graph = graph_ctx.new_graph();
+        graph_ctx.build_forward(graph, audio);
+        stream_state.build_update_graph(graph);
+        backend.reserve_compute_memory(graph, "server.audio_vae.decode.stateful.patch_major");
+        backend.alloc_graph(graph, "server.audio_vae.decode.stateful.patch_major");
+        backend.tensor_set(patch_major, chunk_frames_host.data(), 0, chunk_frames_host.size() * sizeof(float));
+        audio_vae.prepare_decode_inputs(backend);
+        if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+            fail("Stateful AudioVAE decode from patch-major frames failed");
+        }
+        stream_state.publish_updates(backend);
+
+        std::vector<float> chunk_waveform(static_cast<size_t>(ggml_nelements(audio)));
+        backend.tensor_get(audio, chunk_waveform.data(), 0, chunk_waveform.size() * sizeof(float));
+        append_stateful_decoded_chunk(waveform, chunk_waveform, chunk_start, new_frames, skip_frames, patch_len);
+    }
+    return waveform;
+}
+
+std::vector<float> decode_audio_stateful_from_output_pool(AudioVAE& audio_vae,
+                                                          VoxCPMBackend& backend,
+                                                          const VoxCPMOutputPool& output_pool,
+                                                          int frame_offset,
+                                                          int frame_count,
+                                                          int skip_frames,
+                                                          int chunk_frames,
+                                                          int patch_size,
+                                                          int feat_dim,
+                                                          int patch_len) {
+    if (frame_count <= 0 || skip_frames < 0 || skip_frames > frame_count) {
+        return {};
+    }
+    if (output_pool.shape().feat_dim != feat_dim || output_pool.shape().patch_size != patch_size) {
+        fail("Output pool shape does not match stateful AudioVAE decode request");
+    }
+
+    AudioVAEStreamingDecodeState stream_state;
+    if (!audio_vae.initialize_streaming_decode_state(backend, stream_state)) {
+        return {};
+    }
+
+    std::vector<float> waveform;
+    waveform.reserve(static_cast<size_t>(std::max(0, frame_count - skip_frames)) * static_cast<size_t>(patch_len));
+    for (int chunk_start = 0; chunk_start < frame_count; chunk_start += chunk_frames) {
+        const int new_frames = std::min(chunk_frames, frame_count - chunk_start);
+
+        VoxCPMContext graph_ctx(ContextType::Graph, 65536, 262144);
+        ggml_tensor* latent =
+            output_pool.make_audio_vae_latent_view(graph_ctx.raw_context(), frame_offset + chunk_start, new_frames);
+        if (latent == nullptr) {
+            return {};
+        }
+        ggml_tensor* audio = audio_vae.decode_streaming(graph_ctx, backend, latent, stream_state);
+        if (!audio) {
+            fail("Failed to build stateful AudioVAE decode graph from output pool");
+        }
+
+        ggml_cgraph* graph = graph_ctx.new_graph();
+        graph_ctx.build_forward(graph, audio);
+        stream_state.build_update_graph(graph);
+        backend.reserve_compute_memory(graph, "server.audio_vae.decode.stateful.output_pool");
+        backend.alloc_graph(graph, "server.audio_vae.decode.stateful.output_pool");
+        audio_vae.prepare_decode_inputs(backend);
+        if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+            fail("Stateful AudioVAE decode from output pool failed");
+        }
+        stream_state.publish_updates(backend);
+
+        std::vector<float> chunk_waveform(static_cast<size_t>(ggml_nelements(audio)));
+        backend.tensor_get(audio, chunk_waveform.data(), 0, chunk_waveform.size() * sizeof(float));
+        append_stateful_decoded_chunk(waveform, chunk_waveform, chunk_start, new_frames, skip_frames, patch_len);
+    }
+    return waveform;
+}
+
+// One incremental streaming decode step: decode only the frames that appeared
+// since the previous step, reusing the convolution history held in `stream_state`.
+// The previous implementation re-decoded a `streaming_prefix_len`-frame window on
+// every step and kept only the newest patch, so the AudioVAE ran four times per
+// emitted patch and the stream could not keep up with realtime playback.
+std::vector<float> decode_audio_stateful_streaming_step(AudioVAE& audio_vae,
+                                                       VoxCPMBackend& backend,
+                                                       const VoxCPMOutputPool& output_pool,
+                                                       AudioVAEStreamingDecodeState& stream_state,
+                                                       int frame_offset,
+                                                       int frame_count,
+                                                       int skip_frames,
+                                                       int patch_size,
+                                                       int feat_dim,
+                                                       int patch_len) {
+    if (frame_count <= 0) {
+        return {};
+    }
+    if (output_pool.shape().feat_dim != feat_dim || output_pool.shape().patch_size != patch_size) {
+        fail("Output pool shape does not match stateful streaming AudioVAE decode request");
+    }
+
+    VoxCPMContext graph_ctx(ContextType::Graph, 65536, 262144);
+    ggml_tensor* latent =
+        output_pool.make_audio_vae_latent_view(graph_ctx.raw_context(), frame_offset, frame_count);
+    if (latent == nullptr) {
+        return {};
+    }
+    ggml_tensor* audio = audio_vae.decode_streaming(graph_ctx, backend, latent, stream_state);
+    if (audio == nullptr) {
+        fail("Failed to build stateful streaming AudioVAE decode graph");
+    }
+
+    ggml_cgraph* graph = graph_ctx.new_graph();
+    graph_ctx.build_forward(graph, audio);
+    stream_state.build_update_graph(graph);
+    backend.reserve_compute_memory(graph, "server.audio_vae.decode.stateful.stream");
+    backend.alloc_graph(graph, "server.audio_vae.decode.stateful.stream");
+    audio_vae.prepare_decode_inputs(backend);
+    if (backend.compute(graph) != GGML_STATUS_SUCCESS) {
+        fail("Stateful streaming AudioVAE decode failed");
+    }
+    stream_state.publish_updates(backend);
+
+    std::vector<float> chunk_waveform(static_cast<size_t>(ggml_nelements(audio)));
+    backend.tensor_get(audio, chunk_waveform.data(), 0, chunk_waveform.size() * sizeof(float));
+
+    // Audio decoded for frames that predate this request's first generated frame
+    // belongs to the prompt, not to the reply, so it is dropped rather than sent.
+    const int discard_frames = std::max(0, std::min(frame_count, skip_frames - frame_offset));
+    const size_t discard = static_cast<size_t>(discard_frames) * static_cast<size_t>(patch_len);
+    if (chunk_waveform.size() > discard) {
+        chunk_waveform.erase(chunk_waveform.begin(),
+                             chunk_waveform.begin() + static_cast<std::ptrdiff_t>(discard));
+    } else {
+        chunk_waveform.clear();
+    }
+
+    const size_t keep =
+        static_cast<size_t>(std::max(0, frame_count - discard_frames)) * static_cast<size_t>(patch_len);
+    if (chunk_waveform.size() > keep) {
+        chunk_waveform.resize(keep);
+    }
+    return chunk_waveform;
+}
+
+void fill_noise(std::vector<float>& noise, int patch_size, int feat_dim, std::mt19937& rng) {
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    noise.resize(static_cast<size_t>(patch_size) * feat_dim);
+    for (float& value : noise) {
+        value = dist(rng);
+    }
+}
+
+int decode_step_cap_for_service(BackendType backend_type, int seq_len) {
+    constexpr int kShortSeqThreshold = 256;
+    constexpr int kLongSeqThreshold = 512;
+
+    if (backend_type == BackendType::CPU) {
+        return seq_len > kLongSeqThreshold ? 32 : (seq_len > kShortSeqThreshold ? 48 : 64);
+    }
+    return seq_len > kLongSeqThreshold ? 64 : (seq_len > kShortSeqThreshold ? 96 : 128);
+}
+
+int decode_step_budget_for_request(const SynthesisRequest& request, BackendType backend_type, int seq_len) {
+    constexpr int kMaxDecodeSteps = 2000;
+    if (request.max_decode_steps < 0) {
+        fail("max_decode_steps must be >= 0");
+    }
+    const int service_cap = request.max_decode_steps > 0
+                                ? request.max_decode_steps
+                                : decode_step_cap_for_service(backend_type, seq_len);
+    return std::min(service_cap, kMaxDecodeSteps);
+}
+
+bool should_use_output_pool_timeline(const VoxCPMDecodeState& state, bool has_reference_audio, int seq_len) {
+    constexpr int kOutputPoolSeqLimit = 256;
+    return state.output_pool != nullptr && state.output_pool->is_initialized() && !has_reference_audio &&
+           seq_len <= kOutputPoolSeqLimit;
+}
+
+std::vector<float> build_decode_feature_sequence(const std::vector<float>& prompt_feat,
+                                                 int prompt_audio_length,
+                                                 const std::vector<float>& generated_steps,
+                                                 int streaming_prefix_len,
+                                                 int patch_size,
+                                                 int feat_dim,
+                                                 int* prepended_context_frames) {
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    int context_frames = 0;
+    if (!prompt_feat.empty() && prompt_audio_length > 0 && streaming_prefix_len > 1) {
+        context_frames = std::min(streaming_prefix_len - 1, prompt_audio_length);
+    }
+
+    std::vector<float> decode_frames;
+    decode_frames.reserve(static_cast<size_t>(context_frames) * frame_stride + generated_steps.size());
+    if (context_frames > 0) {
+        const size_t context_offset = static_cast<size_t>(prompt_audio_length - context_frames) * frame_stride;
+        decode_frames.insert(decode_frames.end(),
+                             prompt_feat.begin() + static_cast<std::ptrdiff_t>(context_offset),
+                             prompt_feat.end());
+    }
+    decode_frames.insert(decode_frames.end(), generated_steps.begin(), generated_steps.end());
+
+    if (prepended_context_frames != nullptr) {
+        *prepended_context_frames = context_frames;
+    }
+    return decode_frames;
+}
+
+std::vector<float> build_decode_latent_sequence(const std::vector<float>& prompt_feat,
+                                                int prompt_audio_length,
+                                                const std::vector<float>& generated_steps,
+                                                int streaming_prefix_len,
+                                                int patch_size,
+                                                int feat_dim,
+                                                int* prepended_context_frames) {
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    int context_frames = 0;
+    if (!prompt_feat.empty() && prompt_audio_length > 0 && streaming_prefix_len > 1) {
+        context_frames = std::min(streaming_prefix_len - 1, prompt_audio_length);
+    }
+
+    if (prepended_context_frames != nullptr) {
+        *prepended_context_frames = context_frames;
+    }
+    const int generated_frames = static_cast<int>(generated_steps.size() / frame_stride);
+    const int total_frames = context_frames + generated_frames;
+    const int total_patches = total_frames * patch_size;
+    std::vector<float> latent(static_cast<size_t>(total_patches) * feat_dim, 0.0f);
+
+    auto write_patch_major_frames = [&](const float* frames, int frame_count, int frame_base) {
+        if (frames == nullptr || frame_count <= 0) {
+            return;
+        }
+        for (int frame = 0; frame < frame_count; ++frame) {
+            for (int patch = 0; patch < patch_size; ++patch) {
+                const int time_index = (frame_base + frame) * patch_size + patch;
+                for (int d = 0; d < feat_dim; ++d) {
+                    const size_t src = (static_cast<size_t>(frame) * patch_size + patch) * feat_dim + d;
+                    const size_t dst = static_cast<size_t>(d) * total_patches + time_index;
+                    latent[dst] = frames[src];
+                }
+            }
+        }
+    };
+
+    if (context_frames > 0) {
+        const size_t context_offset = static_cast<size_t>(prompt_audio_length - context_frames) * frame_stride;
+        write_patch_major_frames(prompt_feat.data() + static_cast<std::ptrdiff_t>(context_offset), context_frames, 0);
+    }
+    write_patch_major_frames(generated_steps.data(), generated_frames, context_frames);
+    return latent;
+}
+
+void append_stream_frame(std::vector<float>& recent_frames,
+                         const std::vector<float>& patch,
+                         int max_frames,
+                         int patch_size,
+                         int feat_dim) {
+    const size_t frame_stride = static_cast<size_t>(patch_size) * feat_dim;
+    recent_frames.insert(recent_frames.end(), patch.begin(), patch.end());
+    const size_t max_elems = static_cast<size_t>(max_frames) * frame_stride;
+    if (recent_frames.size() > max_elems) {
+        recent_frames.erase(recent_frames.begin(),
+                            recent_frames.begin() + static_cast<std::ptrdiff_t>(recent_frames.size() - max_elems));
+    }
+}
+
+void clear_decode_graph_caches_after_streaming_audio_decode(VoxCPMRuntime& runtime,
+                                                            VoxCPMDecodeState& state) {
+    // Streaming AudioVAE chunk decode can resize the shared compute arena.
+    // Drop cached graph handles before the next decode step can reuse stale tensor data pointers.
+    runtime.reset_request_state();
+    state.base_lm_step_graph.clear();
+    state.residual_lm_step_graph.clear();
+    state.base_lm_step_graph_position = -1;
+    state.residual_lm_step_graph_position = -1;
+}
+
+}  // namespace
+
+VoiceStore::VoiceStore(std::string root_dir)
+    : root_dir_(std::move(root_dir)) {
+    std::filesystem::create_directories(root_dir_);
+}
+
+bool VoiceStore::has_voice(const std::string& id) const {
+    return std::filesystem::exists(manifest_path_for(root_dir_, id)) &&
+           std::filesystem::exists(prompt_path_for(root_dir_, id));
+}
+
+void VoiceStore::save_voice(const PromptFeatures& features) {
+    if (!is_valid_voice_id(features.id)) {
+        fail("Invalid voice id");
+    }
+    const auto dir = std::filesystem::path(root_dir_) / features.id;
+    std::filesystem::create_directories(dir);
+
+    json manifest = {
+        {"id", features.id},
+        {"prompt_text", features.prompt_text},
+        {"prompt_audio_length", features.prompt_audio_length},
+        {"reference_audio_length", features.reference_audio_length},
+        {"sample_rate", features.sample_rate},
+        {"patch_size", features.patch_size},
+        {"feat_dim", features.feat_dim},
+        {"created_at", features.created_at},
+        {"updated_at", features.updated_at},
+    };
+
+    std::ofstream out(manifest_path_for(root_dir_, features.id));
+    if (!out.is_open()) {
+        fail("Failed to write voice manifest");
+    }
+    out << manifest.dump(2);
+    write_binary_file(prompt_path_for(root_dir_, features.id), features.prompt_feat);
+    if (!features.reference_feat.empty()) {
+        write_binary_file(reference_path_for(root_dir_, features.id), features.reference_feat);
+    } else {
+        std::error_code ec;
+        std::filesystem::remove(reference_path_for(root_dir_, features.id), ec);
+    }
+}
+
+PromptFeatures VoiceStore::load_voice(const std::string& id) const {
+    const auto manifest_path = manifest_path_for(root_dir_, id);
+    const auto prompt_path = prompt_path_for(root_dir_, id);
+    if (!std::filesystem::exists(manifest_path) || !std::filesystem::exists(prompt_path)) {
+        fail("Voice not found: " + id);
+    }
+
+    std::ifstream in(manifest_path);
+    if (!in.is_open()) {
+        fail("Failed to read voice manifest");
+    }
+    json manifest = json::parse(in);
+    PromptFeatures features;
+    features.id = manifest.at("id").get<std::string>();
+    features.prompt_text = manifest.at("prompt_text").get<std::string>();
+    features.prompt_audio_length = manifest.at("prompt_audio_length").get<int>();
+    features.reference_audio_length = manifest.value("reference_audio_length", 0);
+    features.sample_rate = manifest.at("sample_rate").get<int>();
+    features.patch_size = manifest.at("patch_size").get<int>();
+    features.feat_dim = manifest.at("feat_dim").get<int>();
+    features.created_at = manifest.value("created_at", "");
+    features.updated_at = manifest.value("updated_at", "");
+    features.prompt_feat = read_binary_file(prompt_path);
+    if (features.reference_audio_length > 0) {
+        const auto ref_path = reference_path_for(root_dir_, id);
+        if (!std::filesystem::exists(ref_path)) {
+            fail("Reference feature blob missing for voice: " + id);
+        }
+        features.reference_feat = read_binary_file(ref_path);
+    }
+    return features;
+}
+
+VoiceMetadata VoiceStore::load_metadata(const std::string& id) const {
+    const PromptFeatures features = load_voice(id);
+    return VoiceMetadata{
+        features.id,
+        features.prompt_text,
+        features.prompt_audio_length,
+        features.reference_audio_length,
+        features.sample_rate,
+        features.patch_size,
+        features.feat_dim,
+        features.created_at,
+        features.updated_at,
+    };
+}
+
+void VoiceStore::delete_voice(const std::string& id) {
+    const auto dir = std::filesystem::path(root_dir_) / id;
+    if (!std::filesystem::exists(dir)) {
+        fail("Voice not found: " + id);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+VoxCPMServiceCore::VoxCPMServiceCore(std::string model_path, BackendType backend_type, int threads)
+    : model_path_(std::move(model_path)),
+      backend_type_(backend_type),
+      threads_(threads) {}
+
+void VoxCPMServiceCore::load() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (loaded_) {
+        return;
+    }
+
+    if (!std::filesystem::exists(model_path_) || !std::filesystem::is_regular_file(model_path_)) {
+        fail("Model path must point to an existing GGUF file");
+    }
+
+    backend_ = std::make_unique<VoxCPMBackend>(backend_type_, threads_);
+    store_ = std::make_shared<VoxCPMWeightStore>();
+    if (!store_->load_from_file(model_path_, *backend_)) {
+        fail("Failed to load GGUF: " + model_path_);
+    }
+    if (!runtime_.load_from_store(store_, *backend_)) {
+        fail("Failed to initialize VoxCPM runtime from GGUF");
+    }
+    if (!audio_vae_.load_from_store(store_)) {
+        fail("Failed to initialize AudioVAE from GGUF");
+    }
+
+    tokenizer_ = std::make_unique<VoxCPMTokenizer>();
+    if (!tokenizer_->load_from_store(*store_)) {
+        fail("Failed to load tokenizer metadata from GGUF");
+    }
+    split_tokenizer_ = std::make_unique<ChineseCharSplitTokenizer>(*tokenizer_);
+    loaded_ = true;
+}
+
+PromptFeatures VoxCPMServiceCore::encode_prompt_audio(const std::string& id,
+                                                      const std::string& prompt_text,
+                                                      const std::vector<float>& mono_audio,
+                                                      int sample_rate) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!loaded_) {
+        fail("Model core is not loaded");
+    }
+    return encode_prompt_audio_locked(id, prompt_text, mono_audio, sample_rate);
+}
+
+PromptFeatures VoxCPMServiceCore::encode_reference_audio(const std::string& id,
+                                                         const std::vector<float>& mono_audio,
+                                                         int sample_rate) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!loaded_) {
+        fail("Model core is not loaded");
+    }
+    return encode_reference_audio_locked(id, mono_audio, sample_rate);
+}
+
+PromptFeatures VoxCPMServiceCore::encode_prompt_audio_locked(const std::string& id,
+                                                             const std::string& prompt_text,
+                                                             const std::vector<float>& mono_audio,
+                                                             int sample_rate) {
+    const int patch_size_value = runtime_.config().patch_size;
+    const int feat_dim_value = runtime_.config().feat_dim;
+    const int encode_patch_len = patch_size_value * audio_vae_.config().hop_length();
+    std::vector<float> resampled = resample_audio_to_rate(mono_audio, sample_rate, audio_vae_.config().sample_rate);
+    resampled = trim_audio_silence_vad(resampled, audio_vae_.config().sample_rate);
+    pad_audio_for_patch_alignment(resampled, static_cast<size_t>(encode_patch_len), PaddingMode::Left);
+
+    PromptFeatures features;
+    features.id = id;
+    features.prompt_text = prompt_text;
+    features.prompt_feat = extract_prompt_features(audio_vae_,
+                                                   *backend_,
+                                                   resampled,
+                                                   audio_vae_.config().sample_rate,
+                                                   patch_size_value,
+                                                   feat_dim_value);
+    features.prompt_audio_length =
+        static_cast<int>(features.prompt_feat.size() / static_cast<size_t>(patch_size_value * feat_dim_value));
+    features.sample_rate = audio_vae_.config().sample_rate;
+    features.patch_size = patch_size_value;
+    features.feat_dim = feat_dim_value;
+    const std::string now = make_timestamp_utc();
+    features.created_at = now;
+    features.updated_at = now;
+    std::cerr << "[voice] encoded id=" << id
+              << " prompt_audio_length=" << features.prompt_audio_length
+              << " patch_size=" << features.patch_size
+              << " feat_dim=" << features.feat_dim
+              << " sample_rate=" << features.sample_rate
+              << "\n";
+    return features;
+}
+
+PromptFeatures VoxCPMServiceCore::encode_reference_audio_locked(const std::string& id,
+                                                                const std::vector<float>& mono_audio,
+                                                                int sample_rate) {
+    const int patch_size_value = runtime_.config().patch_size;
+    const int feat_dim_value = runtime_.config().feat_dim;
+    const int encode_patch_len = patch_size_value * audio_vae_.config().hop_length();
+    std::vector<float> resampled = resample_audio_to_rate(mono_audio, sample_rate, audio_vae_.config().sample_rate);
+    resampled = trim_audio_silence_vad(resampled, audio_vae_.config().sample_rate);
+    pad_audio_for_patch_alignment(resampled, static_cast<size_t>(encode_patch_len), PaddingMode::Right);
+
+    PromptFeatures features;
+    features.id = id;
+    features.reference_feat = extract_prompt_features(audio_vae_,
+                                                      *backend_,
+                                                      resampled,
+                                                      audio_vae_.config().sample_rate,
+                                                      patch_size_value,
+                                                      feat_dim_value);
+    features.reference_audio_length =
+        static_cast<int>(features.reference_feat.size() / static_cast<size_t>(patch_size_value * feat_dim_value));
+    features.sample_rate = audio_vae_.config().sample_rate;
+    features.patch_size = patch_size_value;
+    features.feat_dim = feat_dim_value;
+    const std::string now = make_timestamp_utc();
+    features.created_at = now;
+    features.updated_at = now;
+    std::cerr << "[voice] encoded reference id=" << id
+              << " reference_audio_length=" << features.reference_audio_length
+              << " patch_size=" << features.patch_size
+              << " feat_dim=" << features.feat_dim
+              << " sample_rate=" << features.sample_rate
+              << "\n";
+    return features;
+}
+
+SynthesisResult VoxCPMServiceCore::synthesize(const SynthesisRequest& request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!loaded_) {
+        fail("Model core is not loaded");
+    }
+    return synthesize_locked(request);
+}
+
+SynthesisResult VoxCPMServiceCore::synthesize_locked(const SynthesisRequest& request) {
+    if (request.text.empty()) {
+        fail("Text input must not be empty");
+    }
+    const int patch_size_value = runtime_.config().patch_size;
+    const int feat_dim_value = runtime_.config().feat_dim;
+    const int decode_patch_len = patch_size_value * audio_vae_.config().decode_hop_length();
+    const size_t expected_prompt_feat_size =
+        static_cast<size_t>(request.prompt.prompt_audio_length) *
+        static_cast<size_t>(patch_size_value) *
+        static_cast<size_t>(feat_dim_value);
+    const size_t expected_reference_feat_size =
+        static_cast<size_t>(request.prompt.reference_audio_length) *
+        static_cast<size_t>(patch_size_value) *
+        static_cast<size_t>(feat_dim_value);
+
+    if (request.prompt.prompt_audio_length < 0) {
+        fail("Voice metadata is invalid: prompt_audio_length must be >= 0");
+    }
+    if (request.prompt.reference_audio_length < 0) {
+        fail("Voice metadata is invalid: reference_audio_length must be >= 0");
+    }
+    if (request.prompt.patch_size != patch_size_value) {
+        fail("Voice metadata patch_size does not match the loaded model");
+    }
+    if (request.prompt.feat_dim != feat_dim_value) {
+        fail("Voice metadata feat_dim does not match the loaded model");
+    }
+    if (request.prompt.prompt_feat.size() != expected_prompt_feat_size) {
+        fail("Voice metadata is inconsistent with stored prompt features");
+    }
+    if (request.prompt.reference_feat.size() != expected_reference_feat_size) {
+        fail("Voice metadata is inconsistent with stored reference features");
+    }
+    if ((request.prompt.prompt_audio_length == 0) != request.prompt.prompt_text.empty()) {
+        fail("Voice metadata is invalid: prompt_text must be provided iff prompt audio is present");
+    }
+    if (request.retry_badcase_max_times < 1) {
+        fail("retry_badcase_max_times must be >= 1");
+    }
+    if (request.retry_badcase_ratio_threshold <= 0.0f) {
+        fail("retry_badcase_ratio_threshold must be > 0");
+    }
+
+    // Request boundary reset: cached runtime graphs and backend graph bookkeeping
+    // are rebuilt per synthesis request so reused service instances do not carry
+    // stale graph state across calls.
+    runtime_.reset_request_state();
+    backend_->reset_request_state();
+
+    const bool has_prompt_audio = request.prompt.prompt_audio_length > 0;
+    const bool has_reference_audio = request.prompt.reference_audio_length > 0;
+    std::string effective_text = request.text;
+    if (has_prompt_audio) {
+        const auto [stripped_text, stripped] = strip_hifi_control_prefix(request.text);
+        if (stripped) {
+            std::cerr << "[tts] Hi-Fi mode ignores control instructions; stripping the leading parenthesized prefix.\n";
+            effective_text = stripped_text;
+        }
+    }
+    bool retry_badcase = request.retry_badcase;
+    if (retry_badcase && request.chunk_callback) {
+        std::cerr << "[tts] retry_badcase is not supported with streaming chunks; disabling retries.\n";
+        retry_badcase = false;
+    }
+    const PreparedConditioning prepared =
+        build_conditioning(*split_tokenizer_, effective_text, request.prompt, patch_size_value, feat_dim_value);
+    const int seq_len = static_cast<int>(prepared.full_text_tokens.size());
+    std::cerr << "[tts] synth start seq_len=" << prepared.full_text_tokens.size()
+              << " prompt_audio_length=" << request.prompt.prompt_audio_length
+              << " reference_audio_length=" << request.prompt.reference_audio_length
+              << " prompt_feat_size=" << request.prompt.prompt_feat.size()
+              << "\n";
+    const int prompt_audio_length = request.prompt.prompt_audio_length;
+    const int target_text_token_count =
+        std::max<int>(1, static_cast<int>(split_tokenizer_->tokenize(effective_text).size()));
+    const int natural_max_len =
+        std::min(static_cast<int>(target_text_token_count * request.retry_badcase_ratio_threshold + 10.0f), 2000);
+    const int decode_step_budget = decode_step_budget_for_request(request, backend_type_, seq_len);
+    const int max_len = std::min(natural_max_len, decode_step_budget);
+    std::cerr << "[tts] decode budget natural_max_len=" << natural_max_len
+              << " service_cap=" << decode_step_budget
+              << " max_len=" << max_len
+              << (request.max_decode_steps > 0 ? " override=1" : " override=0")
+              << "\n";
+    constexpr int kMinLen = 2;
+    const int max_attempts = retry_badcase ? std::max(1, request.retry_badcase_max_times) : 1;
+
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        // Prompt positions plus the whole decode budget, which is the furthest the
+        // loop can walk; anything beyond that is a block of VRAM nobody touches.
+        const int state_frames = std::min(runtime_.config().max_length, seq_len + max_len + 8);
+        VoxCPMDecodeState state = runtime_.prefill(prepared.full_text_tokens,
+                                                   prepared.text_mask,
+                                                   prepared.feat,
+                                                   prepared.feat_mask,
+                                                   seq_len,
+                                                   request.streaming_prefix_len,
+                                                   state_frames);
+        std::cerr << "[tts] prefill done seq_len=" << seq_len << " attempt=" << (attempt + 1)
+                  << " state_frames=" << state_frames << "\n";
+        const bool use_output_pool_timeline = should_use_output_pool_timeline(state, has_reference_audio, seq_len);
+
+        // A request without a seed keeps the old random behaviour; a seeded
+        // request gets the same noise stream every time, so repeating it
+        // reproduces the audio and splitting a text across requests does not
+        // change character at the join. The attempt index is folded in so a
+        // bad-case retry still explores different noise.
+        const uint64_t seed_value =
+            request.seed >= 0
+                ? static_cast<uint64_t>(request.seed) +
+                      static_cast<uint64_t>(attempt) * 0x9E3779B97F4A7C15ull
+                : (static_cast<uint64_t>(std::random_device{}()) << 32) ^
+                      static_cast<uint64_t>(std::random_device{}());
+        std::mt19937 rng(static_cast<uint32_t>(seed_value ^ (seed_value >> 32)));
+        std::cerr << "[tts] seed=" << request.seed
+                  << (request.seed >= 0 ? " (explicit)" : " (random)")
+                  << " attempt=" << (attempt + 1) << "\n";
+        std::vector<float> generated_steps;
+        if (!use_output_pool_timeline) {
+            generated_steps.reserve(static_cast<size_t>(max_len) * patch_size_value * feat_dim_value);
+        }
+        std::vector<float> noise;
+        std::vector<float> stream_recent_frames;
+        std::vector<float> stream_pending_frames;
+        const size_t frame_stride = static_cast<size_t>(patch_size_value) * feat_dim_value;
+        const int context_frames =
+            (has_prompt_audio && request.streaming_prefix_len > 1)
+                ? std::min(request.streaming_prefix_len - 1, prompt_audio_length)
+                : 0;
+        const bool use_fallback_streaming_window = request.chunk_callback && !use_output_pool_timeline;
+        if (use_fallback_streaming_window) {
+            stream_recent_frames.reserve(static_cast<size_t>(request.streaming_prefix_len) * frame_stride);
+            stream_pending_frames.reserve(static_cast<size_t>(8) * frame_stride);
+        }
+        if (use_fallback_streaming_window && context_frames > 0) {
+            const size_t context_offset = static_cast<size_t>(prompt_audio_length - context_frames) * frame_stride;
+            stream_recent_frames.insert(stream_recent_frames.end(),
+                                        request.prompt.prompt_feat.begin() + static_cast<std::ptrdiff_t>(context_offset),
+                                        request.prompt.prompt_feat.end());
+        }
+
+        // Streaming decode state, created once per attempt. `stream_decoded_frames`
+        // is how much of the output pool the decoder has already consumed; it starts
+        // at the last few prompt frames so the first emitted patch has the same
+        // acoustic context the window decode used to give it.
+        AudioVAEStreamingDecodeState stream_state;
+        bool stateful_stream_decode = false;
+        int stream_decoded_frames = 0;
+        // First block small (playback starts sooner), then large blocks:
+        // a decode pass is dominated by fixed per-pass work, so 2-patch
+        // passes cost more in total than 8-patch ones.
+        int stream_decode_batch = 2;
+        bool stream_batch_fixed = false;
+        int stream_frame_base = 0;
+        std::chrono::steady_clock::time_point stream_clock = std::chrono::steady_clock::now();
+        double stream_ar_ms = 0.0;
+        double stream_decode_ms = 0.0;
+        double stream_callback_ms = 0.0;
+        int stream_passes = 0;
+        const double stream_frame_ms =
+            1000.0 * static_cast<double>(decode_patch_len) /
+            static_cast<double>(std::max(1, audio_vae_.config().output_sample_rate()));
+        if (request.chunk_callback && use_output_pool_timeline &&
+            env_int_or_default("VOXCPM_STREAM_WINDOW_DECODE", 0) == 0 &&
+            audio_vae_.supports_streaming_decode(*backend_)) {
+            stateful_stream_decode = audio_vae_.initialize_streaming_decode_state(*backend_, stream_state);
+            if (stateful_stream_decode) {
+                const int warmup_context = std::max(0, request.streaming_prefix_len - 1);
+                stream_decoded_frames = std::max(0, prompt_audio_length - warmup_context);
+                stream_frame_base = stream_decoded_frames;
+                // A decode pass carries a fixed cost that dominates the convolutions,
+                // so a pass per 160 ms patch leaves the listener waiting. Patching a
+                // few frames per pass amortises it; the batch grows by itself while
+                // the stream is behind realtime (see the pacing check in the loop).
+                // VOXCPM_STREAM_DECODE_PATCHES pins it instead of adapting.
+                const int forced_batch = env_int_or_default("VOXCPM_STREAM_DECODE_PATCHES", 0);
+                if (forced_batch > 0) {
+                    stream_decode_batch = std::min(8, forced_batch);
+                    stream_batch_fixed = true;
+                }
+                stream_clock = std::chrono::steady_clock::now();
+            } else {
+                std::cerr << "[tts] streaming decode state unavailable; falling back to window decode\n";
+            }
+        }
+        auto flush_stateful_stream = [&](bool force) {
+            if (!stateful_stream_decode) {
+                return;
+            }
+            const int pending = state.audio_frame_count - stream_decoded_frames;
+            if (pending <= 0 || (!force && pending < stream_decode_batch)) {
+                return;
+            }
+            const auto decode_begin = std::chrono::steady_clock::now();
+            std::vector<float> chunk_waveform =
+                decode_audio_stateful_streaming_step(audio_vae_,
+                                                     *backend_,
+                                                     *state.output_pool,
+                                                     stream_state,
+                                                     stream_decoded_frames,
+                                                     pending,
+                                                     prompt_audio_length,
+                                                     patch_size_value,
+                                                     feat_dim_value,
+                                                     decode_patch_len);
+            stream_decoded_frames = state.audio_frame_count;
+            clear_decode_graph_caches_after_streaming_audio_decode(runtime_, state);
+            ++stream_passes;
+            stream_decode_ms += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - decode_begin)
+                                    .count();
+            // The first chunk is out; from here on, decode the largest
+            // supported block unless the size was pinned by env.
+            if (!stream_batch_fixed && stream_decode_batch < 8) {
+                stream_decode_batch = 8;
+            }
+            // A long take spends minutes here; report progress so it is visible
+            // as work rather than mistaken for a hang.
+            if (stream_passes % 2 == 0) {
+                const double progress_audio_ms =
+                    static_cast<double>(state.audio_frame_count - prompt_audio_length) * stream_frame_ms;
+                const double progress_elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stream_clock)
+                        .count();
+                std::cerr << "[tts] stream progress passes=" << stream_passes
+                          << " frames=" << (state.audio_frame_count - prompt_audio_length)
+                          << " elapsed_ms=" << static_cast<int>(progress_elapsed_ms)
+                          << " audio_ms=" << static_cast<int>(progress_audio_ms)
+                          << " rtf=" << (progress_audio_ms > 0 ? progress_elapsed_ms / progress_audio_ms : 0.0)
+                          << "\n";
+            }
+            if (!chunk_waveform.empty()) {
+                const auto callback_begin = std::chrono::steady_clock::now();
+                request.chunk_callback(chunk_waveform);
+                stream_callback_ms += std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - callback_begin)
+                                          .count();
+            }
+        };
+
+        // Fallback path (seq_len above the output-pool limit): decode the left
+        // context plus the pending patches in one pass, then emit only the audio
+        // for patches that have not been sent yet. Decoding a fresh window per
+        // patch, and dropping every cached graph with it, is what made long
+        // paragraphs cost minutes of wall clock.
+        auto flush_fallback_stream = [&](bool force) {
+            if (!use_fallback_streaming_window || stream_pending_frames.empty()) {
+                return;
+            }
+            const int pending_frames = static_cast<int>(stream_pending_frames.size() / frame_stride);
+            if (!force && pending_frames < stream_decode_batch) {
+                return;
+            }
+            std::vector<float> window;
+            window.reserve(stream_recent_frames.size() + stream_pending_frames.size());
+            window.insert(window.end(), stream_recent_frames.begin(), stream_recent_frames.end());
+            window.insert(window.end(), stream_pending_frames.begin(), stream_pending_frames.end());
+            std::vector<float> chunk_waveform =
+                decode_audio_from_patch_major_frames(audio_vae_, *backend_, window, patch_size_value, feat_dim_value);
+            const size_t keep = static_cast<size_t>(pending_frames) * static_cast<size_t>(decode_patch_len);
+            if (chunk_waveform.size() > keep) {
+                chunk_waveform.erase(chunk_waveform.begin(),
+                                     chunk_waveform.end() - static_cast<std::ptrdiff_t>(keep));
+            }
+            clear_decode_graph_caches_after_streaming_audio_decode(runtime_, state);
+            append_stream_frame(stream_recent_frames,
+                                stream_pending_frames,
+                                request.streaming_prefix_len,
+                                patch_size_value,
+                                feat_dim_value);
+            stream_pending_frames.clear();
+            if (!chunk_waveform.empty()) {
+                request.chunk_callback(chunk_waveform);
+            }
+        };
+
+        for (int step = 0; step < max_len; ++step) {
+            if (request.should_cancel && (step % 4) == 0 && request.should_cancel()) {
+                std::cerr << "[tts] stream cancelled by client at step=" << step << "\n";
+                break;
+            }
+            fill_noise(noise, patch_size_value, feat_dim_value, rng);
+            VoxCPMDecodeOptions decode_options;
+            decode_options.export_patch_to_host = !use_output_pool_timeline;
+            decode_options.publish_stop_logits_to_output = !use_output_pool_timeline;
+            decode_options.publish_patch_to_output = !use_output_pool_timeline;
+            decode_options.trust_persistent_state = use_output_pool_timeline;
+            const auto ar_begin = std::chrono::steady_clock::now();
+            VoxCPMDecodeResult result = runtime_.decode(std::move(state),
+                                                        noise,
+                                                        request.inference_timesteps,
+                                                        request.cfg_value,
+                                                        decode_options);
+            if (!use_output_pool_timeline) {
+                generated_steps.insert(generated_steps.end(), result.output_0.begin(), result.output_0.end());
+            }
+            state = std::move(result.output_1);
+            stream_ar_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - ar_begin)
+                                .count();
+
+            if (request.chunk_callback) {
+                int recent_frame_count = 0;
+
+                if (use_output_pool_timeline && state.audio_frame_count > 0) {
+                    if (stateful_stream_decode) {
+                        flush_stateful_stream(false);
+                    } else {
+                        recent_frame_count = std::min(request.streaming_prefix_len, state.audio_frame_count);
+                        const int frame_offset = state.audio_frame_count - recent_frame_count;
+                        if (recent_frame_count > 0) {
+                            std::vector<float> chunk_waveform =
+                                decode_audio_from_output_pool(audio_vae_,
+                                                              *backend_,
+                                                              *state.output_pool,
+                                                              frame_offset,
+                                                              recent_frame_count,
+                                                              patch_size_value,
+                                                              feat_dim_value);
+                            if (chunk_waveform.size() > static_cast<size_t>(decode_patch_len)) {
+                                chunk_waveform.erase(chunk_waveform.begin(),
+                                                     chunk_waveform.end() - static_cast<std::ptrdiff_t>(decode_patch_len));
+                            }
+                            clear_decode_graph_caches_after_streaming_audio_decode(runtime_, state);
+                            request.chunk_callback(chunk_waveform);
+                        }
+                    }
+                } else {
+                    stream_pending_frames.insert(stream_pending_frames.end(),
+                                                 result.output_0.begin(),
+                                                 result.output_0.end());
+                    flush_fallback_stream(false);
+                }
+            }
+
+            if (step > kMinLen && result.output_2) {
+                break;
+            }
+
+            if (stateful_stream_decode && !stream_batch_fixed) {
+                // Pacing check: if more wall clock has passed than audio has been
+                // decoded since the loop started, the listener is about to starve.
+                // Widen the decode batch to claw the fixed cost back.
+                const double audio_ms =
+                    static_cast<double>(state.audio_frame_count - stream_frame_base) * stream_frame_ms;
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stream_clock)
+                        .count();
+                if (elapsed_ms > audio_ms + 150.0 && stream_decode_batch < 8) {
+                    ++stream_decode_batch;
+                    std::cerr << "[tts] streaming behind realtime (" << static_cast<int>(elapsed_ms) << "ms elapsed for "
+                              << static_cast<int>(audio_ms) << "ms audio); decode batch=" << stream_decode_batch << "\n";
+                }
+            }
+        }
+        // Emit whatever a partial decode batch left behind.
+        flush_stateful_stream(true);
+        flush_fallback_stream(true);
+        if (stateful_stream_decode) {
+            const double stream_audio_ms =
+                static_cast<double>(state.audio_frame_count - stream_frame_base) * stream_frame_ms;
+            const double stream_elapsed_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stream_clock).count();
+            std::cerr << "[tts] stream pacing: rtf="
+                      << (stream_audio_ms > 0 ? stream_elapsed_ms / stream_audio_ms : 0.0)
+                      << " decode_batch=" << stream_decode_batch << " elapsed_ms="
+                      << static_cast<int>(stream_elapsed_ms) << " audio_ms=" << static_cast<int>(stream_audio_ms)
+                      << " ar_ms=" << static_cast<int>(stream_ar_ms)
+                      << " decode_ms=" << static_cast<int>(stream_decode_ms)
+                      << " passes=" << stream_passes
+                      << " callback_ms=" << static_cast<int>(stream_callback_ms)
+                      << "\n";
+        }
+        const int generated_frames = use_output_pool_timeline
+                                         ? std::max(0, state.audio_frame_count - prompt_audio_length)
+                                         : static_cast<int>(generated_steps.size() / frame_stride);
+        std::cerr << "[tts] decode loop done generated_frames="
+                  << generated_frames
+                  << " attempt=" << (attempt + 1)
+                  << "\n";
+        if (generated_frames >= max_len && decode_step_budget < natural_max_len) {
+            std::cerr << "[tts] decode step budget reached before stop token; increase --max-decode-steps "
+                         "if the output is truncated.\n";
+        }
+        if (retry_badcase && (attempt + 1 < max_attempts) && (
+               (generated_frames >= static_cast<int>(target_text_token_count * request.retry_badcase_ratio_threshold))
+            || (generated_frames < std::max(1, target_text_token_count))
+        )) {
+            std::cerr << "[tts] badcase detected: audio_text_ratio="
+                      << (static_cast<float>(generated_frames) / static_cast<float>(target_text_token_count))
+                      << ", retrying attempt " << (attempt + 2) << "/" << max_attempts << "\n";
+            // The next attempt pre-fills again on the same runtime, so it needs
+            // the same clean slate a new request gets. Without this the second
+            // prefill reused the finished attempt's graph handles and faulted
+            // with an access violation, taking the whole engine with it.
+            runtime_.reset_request_state();
+            backend_->reset_request_state();
+            continue;
+        }
+
+        int prepended_context_frames = 0;
+        const int total_frames = (has_prompt_audio && request.streaming_prefix_len > 1
+                                      ? std::min(request.streaming_prefix_len - 1, prompt_audio_length)
+                                      : 0) +
+                                 generated_frames;
+        const int total_patches = total_frames * patch_size_value;
+        if (generated_frames == 0 || total_patches == 0) {
+            fail("Model generated no audio patches");
+        }
+
+        std::vector<float> waveform;
+        std::vector<float> latent;
+        const bool use_stateful_final_audio_decode =
+            should_use_stateful_audio_decode(*backend_, audio_vae_, total_patches);
+        const int decode_stateful_chunk_frames =
+            stateful_audio_decode_chunk_frames(audio_vae_, patch_size_value);
+        // Streaming callers have already received every sample through
+        // `chunk_callback` and never look at the returned waveform (the SSE
+        // transport drains the callback and drops the result). Decoding the
+        // whole take again here made Live mode pay a second full AudioVAE
+        // pass over the utterance -- the batch path's most expensive stage.
+        const bool skip_final_decode = static_cast<bool>(request.chunk_callback);
+        if (!skip_final_decode) {
+            if (use_output_pool_timeline &&
+                state.audio_frame_count >= prompt_audio_length + generated_frames) {
+                const int frame_offset =
+                    std::max(0, prompt_audio_length - std::min(request.streaming_prefix_len - 1, prompt_audio_length));
+                prepended_context_frames = has_prompt_audio && request.streaming_prefix_len > 1
+                                               ? std::min(request.streaming_prefix_len - 1, prompt_audio_length)
+                                               : 0;
+                if (use_stateful_final_audio_decode) {
+                    waveform = decode_audio_stateful_from_output_pool(audio_vae_,
+                                                                      *backend_,
+                                                                      *state.output_pool,
+                                                                      frame_offset,
+                                                                      total_frames,
+                                                                      prepended_context_frames,
+                                                                      decode_stateful_chunk_frames,
+                                                                      patch_size_value,
+                                                                      feat_dim_value,
+                                                                      decode_patch_len);
+                    if (waveform.empty()) {
+                        fail("Stateful AudioVAE decode from output pool failed");
+                    }
+                    prepended_context_frames = 0;
+                }
+                if (waveform.empty()) {
+                    waveform = decode_audio_from_output_pool(audio_vae_,
+                                                             *backend_,
+                                                             *state.output_pool,
+                                                             frame_offset,
+                                                             total_frames,
+                                                             patch_size_value,
+                                                             feat_dim_value);
+                }
+            } else {
+                if (use_stateful_final_audio_decode) {
+                    const std::vector<float> decode_frames = build_decode_feature_sequence(request.prompt.prompt_feat,
+                                                                                           prompt_audio_length,
+                                                                                           generated_steps,
+                                                                                           request.streaming_prefix_len,
+                                                                                           patch_size_value,
+                                                                                           feat_dim_value,
+                                                                                           &prepended_context_frames);
+                    waveform = decode_audio_stateful_from_patch_major_frames(audio_vae_,
+                                                                             *backend_,
+                                                                             decode_frames,
+                                                                             prepended_context_frames,
+                                                                             decode_stateful_chunk_frames,
+                                                                             patch_size_value,
+                                                                             feat_dim_value,
+                                                                             decode_patch_len);
+                    if (waveform.empty()) {
+                        fail("Stateful AudioVAE decode from patch-major frames failed");
+                    }
+                    prepended_context_frames = 0;
+                }
+                if (waveform.empty()) {
+                    latent = build_decode_latent_sequence(request.prompt.prompt_feat,
+                                                          prompt_audio_length,
+                                                          generated_steps,
+                                                          request.streaming_prefix_len,
+                                                          patch_size_value,
+                                                          feat_dim_value,
+                                                          &prepended_context_frames);
+                    waveform = decode_audio(audio_vae_, *backend_, latent, total_patches, feat_dim_value);
+                }
+            }
+            if (has_prompt_audio) {
+                const size_t trim = static_cast<size_t>(decode_patch_len) * static_cast<size_t>(prepended_context_frames);
+                if (waveform.size() > trim) {
+                    waveform.erase(waveform.begin(), waveform.begin() + static_cast<std::ptrdiff_t>(trim));
+                }
+            }
+        }
+
+        return SynthesisResult{
+            std::move(waveform),
+            audio_vae_.config().output_sample_rate(),
+            generated_frames,
+        };
+    }
+
+    fail("Retry loop exhausted without producing an accepted sample");
+}
+
+int VoxCPMServiceCore::sample_rate() const {
+    return audio_vae_.config().output_sample_rate();
+}
+
+int VoxCPMServiceCore::patch_size() const {
+    return runtime_.config().patch_size;
+}
+
+int VoxCPMServiceCore::feat_dim() const {
+    return runtime_.config().feat_dim;
+}
+
+std::string make_timestamp_utc() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t now_time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &now_time);
+#else
+    gmtime_r(&now_time, &tm);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+    return oss.str();
+}
+
+bool is_valid_voice_id(const std::string& id) {
+    if (id.empty()) {
+        return false;
+    }
+    return std::all_of(id.begin(), id.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+    });
+}
+
+}  // namespace voxcpm

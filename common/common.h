@@ -664,6 +664,9 @@ struct common_params {
 
     std::string moe_cache_profile = ""; // MoE expert cache routing profile CSV (empty = disabled)
     int32_t     moe_cache_slots   = 0;  // MoE expert cache slots per layer (0 = disabled)
+    int32_t     loop_start        = -1; // first block of the re-executed loop window
+    int32_t     loop_end          = -1; // one past the last block of the loop window
+    int32_t     loop_count        = 1;  // how many times the loop window executes
 
     bool single_turn       = false; // single turn chat conversation
 
@@ -873,6 +876,29 @@ struct common_params {
     std::string tts_lang = "";
     std::string tts_voice = "";
     std::string tts_speaker_file = "";
+    std::string tts_voices_dir = ""; // reference voice directories (';' separated) served by /v1/voices
+    std::string tts_ui_dir     = ""; // static audio UI served under /audio/
+
+    // VoxCPM voice engine: when voxcpm_model is set, llama-server serves the
+    // speech model itself instead of loading a llama model
+    std::string voxcpm_model        = ""; // VoxCPM2 GGUF
+    std::string voxcpm_voices_dir   = ""; // prompt/reference feature store (engine_voices)
+    std::string voxcpm_catalog_dir  = ""; // CelebVox2 root: aac/<speaker>/**/*.m4a + the name map
+    std::string voxcpm_catalog_csv  = ""; // speaker id -> name map (defaults to the catalog root)
+    std::string voxcpm_cache_dir    = ""; // transcoded reference wavs (defaults under the store)
+    std::string voxcpm_ffmpeg       = "ffmpeg";
+    std::string voxcpm_ytdlp        = ""; // yt-dlp binary for YouTube references (auto-detected when empty)
+    int32_t     voxcpm_timesteps    = 6;
+    int32_t     voxcpm_threads      = 4;
+    bool        voxcpm_cpu          = false;
+    // one engine pass speaks a short part: the model's coherent window is ~15-20 s
+    // of speech, so a longer text is split on sentence boundaries and each part
+    // is generated as a continuation of the one before it
+    int32_t     voxcpm_chunk_target_chars = 240;
+    int32_t     voxcpm_chunk_max_chars    = 400; // hard ceiling for a single run-on sentence
+    // per-request decode budget; the engine's own cap is 64-128 frames (~15 s) and
+    // silently cuts a longer take off mid-word
+    int32_t     voxcpm_max_decode_steps   = 1200;
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
 };

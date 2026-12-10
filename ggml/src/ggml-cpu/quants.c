@@ -1784,3 +1784,15 @@ GGML_MUL_MAT_TOKENS_FALLBACK(q5_K)
 GGML_MUL_MAT_TOKENS_FALLBACK(q6_K)
 #undef GGML_MUL_MAT_TOKENS_FALLBACK
 #endif
+
+// Batched/token dot kernels are not part of this tree: report them absent so the
+// mul_mat_id fast paths fall back to the plain per-row dots.
+ggml_vec_dot_multi_t ggml_get_vec_dot_multi_generic(enum ggml_type type) {
+    GGML_UNUSED(type);
+    return NULL;
+}
+
+ggml_mul_mat_tokens_t ggml_get_mul_mat_tokens(enum ggml_type type) {
+    GGML_UNUSED(type);
+    return NULL;
+}

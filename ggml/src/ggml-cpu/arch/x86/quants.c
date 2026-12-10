@@ -5509,3 +5509,8 @@ void ggml_mul_mat_iq4_xs_q8_K_tokens(int n, float * GGML_RESTRICT s, size_t hs,
 }
 
 #undef IQ4_XS_TOKENS_RUN
+
+ggml_vec_dot_multi_t ggml_get_vec_dot_multi(enum ggml_type type) {
+    GGML_UNUSED(type);
+    return NULL;
+}

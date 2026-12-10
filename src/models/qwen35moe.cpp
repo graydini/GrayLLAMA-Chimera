@@ -2,6 +2,18 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 
+namespace {
+
+// LoopCD-Hidden extrapolation strength (arXiv:2610.02185). The reference wrapper
+// defaults to 0.15 at three passes; 0 disables the extrapolation.
+float qwen35moe_loop_cd_from_env() {
+    const char * v = getenv("LLAMA_MOE_LOOP_CD");
+
+    return v ? (float) atof(v) : 0.15f;
+}
+
+} // namespace
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -26,6 +38,37 @@ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
+    // Optional looped depth, after jasontitus/loopedqwen: the trunk is split into
+    // prelude [0, start), core [start, end) executed `passes` times and coda
+    // [end, n_layer). The window comes from --loop-* or the LOOP env knobs; the
+    // revisits share the physical block caches, so no slot is multiplied.
+    {
+        const int nl = (int) hparams.n_layer();
+        int start  = -1;
+        int end    = -1;
+        int passes = 1;
+
+        if (const char * v = getenv("LLAMA_MOE_LOOP_START"))  start  = atoi(v);
+        if (const char * v = getenv("LLAMA_MOE_LOOP_END"))    end    = atoi(v);
+        if (const char * v = getenv("LLAMA_MOE_LOOP_PASSES")) passes = atoi(v);
+
+        if (passes <= 1 && params.loop_count > 1) {
+            start  = params.loop_start;
+            end    = params.loop_end;
+            passes = params.loop_count;
+        }
+        if (passes > 1 && start >= 0 && end > start && end <= nl) {
+            hparams.loop_start = (uint32_t) start;
+            hparams.loop_end   = (uint32_t) end;
+            hparams.loop_count = (uint32_t) passes;
+            LLAMA_LOG_INFO("%s: looping process: layers [%d, %d) x %d passes, loopcd omega = %.3f\n",
+                    __func__, start, end, passes, qwen35moe_loop_cd_from_env());
+        } else if (passes > 1) {
+            LLAMA_LOG_WARN("%s: ignoring loop window [%d, %d) x %d passes for %d layers\n",
+                    __func__, start, end, passes, nl);
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;
         case 48: type = LLM_TYPE_122B_A10B; break;
@@ -38,6 +81,56 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const auto nf = nextn_flags(ml);
+
+    // Optional looped-qwen adapter: the trained gated workspace lives in the same
+    // GGUF under blk.<bid>.loop.* (see examples/looped-qwen/). Missing -> the passes
+    // are plain layer re-execution, which is what the reference does at step 0.
+    if (hparams.loop_count > 1) {
+        const int     ls   = (int) hparams.loop_start;
+        const int     le   = (int) hparams.loop_end;
+        const int64_t lrk  = 128;
+        const int     ntb  = 7;
+
+        loop_entry_a      = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "entry_a",      ls), {2*n_embd, lrk}, TENSOR_NOT_REQUIRED);
+        loop_entry_b      = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "entry_b",      ls), {lrk, n_embd},     TENSOR_NOT_REQUIRED);
+        loop_entry_norm_s = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "entry_norm_s", ls), {n_embd},           TENSOR_NOT_REQUIRED);
+        loop_entry_norm_a = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "entry_norm_a", ls), {n_embd},           TENSOR_NOT_REQUIRED);
+        loop_g_state      = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_state",      ls), {n_embd},           TENSOR_NOT_REQUIRED);
+        loop_g_state_pass = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_state_pass", ls), {n_embd, ntb},      TENSOR_NOT_REQUIRED);
+        loop_g_state_rem  = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_state_rem",  ls), {n_embd, ntb},      TENSOR_NOT_REQUIRED);
+        loop_g_mix        = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_mix",        ls), {n_embd},           TENSOR_NOT_REQUIRED);
+        loop_g_mix_pass   = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_mix_pass",   ls), {n_embd, ntb},      TENSOR_NOT_REQUIRED);
+        loop_g_mix_rem    = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "g_mix_rem",    ls), {n_embd, ntb},      TENSOR_NOT_REQUIRED);
+
+        const bool have_entry = loop_entry_a && loop_entry_b && loop_entry_norm_s && loop_entry_norm_a &&
+                loop_g_state && loop_g_state_pass && loop_g_state_rem && loop_g_mix && loop_g_mix_pass && loop_g_mix_rem;
+
+        if (have_entry) {
+            loop_mixers.resize((size_t) (le - ls));
+            for (int i = 0; i < le - ls; ++i) {
+                const int bid = ls + i;
+                auto & mx = loop_mixers[i];
+                mx.norm        = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_norm",        bid), {n_embd},      TENSOR_NOT_REQUIRED);
+                mx.a           = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_a",           bid), {n_embd, lrk},  TENSOR_NOT_REQUIRED);
+                mx.b           = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_b",           bid), {lrk, n_embd},  TENSOR_NOT_REQUIRED);
+                mx.gamma       = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_gamma",       bid), {n_embd},      TENSOR_NOT_REQUIRED);
+                mx.gamma_pass  = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_gamma_pass",  bid), {n_embd, ntb}, TENSOR_NOT_REQUIRED);
+                mx.gamma_rem   = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_gamma_rem",   bid), {n_embd, ntb}, TENSOR_NOT_REQUIRED);
+                mx.dkappa      = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_dkappa",      bid), {n_embd},      TENSOR_NOT_REQUIRED);
+                mx.dkappa_pass = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_dkappa_pass", bid), {n_embd, ntb}, TENSOR_NOT_REQUIRED);
+                mx.dkappa_rem  = create_tensor(tn(LLM_TENSOR_LOOP_WEIGHT, "mix_dkappa_rem",  bid), {n_embd, ntb}, TENSOR_NOT_REQUIRED);
+                if (!mx.norm || !mx.a || !mx.b || !mx.gamma || !mx.gamma_pass || !mx.gamma_rem ||
+                        !mx.dkappa || !mx.dkappa_pass || !mx.dkappa_rem) {
+                    LLAMA_LOG_WARN("%s: loop mixer %d incomplete, dropping the cross-pass mixers\n", __func__, i);
+                    loop_mixers.clear();
+                    break;
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: loop window [%d, %d) x %d passes, loopcd omega = %.3f, workspace entry %s, %d mixers\n",
+                __func__, ls, le, (int) hparams.loop_count, qwen35moe_loop_cd_from_env(),
+                have_entry ? "present" : "absent", (int) loop_mixers.size());
+    }
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
@@ -166,18 +259,172 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
+    const bool ldbg = getenv("LLAMA_MOE_LOOP_DEBUG") != nullptr;
+    if (ldbg) {
+        LLAMA_LOG_INFO("LOOPDBG prologue: n_tokens %lld n_seqs %lld ubatch_tokens %lld loop=[%d,%d)x%d\n",
+                (long long) n_tokens, (long long) ubatch.n_seqs, (long long) ubatch.n_tokens,
+                (int) hparams.loop_start, (int) hparams.loop_end, (int) hparams.loop_count);
+    }
+
     inpL = build_inp_embd(model.tok_embd);
+    if (ldbg) {
+        LLAMA_LOG_INFO("LOOPDBG post-embd ne=[%lld %lld %lld %lld]\n",
+                (long long) inpL->ne[0], (long long) inpL->ne[1], (long long) inpL->ne[2], (long long) inpL->ne[3]);
+    }
 
     cb(inpL, "model.input_embed", -1);
 
     auto * inp = build_inp_mem_hybrid();
+    if (ldbg) {
+        LLAMA_LOG_INFO("LOOPDBG post-mem-hybrid\n");
+    }
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+    if (ldbg) {
+        LLAMA_LOG_INFO("LOOPDBG post-pos/outids\n");
+    }
+
+    // ---- looped-qwen recurrent depth (jasontitus/loopedqwen gated workspace) ----
+    // prelude runs once, the core window runs `loop_passes` times and re-enters from
+    // the prelude anchor through the trained workspace entry, every core block is
+    // conditioned on the previous pass by its cross-pass mixer, and the final pass is
+    // extrapolated along the loop direction (LoopCD-Hidden, arXiv:2610.02185).
+    const llama_model_qwen35moe & m35 = (const llama_model_qwen35moe &) model;
+
+    const int  loop_start  = (int) hparams.loop_start;
+    const int  loop_end    = (int) hparams.loop_end;
+    const int  loop_passes = hparams.loop_count > 1 ? (int) hparams.loop_count : 1;
+    const bool loop_on     = loop_passes > 1 && loop_start >= 0 && loop_end > loop_start && loop_end <= n_layer;
+    const int  loop_width  = loop_on ? loop_end - loop_start : 0;
+
+    const float loop_cd = loop_on ? qwen35moe_loop_cd_from_env() : 0.0f;
+
+    std::vector<int>  plan_il;
+    std::vector<int>  plan_pass;
+    std::vector<bool> plan_last;
+
+    if (loop_on) {
+        for (int i = 0; i < loop_start; ++i) {
+            plan_il.push_back(i);
+            plan_pass.push_back(-1);
+        }
+        for (int p = 0; p < loop_passes; ++p) {
+            for (int j = loop_start; j < loop_end; ++j) {
+                plan_il.push_back(j);
+                plan_pass.push_back(p);
+            }
+        }
+        for (int i = loop_end; i < n_layer; ++i) {
+            plan_il.push_back(i);
+            plan_pass.push_back(-1);
+        }
+    } else {
+        for (int i = 0; i < n_layer; ++i) {
+            plan_il.push_back(i);
+            plan_pass.push_back(-1);
+        }
+    }
+    plan_last.resize(plan_il.size());
+    for (size_t s = 0; s < plan_il.size(); ++s) {
+        plan_last[s] = plan_pass[s] < 0 || s + 1 == plan_il.size() || plan_pass[s + 1] != plan_pass[s];
+    }
+
+    static const bool loop_dbg = getenv("LLAMA_MOE_LOOP_DEBUG") != nullptr;
+    auto mul2 = [&](const char * tag, ggml_tensor * a, ggml_tensor * b) {
+        if (loop_dbg) {
+            LLAMA_LOG_INFO("LOOPDBG %s a=[%lld %lld %lld %lld] b=[%lld %lld %lld %lld]\n", tag,
+                    (long long) a->ne[0], (long long) a->ne[1], (long long) a->ne[2], (long long) a->ne[3],
+                    (long long) b->ne[0], (long long) b->ne[1], (long long) b->ne[2], (long long) b->ne[3]);
+        }
+        return ggml_mul(ctx0, a, b);
+    };
+
+    // per-token RMS of a [n_embd, n_tokens] stream -> [1, n_tokens]
+    auto rms_tok = [&](ggml_tensor * x) {
+        ggml_tensor * s = ggml_sqr(ctx0, x);
+        s = ggml_sum_rows(ctx0, s);
+        s = ggml_scale(ctx0, s, 1.0f/(float) n_embd);
+
+        return ggml_sqrt(ctx0, s);
+    };
+
+    // base + pass[p_idx] + rem[r_idx] of a [n_embd, 8] conditioning table -> [n_embd, 1]
+    auto gate_row = [&](ggml_tensor * base, ggml_tensor * pass, ggml_tensor * rem, int p_idx, int r_idx) {
+        ggml_tensor * g = ggml_reshape_2d(ctx0, base, n_embd, 1);
+        if (pass) {
+            g = ggml_add(ctx0, g, ggml_view_2d(ctx0, pass, n_embd, 1, pass->nb[1], (size_t) p_idx * pass->nb[1]));
+        }
+        if (rem) {
+            g = ggml_add(ctx0, g, ggml_view_2d(ctx0, rem, n_embd, 1, rem->nb[1], (size_t) r_idx * rem->nb[1]));
+        }
+
+        return g;
+    };
+
+    auto build_entry = [&](ggml_tensor * s_prev, ggml_tensor * anchor, int p_idx, int r_idx) {
+        ggml_tensor * ns  = build_norm(s_prev, m35.loop_entry_norm_s, nullptr, LLM_NORM_RMS, -1);
+        ggml_tensor * na  = build_norm(anchor, m35.loop_entry_norm_a, nullptr, LLM_NORM_RMS, -1);
+        ggml_tensor * sh  = mul2("entry_sh", ns, rms_tok(anchor));   // anchor-scaled per token
+        ggml_tensor * cat = ggml_concat(ctx0, ns, na, 0);
+        ggml_tensor * d   = build_lora_mm(m35.loop_entry_b, build_lora_mm(m35.loop_entry_a, cat));
+        ggml_tensor * gs  = ggml_tanh(ctx0, gate_row(m35.loop_g_state, m35.loop_g_state_pass, m35.loop_g_state_rem, p_idx, r_idx));
+        ggml_tensor * gm  = gate_row(m35.loop_g_mix, m35.loop_g_mix_pass, m35.loop_g_mix_rem, p_idx, r_idx);
+        ggml_tensor * out = ggml_add(ctx0, anchor, mul2("entry_gs", ggml_sub(ctx0, sh, anchor), gs));
+
+        cb(out, "loop_entry_base", -1);
+        cb(d,   "loop_entry_delta", -1);
+
+        return ggml_add(ctx0, out, mul2("entry_gm", d, gm));
+    };
+
+    auto build_mixer = [&](ggml_tensor * x, ggml_tensor * m_prev, int mi, int p_idx, int r_idx) {
+        const auto & mx = m35.loop_mixers[mi];
+
+        ggml_tensor * u  = build_norm(m_prev, mx.norm, nullptr, LLM_NORM_RMS, -1);
+        ggml_tensor * d  = build_lora_mm(mx.b, build_lora_mm(mx.a, u));
+        ggml_tensor * gk = gate_row(mx.dkappa, mx.dkappa_pass, mx.dkappa_rem, p_idx, r_idx);
+        ggml_tensor * gm = gate_row(mx.gamma,  mx.gamma_pass,  mx.gamma_rem,  p_idx, r_idx);
+
+        return ggml_add(ctx0, ggml_add(ctx0, x, mul2("mix_gk", x, gk)), mul2("mix_gm", d, gm));
+    };
+
+    std::vector<ggml_tensor *> pass_in_cur (loop_width, nullptr);
+    std::vector<ggml_tensor *> pass_in_prev(loop_width, nullptr);
+    ggml_tensor * loop_anchor = nullptr;
+    ggml_tensor * pass_out    = nullptr;
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+    for (size_t plan_step = 0; plan_step < plan_il.size(); ++plan_step) {
+        const int il     = plan_il[plan_step];
+        const int plan_p = plan_pass[plan_step];
+
+        if (loop_dbg) {
+            LLAMA_LOG_INFO("LOOPDBG step %zu layer %d pass %d n_tokens %lld\n",
+                    plan_step, il, plan_p, (long long) n_tokens);
+        }
+
+        if (plan_p >= 0 && (plan_step == 0 || plan_pass[plan_step - 1] != plan_p)) {
+            if (plan_p == 0) {
+                loop_anchor = inpL;
+            } else {
+                pass_out = inpL;                      // S_{p-1}
+                std::swap(pass_in_cur, pass_in_prev); // per-block inputs of pass p-1
+                pass_in_cur.assign(loop_width, nullptr);
+                if (m35.loop_entry_a) {
+                    inpL = build_entry(inpL, loop_anchor, plan_p - 1, loop_passes - 1 - plan_p);
+                }
+            }
+        }
+        if (plan_p > 0 && !m35.loop_mixers.empty() && pass_in_prev[il - loop_start] != nullptr) {
+            inpL = build_mixer(inpL, pass_in_prev[il - loop_start], il - loop_start, plan_p - 1, loop_passes - 1 - plan_p);
+        }
+        if (plan_p >= 0) {
+            pass_in_cur[il - loop_start] = inpL;
+        }
+        if (plan_last[plan_step]) {
+            res->t_layer_inp[il] = inpL;
+        }
 
         static const char * env_moe_skip = getenv("LLAMA_MOE_PREFILL_SKIP_LAYER");
         static const char * env_moe_min_tok = getenv("LLAMA_MOE_PREFILL_SKIP_MIN_TOKENS");
@@ -286,6 +533,15 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
         // Input for next layer
         inpL = cur;
+    }
+
+    if (loop_on && loop_cd != 0.0f && pass_out != nullptr) {
+        // LoopCD-Hidden: extrapolate along the loop direction, then restore the
+        // RMS of the final pass so the head sees the same scale as an unlooped run.
+        ggml_tensor * h = ggml_add(ctx0, inpL, ggml_scale(ctx0, ggml_sub(ctx0, inpL, pass_out), loop_cd));
+        h = ggml_mul(ctx0, h, ggml_div(ctx0, rms_tok(inpL), rms_tok(h)));
+        cb(h, "loopcd_hidden", -1);
+        inpL = h;
     }
     cur = inpL;
 

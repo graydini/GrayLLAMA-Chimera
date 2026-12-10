@@ -1,3 +1,5 @@
+// [MILLIE] enable the server own pre/post-decode + sampling timers
+#define DEBUG_TIMINGS 1
 #include "server-context.h"
 #include <atomic>
 #include <thread>

@@ -2412,6 +2412,183 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+// [MILLIE_NODEPROF] Event-timed per-node GPU cost, keyed by op + weight type + shape.
+// cudaEventRecord around one node plus a sync gives the kernel's own duration instead of
+// the gap-inflated timeline the chunked per-op timer produced. Needs graphs off.
+struct millie_np_entry { char key[64]; double ms; long n; };
+static millie_np_entry millie_np_tab[512];
+static int  millie_np_cnt = 0;
+static long millie_np_nodes = 0;
+static bool millie_np_on() {
+    static int e = -1;
+    if (e < 0) { e = getenv("MILLIE_NODEPROF") != nullptr ? 1 : 0; }
+    return e == 1;
+}
+static void millie_np_dump(void) {
+    int idx[512];
+    for (int i = 0; i < millie_np_cnt; ++i) { idx[i] = i; }
+    for (int i = 0; i < millie_np_cnt; ++i) {
+        for (int j = i + 1; j < millie_np_cnt; ++j) {
+            if (millie_np_tab[idx[j]].ms > millie_np_tab[idx[i]].ms) { const int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
+        }
+    }
+    double total = 0.0;
+    for (int i = 0; i < millie_np_cnt; ++i) { total += millie_np_tab[i].ms; }
+    fprintf(stderr, "[np] nodes=%ld kinds=%d total=%.2f ms\n", millie_np_nodes, millie_np_cnt, total);
+    for (int i = 0; i < millie_np_cnt && i < 28; ++i) {
+        const millie_np_entry & e = millie_np_tab[idx[i]];
+        fprintf(stderr, "[np] %8.2f ms %5ld x %7.1f us  %s\n", e.ms, e.n, 1000.0*e.ms/(double)e.n, e.key);
+    }
+    fflush(stderr);
+    for (int i = 0; i < millie_np_cnt; ++i) { millie_np_tab[i] = {}; }
+    millie_np_cnt = 0;
+}
+static void millie_np_add(const ggml_tensor * node, double ms) {
+    const ggml_tensor * w = node->src[0] ? node->src[0] : node;
+    char key[64];
+    snprintf(key, sizeof(key), "%s %s/%lldx%lld", ggml_op_name(node->op),
+             ggml_type_name(w->type), (long long) w->ne[1], (long long) w->ne[0]);
+    for (int i = 0; i < millie_np_cnt; ++i) {
+        if (strcmp(millie_np_tab[i].key, key) == 0) { millie_np_tab[i].ms += ms; millie_np_tab[i].n++; millie_np_nodes++; return; }
+    }
+    if (millie_np_cnt < 512) {
+        snprintf(millie_np_tab[millie_np_cnt].key, sizeof(millie_np_tab[0].key), "%s", key);
+        millie_np_tab[millie_np_cnt].ms = ms;
+        millie_np_tab[millie_np_cnt].n  = 1;
+        millie_np_cnt++;
+    }
+    millie_np_nodes++;
+}
+
+// [MILLIE_PING] Absolute per-kernel launch cost on this device: launch empty kernels back
+// to back and time the burst. With 1132 nodes per token this is a first-order term.
+__global__ void millie_ping_kernel() {}
+static void millie_ping(cudaStream_t stream) {
+    static bool done = false;
+    static int  armed = -1;
+    if (armed < 0) { armed = getenv("MILLIE_PING") != nullptr ? 1 : 0; }
+    if (done || armed == 0) { return; }
+    done = true;
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (int i = 0; i < 100; ++i) { millie_ping_kernel<<<1, 32, 0, stream>>>(); }
+    cudaStreamSynchronize(stream);
+    float ms = 0.0f;
+    const int N = 1000;
+    cudaEventRecord(a, stream);
+    for (int i = 0; i < N; ++i) { millie_ping_kernel<<<1, 32, 0, stream>>>(); }
+    cudaEventRecord(b, stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(&ms, a, b);
+    fprintf(stderr, "[ping] %d empty kernels = %.2f ms => %.2f us/kernel (grid 1x32)\n",
+            N, (double) ms, 1000.0*(double) ms/(double) N);
+    const int M = 200;
+    cudaEventRecord(a, stream);
+    for (int i = 0; i < M; ++i) { millie_ping_kernel<<<512, 128, 0, stream>>>(); }
+    cudaEventRecord(b, stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(&ms, a, b);
+    fprintf(stderr, "[ping] %d empty kernels = %.2f ms => %.2f us/kernel (grid 512x128)\n",
+            M, (double) ms, 1000.0*(double) ms/(double) M);
+    const int L = 200;
+    const float * dummy = nullptr;
+    cudaEventRecord(a, stream);
+    for (int i = 0; i < L; ++i) { (void) dummy; millie_ping_kernel<<<2048, 128, 0, stream>>>(); }
+    cudaEventRecord(b, stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(&ms, a, b);
+    fprintf(stderr, "[ping] %d empty kernels = %.2f ms => %.2f us/kernel (grid 2048x128)\n",
+            L, (double) ms, 1000.0*(double) ms/(double) L);
+    fflush(stderr);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+}
+
+
+// [MILLIE_TL] Exact per-node timeline without stalling between nodes: an event is
+// recorded immediately before and after each node in the same stream, and the whole
+// batch is resolved once the ring fills. k = the node's own GPU time, gap = the idle
+// time between this node's end and the next node's start (host launch latency plus
+// scheduling). Requires graphs off so the per-node loop actually runs.
+struct millie_tl_slot { char key[56]; double k; double g; long n; };
+static millie_tl_slot millie_tl_tab[640];
+static int   millie_tl_cnt    = 0;
+static long  millie_tl_nodes  = 0;
+static long  millie_tl_calls  = 0;
+static char  millie_tl_keys[4096][56];
+static cudaEvent_t millie_tl_ev[2*4096];
+static int   millie_tl_i      = 0;
+static bool  millie_tl_ready  = false;
+
+static bool millie_tl_on() {
+    static int e = -1;
+    if (e < 0) { e = getenv("MILLIE_TL") != nullptr ? 1 : 0; }
+    return e == 1;
+}
+
+static void millie_tl_flush(void) {
+    if (millie_tl_i == 0) { return; }
+    cudaEventSynchronize(millie_tl_ev[2*millie_tl_i - 1]);
+    for (int i = 0; i < millie_tl_i; ++i) {
+        float k = 0.0f, g = 0.0f;
+        cudaEventElapsedTime(&k, millie_tl_ev[2*i], millie_tl_ev[2*i + 1]);
+        if (i + 1 < millie_tl_i) { cudaEventElapsedTime(&g, millie_tl_ev[2*i + 1], millie_tl_ev[2*i + 2]); }
+        int slot = -1;
+        for (int j = 0; j < millie_tl_cnt; ++j) {
+            if (strcmp(millie_tl_tab[j].key, millie_tl_keys[i]) == 0) { slot = j; break; }
+        }
+        if (slot < 0 && millie_tl_cnt < 640) {
+            slot = millie_tl_cnt++;
+            snprintf(millie_tl_tab[slot].key, sizeof(millie_tl_tab[0].key), "%s", millie_tl_keys[i]);
+            millie_tl_tab[slot].k = millie_tl_tab[slot].g = 0.0; millie_tl_tab[slot].n = 0;
+        }
+        if (slot >= 0) { millie_tl_tab[slot].k += k; millie_tl_tab[slot].g += g; millie_tl_tab[slot].n++; }
+        millie_tl_nodes++;
+    }
+    millie_tl_i = 0;
+    millie_tl_calls++;
+    if (millie_tl_calls % 8 != 0) { return; }
+    double tk = 0.0, tg = 0.0;
+    for (int i = 0; i < millie_tl_cnt; ++i) { tk += millie_tl_tab[i].k; tg += millie_tl_tab[i].g; }
+    fprintf(stderr, "[tl] calls=%ld kernel=%.2f ms gap=%.2f ms nodes/call=%.0f\n",
+            millie_tl_calls/8, tk/8.0, tg/8.0, (double) millie_tl_nodes/8.0);
+    int idx[640];
+    for (int i = 0; i < millie_tl_cnt; ++i) { idx[i] = i; }
+    for (int i = 0; i < millie_tl_cnt; ++i) {
+        for (int j = i + 1; j < millie_tl_cnt; ++j) {
+            if (millie_tl_tab[idx[j]].k + millie_tl_tab[idx[j]].g > millie_tl_tab[idx[i]].k + millie_tl_tab[idx[i]].g) {
+                const int t = idx[i]; idx[i] = idx[j]; idx[j] = t;
+            }
+        }
+    }
+    for (int i = 0; i < millie_tl_cnt && i < 18; ++i) {
+        const millie_tl_slot & e = millie_tl_tab[idx[i]];
+        fprintf(stderr, "[tl] k=%7.2f gap=%7.2f ms  n=%5.1f  k=%6.1f gap=%6.1f us  %s\n",
+                e.k/8.0, e.g/8.0, (double) e.n/8.0, 1000.0*e.k/(double)e.n, 1000.0*e.g/(double)e.n, e.key);
+    }
+    fflush(stderr);
+    for (int i = 0; i < millie_tl_cnt; ++i) { millie_tl_tab[i].k = millie_tl_tab[i].g = 0.0; millie_tl_tab[i].n = 0; }
+    millie_tl_nodes = 0;
+}
+
+static void millie_tl_node_start(cudaStream_t s) {
+    if (!millie_tl_ready) {
+        for (int i = 0; i < 2*4096; ++i) { cudaEventCreateWithFlags(&millie_tl_ev[i], cudaEventDefault); }
+        millie_tl_ready = true;
+    }
+    if (millie_tl_i >= 4095) { millie_tl_flush(); }
+    cudaEventRecord(millie_tl_ev[2*millie_tl_i], s);
+}
+
+static void millie_tl_node_end(cudaStream_t s, const ggml_tensor * node) {
+    cudaEventRecord(millie_tl_ev[2*millie_tl_i + 1], s);
+    const ggml_tensor * w = node->src[0] ? node->src[0] : node;
+    snprintf(millie_tl_keys[millie_tl_i], sizeof(millie_tl_keys[0]), "%s %s/%lldx%lld",
+             ggml_op_name(node->op), ggml_type_name(w->type), (long long) w->ne[1], (long long) w->ne[0]);
+    millie_tl_i++;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -3064,6 +3241,128 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// ---------------------------------------------------------------------------
+// Bounded CUDA graph cache + VRAM-aware capture gate.
+//
+// A graph_key is cgraph->nodes[0], so every distinct graph shape (each prefill
+// batch size, for example) keeps its own cached cudaGraphExec_t set. Nothing
+// used to bound that cache: with the weights already filling the card, a new
+// shape's cudaGraphInstantiate returns cudaErrorMemoryAllocation and CUDA_CHECK
+// turns it into a process abort. Keep the cache small, evict LRU entries when
+// VRAM runs low, and only capture a new shape while there is headroom for its
+// executables.
+// ---------------------------------------------------------------------------
+static bool millie_graphmem_on() {
+    static const bool on = getenv("MILLIE_GRAPHMEM") != nullptr;
+    return on;
+}
+
+static int ggml_cuda_graph_max_cached() {
+    static const int n = [] {
+        const char * env = getenv("GGML_CUDA_MAX_GRAPHS");
+        return env != nullptr ? atoi(env) : 4;
+    }();
+    return n;
+}
+
+static size_t ggml_cuda_graph_min_free_bytes() {
+    static const size_t n = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_MIN_FREE_MB");
+        const int v = env != nullptr ? atoi(env) : 64;
+        return (size_t) (v > 0 ? v : 0) * 1024 * 1024;
+    }();
+    return n;
+}
+
+static size_t millie_cuda_free_bytes() {
+    size_t free_bytes  = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return free_bytes;
+}
+
+// Drop cached graphs, least recently used first, until the cache is within its
+// cap and free VRAM is back over the reserve. `keep` is never evicted.
+static void ggml_cuda_graph_trim_cache(ggml_backend_cuda_context * cuda_ctx, const void * keep) {
+    auto & graphs = cuda_ctx->cuda_graphs;
+
+    const int    max_cached = ggml_cuda_graph_max_cached();
+    const size_t min_free   = ggml_cuda_graph_min_free_bytes();
+    size_t       free_now   = millie_cuda_free_bytes();
+
+    if ((int) graphs.size() <= max_cached && free_now >= min_free) {
+        return;
+    }
+
+    struct candidate {
+        const void * key;
+        int64_t      used;
+        bool         has_instances;
+    };
+    std::vector<candidate> candidates;
+    candidates.reserve(graphs.size());
+    for (const auto & kv : graphs) {
+        if (kv.first == keep) {
+            continue;
+        }
+        candidates.push_back({ kv.first, kv.second->last_used_time, !kv.second->instances.empty() });
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+        // entries with no executables cost nothing to lose, so they go first
+        if (a.has_instances != b.has_instances) {
+            return !a.has_instances;
+        }
+        return a.used < b.used;
+    });
+
+    const size_t free_before = free_now;
+    bool   synced  = false;
+    size_t evicted = 0;
+    for (const candidate & c : candidates) {
+        if ((int) graphs.size() <= max_cached && free_now >= min_free) {
+            break;
+        }
+        auto it = graphs.find(c.key);
+        if (it == graphs.end()) {
+            continue;
+        }
+        if (c.has_instances && !synced) {
+            // the dtor destroys the executables; let in-flight work finish first
+            (void) cudaStreamSynchronize(cuda_ctx->stream());
+            synced = true;
+        }
+        graphs.erase(it);
+        evicted++;
+        free_now = millie_cuda_free_bytes();
+    }
+
+    if (evicted > 0 || millie_graphmem_on()) {
+        GGML_LOG_INFO("[MILLIE_GRAPHMEM] trim: evicted %zu, cached %zu, free %.1f -> %.1f MiB (reserve %.1f MiB, cap %d)\n",
+                      evicted, graphs.size(), free_before / 1048576.0, free_now / 1048576.0,
+                      min_free / 1048576.0, max_cached);
+    }
+}
+
+// Last resort before giving up on an instantiate: free every other cached graph.
+static void ggml_cuda_graph_evict_others(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep) {
+    auto & graphs = cuda_ctx->cuda_graphs;
+    (void) cudaStreamSynchronize(cuda_ctx->stream());
+    size_t evicted = 0;
+    for (auto it = graphs.begin(); it != graphs.end(); ) {
+        if (it->second.get() == keep) {
+            ++it;
+            continue;
+        }
+        it = graphs.erase(it);
+        evicted++;
+    }
+    GGML_LOG_WARN("[MILLIE_GRAPHMEM] instantiate: dropped %zu other cached graph(s), free now %.1f MiB\n",
+                  evicted, millie_cuda_free_bytes() / 1048576.0);
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -3074,7 +3373,28 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back(nullptr);
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0));
+        // a chunk beyond the current count only appears when the graph grows, and
+        // this is the allocation that used to abort the process when the card was full
+        if (millie_cuda_free_bytes() < 32u * 1024 * 1024) {
+            ggml_cuda_graph_evict_others(cuda_ctx, graph);
+        }
+        const size_t free_before_inst = millie_graphmem_on() ? millie_cuda_free_bytes() : 0;
+        cudaError_t inst_stat = cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0);
+        if (inst_stat != cudaSuccess) {
+            if (inst_stat == cudaErrorMemoryAllocation) {
+                // not fatal: the executables are pure cache, so drop the rest and retry once
+                (void) cudaGetLastError();
+                ggml_cuda_graph_evict_others(cuda_ctx, graph);
+                inst_stat = cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0);
+            }
+        }
+        CUDA_CHECK(inst_stat);
+        if (millie_graphmem_on()) {
+            const size_t free_after_inst = millie_cuda_free_bytes();
+            GGML_LOG_INFO("[MILLIE_GRAPHMEM] instantiate chunk %zu: %.1f -> %.1f MiB (needs %.1f MiB)\n",
+                          idx, free_before_inst / 1048576.0, free_after_inst / 1048576.0,
+                          (double) (free_before_inst - free_after_inst) / 1048576.0);
+        }
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
@@ -5126,7 +5446,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok;
+                if (millie_tl_on()) {
+                    millie_tl_node_start(cuda_ctx->stream());
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                    millie_tl_node_end(cuda_ctx->stream(), node);
+                } else if (millie_np_on()) {
+                    cudaEvent_t np_e0, np_e1;
+                    cudaEventCreate(&np_e0);
+                    cudaEventCreate(&np_e1);
+                    cudaEventRecord(np_e0, cuda_ctx->stream());
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                    cudaEventRecord(np_e1, cuda_ctx->stream());
+                    cudaEventSynchronize(np_e1);
+                    float np_ms = 0.0f;
+                    cudaEventElapsedTime(&np_ms, np_e0, np_e1);
+                    cudaEventDestroy(np_e0);
+                    cudaEventDestroy(np_e1);
+                    millie_np_add(node, (double) np_ms);
+                    if (millie_np_nodes > 0 && millie_np_nodes % 20000 < 1) { millie_np_dump(); }
+                } else {
+                    millie_ping(cuda_ctx->stream());
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -5171,15 +5513,55 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 }
 
 #ifdef USE_CUDA_GRAPH
+// Pascal (cc 6.x) can capture, instantiate and launch CUDA graphs; the arch gate
+// below used to keep them off it. Probe once so a device that cannot is disabled
+// gracefully instead of aborting on the first capture.
+static bool ggml_cuda_graph_probe_capture() {
+    static const bool ok = [] {
+        cudaStream_t s = nullptr;
+        cudaGraph_t     g = nullptr;
+        cudaGraphExec_t e = nullptr;
+        bool res = false;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        do {
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) { (void) cudaGetLastError(); break; }
+            if (cudaStreamEndCapture(s, &g) != cudaSuccess)                                { (void) cudaGetLastError(); break; }
+            if (cudaGraphInstantiate(&e, g, 0) != cudaSuccess)                            { (void) cudaGetLastError(); break; }
+            if (cudaGraphLaunch(e, s) != cudaSuccess)                                     { (void) cudaGetLastError(); break; }
+            if (cudaStreamSynchronize(s) != cudaSuccess)                                  { (void) cudaGetLastError(); break; }
+            res = true;
+        } while (0);
+        if (e) { (void) cudaGraphExecDestroy(e); }
+        if (g) { (void) cudaGraphDestroy(g); }
+        (void) cudaStreamDestroy(s);
+        return res;
+    }();
+    return ok;
+}
+
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+    // keep the cache bounded and the reserve intact before a shape can allocate
+    ggml_cuda_graph_trim_cache(cuda_ctx, graph_key);
+
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (graph->instances.empty()) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
-            if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
-            }
+    if (graph->instances.empty() && !graph->disable_due_to_gpu_arch) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (cc < GGML_CUDA_CC_PASCAL || !ggml_cuda_graph_probe_capture()) {
             graph->disable_due_to_gpu_arch = true;
+        } else {
+            // a shape that has never been captured must fit in what is left, or it
+            // runs in-line: a captured graph is a cache, never worth an abort
+            const size_t free_now = millie_cuda_free_bytes();
+            const size_t min_free = ggml_cuda_graph_min_free_bytes();
+            if (free_now < min_free) {
+                graph->disable_due_to_gpu_arch = true;
+                GGML_LOG_WARN("[MILLIE_GRAPHMEM] graphs off for this shape: free %.1f MiB < reserve %.1f MiB\n",
+                              free_now / 1048576.0, min_free / 1048576.0);
+            }
         }
     }
 
@@ -6202,6 +6584,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_Q1_SYM32K:
+                    case GGML_TYPE_Q4_SYM16K:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_PQ2_0:
                     case GGML_TYPE_PTQ1_0:
@@ -6263,6 +6647,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_BF16:
                     case GGML_TYPE_I32:
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_Q1_SYM32K:
+                    case GGML_TYPE_Q4_SYM16K:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_PQ2_0:
                     case GGML_TYPE_PTQ1_0:

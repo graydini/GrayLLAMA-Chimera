@@ -3118,6 +3118,30 @@ struct llama_model_qwen35moe : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // looped-qwen gated workspace (jasontitus/loopedqwen), projected onto this width
+    struct loop_mixer {
+        ggml_tensor * norm        = nullptr;
+        ggml_tensor * a           = nullptr;
+        ggml_tensor * b           = nullptr;
+        ggml_tensor * gamma       = nullptr;
+        ggml_tensor * gamma_pass  = nullptr;
+        ggml_tensor * gamma_rem   = nullptr;
+        ggml_tensor * dkappa      = nullptr;
+        ggml_tensor * dkappa_pass = nullptr;
+        ggml_tensor * dkappa_rem  = nullptr;
+    };
+    ggml_tensor * loop_entry_a      = nullptr;
+    ggml_tensor * loop_entry_b      = nullptr;
+    ggml_tensor * loop_entry_norm_s = nullptr;
+    ggml_tensor * loop_entry_norm_a = nullptr;
+    ggml_tensor * loop_g_state      = nullptr;
+    ggml_tensor * loop_g_state_pass = nullptr;
+    ggml_tensor * loop_g_state_rem  = nullptr;
+    ggml_tensor * loop_g_mix        = nullptr;
+    ggml_tensor * loop_g_mix_pass   = nullptr;
+    ggml_tensor * loop_g_mix_rem    = nullptr;
+    std::vector<loop_mixer> loop_mixers;
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:

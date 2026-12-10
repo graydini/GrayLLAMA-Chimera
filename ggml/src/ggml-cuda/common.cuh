@@ -1051,6 +1051,22 @@ struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q1_SYM32K> {
+    static constexpr int qk = QK1_SYM32K;
+    static constexpr int qr = 1; // element order: iqs is an element index, not a pair index
+    static constexpr int qi = QI1_SYM32K;
+    static constexpr int bs = sizeof(block_q1_sym32k);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q4_SYM16K> {
+    static constexpr int qk = QK4_SYM16K;
+    static constexpr int qr = 1; // element order: iqs is an element index, not a pair index
+    static constexpr int qi = QK4_SYM16K/32; // 32-element q8_1 chunks per block: vec_dot's iqs range
+    static constexpr int bs = sizeof(block_q4_sym16k);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
     static constexpr int qr = QR4_0;
@@ -1729,6 +1745,17 @@ struct ggml_cuda_pdl_config {
 
 static bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
     const int device = ggml_cuda_get_device();
+
+    // PDL is a Hopper (CC 9.0) feature. On older GPUs the device-side PDL primitives are
+    // compiled out, so cudaFuncGetAttributes() on such a kernel fails with
+    // "no kernel image is available for execution on the device" (hit on sm_61 Pascal).
+    int pdl_cc_major = 0;
+    int pdl_cc_minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&pdl_cc_major, cudaDevAttrComputeCapabilityMajor, device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&pdl_cc_minor, cudaDevAttrComputeCapabilityMinor, device));
+    if (100*pdl_cc_major + 10*pdl_cc_minor < GGML_CUDA_CC_HOPPER) {
+        return false;
+    }
 
     struct cache_key {
         int          device;

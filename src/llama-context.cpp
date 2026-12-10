@@ -2403,11 +2403,33 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// [MILLIE_DECTIME] What one decode call actually spends its time on, split by phase.
+static double millie_p_res = 0.0, millie_p_mem = 0.0, millie_p_out = 0.0, millie_p_ub = 0.0;
+struct millie_dec_timer {
+    int64_t t0 = ggml_time_us();
+    ~millie_dec_timer() {
+        static double tot = 0.0, res = 0.0, mem = 0.0, out = 0.0, ub = 0.0;
+        static long   n   = 0;
+        tot += (ggml_time_us() - t0) / 1000.0;
+        res += millie_p_res; mem += millie_p_mem; out += millie_p_out; ub += millie_p_ub;
+        millie_p_res = millie_p_mem = millie_p_out = millie_p_ub = 0.0;
+        if (++n % 20 == 0) {
+            fprintf(stderr, "[dec] total=%.2f reserve=%.3f memupd=%.3f outres=%.3f ubatch=%.3f other=%.2f ms\n",
+                    tot/20.0, res/20.0, mem/20.0, out/20.0, ub/20.0,
+                    (tot - res - mem - out - ub)/20.0);
+            fflush(stderr);
+            tot = res = mem = out = ub = 0.0;
+        }
+    }
+};
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
     }
+
+    const millie_dec_timer millie_mdt;
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2497,12 +2519,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    {
+        const int64_t millie_t = ggml_time_us();
+        sched_reserve();
+        millie_p_res += (ggml_time_us() - millie_t) / 1000.0;
+    }
 
     bool did_optimize = false;
 
     // handle any pending shifts/copies
-    if (llama_memory_status_is_fail(memory_update(false))) {
+    const int64_t millie_t_mem = ggml_time_us();
+    const auto millie_mem_st = memory_update(false);
+    millie_p_mem += (ggml_time_us() - millie_t_mem) / 1000.0;
+    if (llama_memory_status_is_fail(millie_mem_st)) {
         LLAMA_LOG_ERROR("%s: failed to apply pending memory update\n", __func__);
         return -2;
     }
@@ -2558,7 +2587,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    const int64_t millie_t_out = ggml_time_us();
+    const int millie_or = output_reserve(n_outputs_all);
+    millie_p_out += (ggml_time_us() - millie_t_out) / 1000.0;
+    if (millie_or < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -2597,10 +2629,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // [UBATCH_PROF] per-ubatch wall time (LLAMA_UBATCH_PROF=1)
         const bool prof_ub = getenv("LLAMA_UBATCH_PROF") != nullptr;
         const int64_t prof_t0 = prof_ub ? ggml_time_us() : 0;
-
-
-
+        const int64_t millie_t_ub = ggml_time_us();
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        millie_p_ub += (ggml_time_us() - millie_t_ub) / 1000.0;
 
         if (prof_ub) {
             synchronize();

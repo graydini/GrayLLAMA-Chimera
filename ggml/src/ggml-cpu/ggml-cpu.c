@@ -215,6 +215,47 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+
+// ---------------------------------------------------------------- symk CPU fallback
+// The fork ships q1_sym32k / q2_sym32k4 / q4_sym16k kernels for Vulkan only; the CPU
+// backend has no vec_dot for them (NULL -> segfault on MUL_MAT). These are slow
+// reference kernels so the model can be run (and weight-edited) CPU-side.
+#include "ggml-quants.h"
+#define LWE_CPU_DEQ_MAX 16384
+static void lwe_vec_dot_deq_f32(int n, float * GGML_RESTRICT s, size_t bs,
+                                const void * GGML_RESTRICT vx, size_t bx,
+                                const void * GGML_RESTRICT vy, size_t by, int nrc,
+                                ggml_to_float_t deq, int qk) {
+    static _Thread_local float tmp[LWE_CPU_DEQ_MAX];
+    GGML_UNUSED(bs); GGML_UNUSED(bx);
+    GGML_ASSERT(nrc == 1);
+    GGML_ASSERT(n <= LWE_CPU_DEQ_MAX);
+    GGML_ASSERT(n % qk == 0);
+    deq((const char *) vx, tmp, n);
+    ggml_vec_dot_f32(n, s, 0, tmp, 0, (const float *) vy, 0, 1);
+}
+
+static void ggml_vec_dot_q1_sym32k_f32(int n, float * GGML_RESTRICT s, size_t bs,
+                                       const void * GGML_RESTRICT vx, size_t bx,
+                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    lwe_vec_dot_deq_f32(n, s, bs, vx, bx, vy, by, nrc,
+                        (ggml_to_float_t) dequantize_row_q1_sym32k, QK1_SYM32K);
+}
+
+static void ggml_vec_dot_q2_sym32k4_f32(int n, float * GGML_RESTRICT s, size_t bs,
+                                        const void * GGML_RESTRICT vx, size_t bx,
+                                        const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    lwe_vec_dot_deq_f32(n, s, bs, vx, bx, vy, by, nrc,
+                        (ggml_to_float_t) dequantize_row_q2_sym32k4, QK2_SYM32K);
+}
+
+static void ggml_vec_dot_q4_sym16k_f32(int n, float * GGML_RESTRICT s, size_t bs,
+                                       const void * GGML_RESTRICT vx, size_t bx,
+                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    lwe_vec_dot_deq_f32(n, s, bs, vx, bx, vy, by, nrc,
+                        (ggml_to_float_t) dequantize_row_q4_sym16k, QK4_SYM16K);
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -465,6 +506,21 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_tq2_0,
         .vec_dot                  = ggml_vec_dot_tq2_0_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_Q1_SYM32K] = {
+        .vec_dot                  = ggml_vec_dot_q1_sym32k_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_Q2_SYM32K4] = {
+        .vec_dot                  = ggml_vec_dot_q2_sym32k4_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_Q4_SYM16K] = {
+        .vec_dot                  = ggml_vec_dot_q4_sym16k_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     [GGML_TYPE_I32] = {

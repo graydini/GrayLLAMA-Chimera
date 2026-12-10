@@ -32,6 +32,36 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
+// Millie fork types 54/55: per-element-pair dequant, iqs is the element index in block.
+static __device__ __forceinline__ void dequantize_q1_sym32k(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q1_sym32k * x = (const block_q1_sym32k *) vx;
+    const float d = x[ib].d;
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int e = iqs + k;
+        const int s = e / QK1_SYM32K_SUB;
+        const int sc = (s & 1) ? (x[ib].scales[s >> 1] >> 4) : (x[ib].scales[s >> 1] & 0x0F);
+        const float h = 0.5f * d * (float) sc;
+        const int bit = (x[ib].qs[e / 8] >> (e % 8)) & 1;
+        if (k == 0) { v.x = bit ? h : -h; } else { v.y = bit ? h : -h; }
+    }
+}
+
+static __device__ __forceinline__ void dequantize_q4_sym16k(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q4_sym16k * x = (const block_q4_sym16k *) vx;
+    const float d = x[ib].d;
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int e = iqs + k;
+        const float ds = d * (float) x[ib].scales[e / QK4_SYM16K_SUB];
+        const uint8_t b = x[ib].qs[e / 2];
+        const int nib = (e % 2) ? (b >> 4) : (b & 0x0F);
+        if (k == 0) { v.x = ((float) nib - 7.5f) * ds; } else { v.y = ((float) nib - 7.5f) * ds; }
+    }
+}
+
 static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q2_0 * x = (const block_q2_0 *) vx;
 

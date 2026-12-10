@@ -106,6 +106,9 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
 
+// Types 54/55: one 32-element q8_1 chunk per vec_dot call.
+#define VDR_Q1_SYM32K_Q8_1_MMVQ 1
+#define VDR_Q4_SYM16K_Q8_1_MMVQ 1
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
 
@@ -1037,6 +1040,102 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     // Apply Q1_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d1 * d8 * sumi;
+}
+
+// Q1_SYM32K: 256 elements/block, 8 sub-blocks of 32, so the q8_1 chunk index iqs
+// is also the sub-block index. value = +-0.5*d*sc4[s], scale nibble s.
+static __device__ __forceinline__ float vec_dot_q1_sym32k_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q1_sym32k * bq = (const block_q1_sym32k *) vbq + kbx;
+
+    const float  d   = bq->d;
+    const float  d8  = __low2float(bq8_1[iqs].ds);
+    const float  s8  = __high2float(bq8_1[iqs].ds); // d8 * sum(q8) of this 32-element chunk
+    const int    sc  = (iqs & 1) ? (bq->scales[iqs >> 1] >> 4) : (bq->scales[iqs >> 1] & 0x0F);
+
+    // qs sits at byte offset 6 in a 38-byte block, so assemble the word byte-wise
+    const uint8_t * qb = bq->qs + iqs*4;
+    const uint32_t bits = (uint32_t) qb[0] | ((uint32_t) qb[1] << 8) | ((uint32_t) qb[2] << 16) | ((uint32_t) qb[3] << 24);
+
+    // one nibble is 4 elements: expand it to a 0/1 byte mask, one dp4a per 4 q8 bytes
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int nib = (int) ((bits >> (4*j)) & 0x0Fu);
+        const int m   = (int) (((uint32_t) nib * 0x00204081u) & 0x01010101u);
+        const int u   = get_int_b4(bq8_1[iqs].qs, j);
+        sumi = ggml_cuda_dp4a(m, u, sumi);
+    }
+
+    // element = 0.5*d*sc*(2*b-1)  =>  dot = d*sc*(d8*sumi - 0.5*d8*sum(q8))
+    return d * (float) sc * fmaf(d8, (float) sumi, -0.5f*s8);
+}
+
+// Same dot product as vec_dot_q1_sym32k_q8_1, but the nibble -> 0/1 byte mask
+// expansion comes from a 16-entry table the caller keeps in *shared* memory.
+// One LDS.32 replaces (shift, and, multiply, and) per 4 elements; measured 1.58x
+// on the isolated loop on GP104 (shared, not global: a global table regressed).
+static __device__ __forceinline__ float vec_dot_q1_sym32k_q8_1_lut(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const int * __restrict__ lut) {
+
+    const block_q1_sym32k * bq = (const block_q1_sym32k *) vbq + kbx;
+
+    const float  d   = bq->d;
+    const float  d8  = __low2float(bq8_1[iqs].ds);
+    const float  s8  = __high2float(bq8_1[iqs].ds);
+    const int    sc  = (iqs & 1) ? (bq->scales[iqs >> 1] >> 4) : (bq->scales[iqs >> 1] & 0x0F);
+
+    // qs is at byte 6 of a 38-byte block and every stride of this type is even, so the
+    // word is 2-byte aligned: two ushort loads instead of four byte loads.
+    const uint16_t * qw = reinterpret_cast<const uint16_t *>(bq->qs + iqs*4);
+    const uint32_t bits = (uint32_t) qw[0] | ((uint32_t) qw[1] << 16);
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sumi = ggml_cuda_dp4a(lut[(bits >> (4*j)) & 0x0Fu], get_int_b4(bq8_1[iqs].qs, j), sumi);
+    }
+
+    // element = 0.5*d*sc*(2*b-1)  =>  dot = d*sc*(d8*sumi - 0.5*d8*sum(q8))
+    return d * (float) sc * fmaf(d8, (float) sumi, -0.5f*s8);
+}
+
+// Q4_SYM16K: 128 elements/block, 8 sub-blocks of 16, pairwise nibbles,
+// value = (code - 7.5)*d*sc8[s]. iqs selects 32 elements = two sub-blocks.
+static __device__ __forceinline__ float vec_dot_q4_sym16k_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q4_sym16k * bq = (const block_q4_sym16k *) vbq + kbx;
+
+    const float   d  = bq->d;
+    const float   d8 = __low2float(bq8_1[iqs].ds);
+    const int   * u  = (const int *) bq8_1[iqs].qs;
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        // 16 elements = 8 bytes. bq->qs is at byte 10 of a 74-byte block and every row
+        // stride of this type is even, so the pointer is 2-byte aligned: one ushort
+        // load covers the two bytes that used to be two separate byte loads.
+        const uint16_t * qw = reinterpret_cast<const uint16_t *>(bq->qs + (2*iqs + s)*8);
+        int sumi = 0;
+        int sumu = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t w = (uint32_t) qw[k];
+            // 4 elements = qs bytes 2k,2k+1 -> low/high nibbles expanded in element order
+            const int c = (int) ((w & 0x0000000Fu) | ((w & 0x000000F0u) << 4) |
+                                 ((w & 0x00000F00u) << 8) | ((w & 0x0000F000u) << 12));
+            const int uk = u[4*s + k];
+            sumi = ggml_cuda_dp4a(c, uk, sumi);
+            sumu = ggml_cuda_dp4a(0x01010101, uk, sumu);
+        }
+        sumf += (float) bq->scales[2*iqs + s] * ((float) sumi - 7.5f*(float) sumu);
+    }
+
+    return d * d8 * sumf;
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(

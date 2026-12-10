@@ -493,12 +493,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GET_ROWS_BACK:
             return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
         case GGML_OP_GET_ROWS:
-            // Q1_SYM32K / Q4_SYM16K weights have no CPU row kernel by design:
-            // this build runs every Millie tensor on the Vulkan device, so the
-            // scheduler must place the lookup there instead of on the host.
-            if (src0->type == GGML_TYPE_Q1_SYM32K || src0->type == GGML_TYPE_Q4_SYM16K) {
-                return false;
-            }
+            // Q1_SYM32K / Q4_SYM16K row lookups are dequantized via the generic
+            // to_float trait, so the CPU backend can host them (weight_lab passes).
             return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 ||
                    op->type == GGML_TYPE_I32 || ggml_is_quantized(op->type);
         case GGML_OP_SCALE:

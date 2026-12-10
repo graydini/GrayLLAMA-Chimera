@@ -2056,10 +2056,18 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const bool prof_ub = getenv("LLAMA_UBATCH_PROF") != nullptr;
+    const int64_t prof_a0 = prof_ub ? ggml_time_us() : 0;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    if (prof_ub) {
+        fprintf(stderr, "[PROF_APPLY] n_tokens=%u ms=%.1f\n", ubatch.n_tokens, (ggml_time_us() - prof_a0)/1000.0);
+        fflush(stderr);
     }
 
     auto * res = get_gf_res_prev();
@@ -2119,15 +2127,25 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t prof_s0 = prof_ub ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (prof_ub) {
+            fprintf(stderr, "[PROF_INPUTS] n_tokens=%u ms=%.1f\n", ubatch.n_tokens, (ggml_time_us() - prof_s0)/1000.0);
+            fflush(stderr);
+        }
     }
 
     if (mctx) {
         mctx->graph_compute_start();
     }
+    const int64_t prof_c0 = getenv("LLAMA_UBATCH_PROF") ? ggml_time_us() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (prof_c0) {
+        fprintf(stderr, "[PROF_COMPUTE] n_tokens=%u ms=%.1f\n", ubatch.n_tokens, (ggml_time_us() - prof_c0)/1000.0);
+        fflush(stderr);
+    }
     if (mctx) {
         mctx->graph_compute_finish(status);
     }
@@ -2576,7 +2594,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // [UBATCH_PROF] per-ubatch wall time (LLAMA_UBATCH_PROF=1)
+        const bool prof_ub = getenv("LLAMA_UBATCH_PROF") != nullptr;
+        const int64_t prof_t0 = prof_ub ? ggml_time_us() : 0;
+
+
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (prof_ub) {
+            synchronize();
+            fprintf(stderr, "[UBATCH_PROF] n_tokens=%u n_seq_tokens=%u n_seqs=%u pos=%d..%d n_outputs=%d ms=%.1f\n",
+                    ubatch.n_tokens, ubatch.n_seq_tokens, ubatch.n_seqs,
+                    ubatch.n_tokens > 0 ? (int) ubatch.pos[0] : -1,
+                    ubatch.n_tokens > 0 ? (int) ubatch.pos[ubatch.n_tokens - 1] : -1,
+                    (int) n_outputs, (ggml_time_us() - prof_t0) / 1000.0);
+            fflush(stderr);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

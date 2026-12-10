@@ -1692,7 +1692,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+        // experiment hooks: LLAMA_NO_HNEXTN=1 disables the target h_nextn rows,
+        // LLAMA_HNEXTN_MASKED=1 asks for them only on flagged output rows
+        llama_set_embeddings_nextn(ctx_tgt, getenv("LLAMA_NO_HNEXTN") == nullptr,
+                /*masked*/ getenv("LLAMA_HNEXTN_MASKED") != nullptr);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
         char arch[64] = {0};
@@ -1782,6 +1785,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (!batch_in.has_token() && !batch_in.has_embd()) {
+            return true;
+        }
+
+        // MTP drafts only during real decode. A draft is never taken from a prompt chunk or
+        // from the decision branches, and replaying those through the draft context is the
+        // whole MTP prefill cost: 1.6 ms/token without decisions and 16-27 ms/token once
+        // --decision-seqs forces unified KV (kernels past the 2 s Windows TDR limit above
+        // ctx 8192). Decode batches are at most n_max + 1 tokens, so anything longer is a
+        // prefill chunk. Keep the carry-over hidden state so the first draft after the
+        // prompt still pairs with the last prompt token.
+        const bool prof_spec = getenv("LLAMA_SPEC_PROF") != nullptr;
+        const int64_t prof_t0 = prof_spec ? ggml_time_us() : 0;
+        struct prof_guard {
+            bool on; int64_t t0; int n;
+            ~prof_guard() {
+                if (on) { LOG_INF("[SPEC_PROF] n_tokens=%d ms=%.1f\n", n, (ggml_time_us() - t0) / 1000.0); }
+            }
+        } prof_spec_g{prof_spec, prof_t0, (int) batch_in.size()};
+
+        if ((int32_t) batch_in.size() > (int32_t) this->params.n_max + 1 &&
+                getenv("LLAMA_SPEC_FEED_PROMPT") == nullptr) {
+            const int32_t n_chunk = batch_in.size();
+            const size_t row_bytes = (size_t) n_embd * sizeof(float);
+            for (int32_t k = 0; k < n_chunk; ++k) {
+                const auto & t = batch_in.tokens[k];
+                const bool last_of_seq = (k + 1 == n_chunk) || (batch_in.tokens[k + 1].seq_id != t.seq_id);
+                if (!last_of_seq || t.seq_id < 0 || t.seq_id >= (llama_seq_id) pending_h.size()) {
+                    continue;
+                }
+                const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, k);
+                if (h == nullptr) {
+                    continue; // nextn rows not published for this batch (decode-only MTP)
+                }
+                std::memcpy(pending_h[t.seq_id].data(), h, row_bytes);
+            }
             return true;
         }
 

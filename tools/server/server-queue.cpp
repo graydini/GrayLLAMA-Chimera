@@ -112,6 +112,20 @@ void server_queue::pop_deferred_task(int id_slot) {
     condition_tasks.notify_one();
 }
 
+void server_queue::tts_begin() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    n_tts_active++;
+    time_last_task = ggml_time_ms();
+}
+
+void server_queue::tts_end() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (n_tts_active > 0) {
+        n_tts_active--;
+    }
+    time_last_task = ggml_time_ms();
+}
+
 void server_queue::wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     if (!sleeping) {
@@ -290,6 +304,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
         if (idle_sleep_ms < 0) {
+            return false;
+        }
+        if (n_tts_active > 0) {
             return false;
         }
         int64_t now = ggml_time_ms();

@@ -19,6 +19,7 @@
 #include "base64.hpp"
 #include "fit.h"
 #include "llama.h"
+#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1270,6 +1271,208 @@ public:
         metrics.reset_bucket();
     }
 
+    //
+    // audio generation (TTS)
+    //
+
+    // create the audio context on first use; returns false on failure
+    bool ensure_audio_gen() {
+        if (ctx_tts == nullptr) {
+            auto cparams = common_context_params_to_llama(params_base);
+            // audio generation only needs a short context: the prompt plus one position per frame
+            // (512 positions leaves room for the prompt and about 25 s of speech)
+            const int32_t n_ctx_tts = 512;
+            cparams.n_ctx        = params_base.n_ctx > 0 ? std::min<int32_t>(params_base.n_ctx, n_ctx_tts) : n_ctx_tts;
+            cparams.n_batch      = std::max(1, std::min<int32_t>(cparams.n_batch, cparams.n_ctx));
+            cparams.n_ubatch     = std::max(1, std::min<int32_t>(cparams.n_ubatch, cparams.n_batch));
+            cparams.n_seq_max    = 1;
+            // the audio prompt marks every input token as output when embeddings are on,
+            // so the output buffer must cover a full batch
+            cparams.n_outputs_max = cparams.n_batch;
+            cparams.n_outputs_max_per_seq = cparams.n_batch;
+            // the audio pipeline reads the hidden state of the last decoded token
+            cparams.embeddings   = true;
+            // on a 4 GB card the Q8_0 weights leave almost no headroom, and a growing GPU KV
+            // cache resets the display driver mid-sentence; keep the audio KV in host memory
+            // (the per-frame attention over it costs far less than a lost generation)
+            cparams.offload_kqv  = false;
+
+            ctx_tts = llama_init_from_model(model_tgt, cparams);
+            if (ctx_tts == nullptr) {
+                SRV_ERR("%s", "failed to create the audio generation context\n");
+                return false;
+            }
+        }
+
+        if (!tts_gen) {
+            tts_gen = std::make_unique<mtmd_helper::gen_audio>(ctx_tts, mctx);
+            if (!tts_gen->ctx) {
+                tts_gen.reset();
+                SRV_ERR("%s", "failed to init the audio generation pipeline\n");
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // returns an empty string on success, an error message otherwise
+    std::string gen_speech(const json & body, const std::map<std::string, uploaded_file> & files,
+                           std::string & out_wav, const std::function<bool()> & should_stop) {
+        if (mctx == nullptr) {
+            return "the current model has no mmproj, audio generation is not supported";
+        }
+        if (mtmd_gen_audio_get_info(mctx).type == MTMD_GEN_AUDIO_TYPE_NONE) {
+            return "the mmproj of the current model does not support audio generation";
+        }
+
+        const std::string input = json_value(body, "input", std::string());
+        if (input.empty()) {
+            return "missing 'input' (the text to speak)";
+        }
+        if (input.size() > 4000) {
+            return "'input' is too long (max 4000 bytes)";
+        }
+
+        const std::string lang   = json_value(body, "language", json_value(body, "lang", std::string("english")));
+        const int32_t top_k     = (int32_t) json_int  (body, "top_k", params_base.sampling.top_k);
+        const float   top_p     = (float)   json_float(body, "top_p", params_base.sampling.top_p);
+        const int64_t seed_val  =           json_int  (body, "seed",  (int64_t) params_base.sampling.seed);
+
+        std::lock_guard<std::mutex> lock(mutex_tts);
+
+        if (!ensure_audio_gen()) {
+            return "failed to initialize audio generation";
+        }
+
+        // speaker reference: a multipart file upload first, then a server-side path
+        mtmd::bitmap_ptr speaker;
+        for (const char * key : { "voice", "voice_file", "speaker_file", "reference" }) {
+            auto it = files.find(key);
+            if (it == files.end() || it->second.data.empty()) {
+                continue;
+            }
+            auto wrapper = mtmd_helper_bitmap_init_from_buf(mctx, it->second.data.data(), it->second.data.size(), false, init_opt);
+            if (wrapper.bitmap == nullptr) {
+                return "failed to decode the speaker reference audio (wav, mp3 or flac)";
+            }
+            speaker.reset(wrapper.bitmap);
+            break;
+        }
+        if (!speaker) {
+            const std::string speaker_file = json_value(body, "speaker_file", std::string());
+            if (!speaker_file.empty()) {
+                auto wrapper = mtmd_helper_bitmap_init_from_file(mctx, speaker_file.c_str(), false, init_opt);
+                if (wrapper.bitmap == nullptr) {
+                    return "failed to load the speaker reference file: " + speaker_file;
+                }
+                speaker.reset(wrapper.bitmap);
+            }
+        }
+
+        const int32_t n_ctx_tts = llama_n_ctx(ctx_tts);
+        int64_t max_frames = json_int(body, "max_frames", (int64_t) 0);
+        if (max_frames <= 0) {
+            // about 13 frames per second of speech and 14 characters per second
+            max_frames = std::max<int64_t>(256, (int64_t) (input.size() / 14 + 2) * 13);
+        }
+        // past this the 512-position audio context runs out mid-sentence and the
+        // decoder degrades into low-level noise; split longer text into requests
+        constexpr int64_t max_frames_safe = 280;
+        if (max_frames > max_frames_safe) {
+            SRV_WRN("max_frames %lld exceeds the safe %lld for this audio context, clamping (split the text)\n",
+                    (long long) max_frames, (long long) max_frames_safe);
+            max_frames = max_frames_safe;
+        }
+        max_frames = std::min<int64_t>(max_frames, n_ctx_tts - 64);
+        if (max_frames <= 0) {
+            return "the audio context is too small for this request";
+        }
+
+        // the audio pipeline owns sequence 0 of its own context
+        llama_memory_seq_rm(llama_get_memory(ctx_tts), 0, -1, -1);
+
+        mtmd_helper_gen_audio_inp inp{};
+        inp.seq_id      = 0;
+        inp.prompt      = input.c_str();
+        inp.prompt_len  = input.size();
+        inp.speaker_ref = speaker.get();
+        inp.lang        = lang.c_str();
+        inp.top_k       = top_k;
+        inp.top_p       = top_p;
+        inp.seed        = seed_val < 0 ? UINT32_MAX : (uint32_t) seed_val;
+        inp.out_type    = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
+
+        if (tts_gen->set_input(&inp) != 0) {
+            return "failed to build the TTS prompt (is this a TTS model?)";
+        }
+
+        const int32_t n_batch = std::max(1, params_base.n_batch);
+        for (;;) {
+            const int32_t ret = tts_gen->step_prompt(n_batch);
+            if (ret < 0) {
+                return "prompt processing failed";
+            }
+            if (ret == 0) {
+                break;
+            }
+            if (should_stop && should_stop()) {
+                return "request cancelled";
+            }
+        }
+
+        common_params_sampling sampling = params_base.sampling;
+        common_sampler_ptr smpl(common_sampler_init(model_tgt, sampling));
+        if (!smpl) {
+            return "failed to init the sampler";
+        }
+
+        auto sample_code = [&]() {
+            llama_token t = common_sampler_sample(smpl.get(), ctx_tts, -1);
+            common_sampler_accept(smpl.get(), t, true);
+            return t;
+        };
+
+        llama_token sampled = sample_code();
+        const float * h_state = llama_get_embeddings_ith(ctx_tts, -1);
+        if (h_state == nullptr) {
+            return "the backbone model did not return embeddings";
+        }
+
+        int n_frames = 0;
+        bool stop = false;
+        while (!stop && n_frames < max_frames) {
+            if (should_stop && should_stop()) {
+                return "request cancelled";
+            }
+            const float * h_next = nullptr;
+            if (tts_gen->step_gen(sampled, h_state, &h_next, &stop) != 0) {
+                return "audio frame generation failed at frame " + std::to_string(n_frames);
+            }
+            if (h_next == nullptr) {
+                break;
+            }
+            n_frames++;
+            h_state = h_next;
+            sampled = sample_code();
+        }
+
+        if (n_frames == 0) {
+            return "the model produced no audio";
+        }
+
+        int32_t      sample_rate = 0;
+        const char * data        = nullptr;
+        size_t       data_len    = 0;
+        if (tts_gen->get_output(&sample_rate, &data, &data_len) != 0) {
+            return "failed to encode the audio output";
+        }
+
+        SRV_INF("generated %d audio frames (%zu bytes of WAV, %d Hz)\n", n_frames, data_len, sample_rate);
+        out_wav.assign(data, data_len);
+        return {};
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1280,6 +1483,12 @@ private:
     common_init_result_ptr llama_init;
 
     llama_context * ctx_tgt = nullptr;
+
+    // audio generation (TTS) state, used by POST /v1/audio/speech
+    // the context is created lazily from the already loaded model, so no weights are duplicated
+    std::mutex mutex_tts;
+    llama_context * ctx_tts = nullptr;
+    std::unique_ptr<mtmd_helper::gen_audio> tts_gen;
 
     server_batch batch;
 
@@ -1335,6 +1544,12 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        tts_gen.reset();
+        if (ctx_tts != nullptr) {
+            llama_free(ctx_tts);
+            ctx_tts = nullptr;
+        }
+
         prompt_cache.reset();
         spec.reset();
         spec_init.reset();
@@ -5621,6 +5836,19 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // [TAG_HNEXTN_DECODE_ONLY] the nextn rows are only consumed by the draft model.
+        // Asking for them on a prompt chunk makes the target run its output layer for
+        // every prompt token (measured 3x slower prefill on the 9B). Keep them off
+        // unless this is a decode-sized batch.
+        if (spec != nullptr && getenv("LLAMA_HNEXTN_OFF_PREFILL") != nullptr) {
+            static bool h_nextn_enabled = true;
+            const bool   want_h_nextn   = batch.view.size() <= 8;
+            if (want_h_nextn != h_nextn_enabled) {
+                llama_set_embeddings_nextn(ctx_tgt, want_h_nextn, /*masked*/ false);
+                h_nextn_enabled = want_h_nextn;
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -6739,6 +6967,72 @@ static json get_res_props(const server_context_meta & meta, const common_params 
 
 json server_routes::get_model_info() const {
     return get_res_model_info(*meta);
+}
+
+// file names on Windows are UTF-16; JSON and HTTP need UTF-8
+static std::string path_utf8(const std::filesystem::path & p) {
+    const std::string s = p.u8string();
+    return s;
+}
+
+// --tts-voices-dir accepts several directories separated by ';'
+static std::vector<std::string> split_paths(const std::string & value) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : value) {
+        if (c == ';') {
+            if (!cur.empty()) {
+                out.push_back(cur);
+            }
+            cur.clear();
+        } else if (c != '\0') {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) {
+        out.push_back(cur);
+    }
+    return out;
+}
+
+static std::string str_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return s;
+}
+
+// multipart form fields arrive as strings, so numeric options accept both forms
+static int64_t json_int(const json & body, const char * key, int64_t def) {
+    if (!body.contains(key) || body.at(key).is_null()) {
+        return def;
+    }
+    const auto & v = body.at(key);
+    try {
+        return std::stoll(v.get<std::string>());
+    } catch (...) {
+        // not a string, or not a number inside one
+    }
+    try {
+        return (int64_t) v.get<double>();
+    } catch (...) {
+        return def;
+    }
+}
+
+static double json_float(const json & body, const char * key, double def) {
+    if (!body.contains(key) || body.at(key).is_null()) {
+        return def;
+    }
+    const auto & v = body.at(key);
+    try {
+        return std::stod(v.get<std::string>());
+    } catch (...) {
+        // not a string, or not a number inside one
+    }
+    try {
+        return v.get<double>();
+    } catch (...) {
+        return def;
+    }
 }
 
 void server_routes::init_routes() {

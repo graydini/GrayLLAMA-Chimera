@@ -24,6 +24,32 @@
 #include <arm_neon.h>
 #endif
 
+GGML_API bool ggml_rope_get_truncate(const struct ggml_tensor * a);
+
+// scale of src[i] set by ggml_mul_mat_ext / ggml_mul_mat_id_ext
+static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_tensor * op, int i) {
+    GGML_ASSERT(i == 0 || i == 1);
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:    return op->src[2 + i];
+        case GGML_OP_MUL_MAT_ID: return op->src[3 + i];
+        default:                 return NULL;
+    }
+}
+
+static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
+    if (a->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    return a->src[6] != NULL;
+}
+
+static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {
+    if (!ggml_flash_attn_ext_has_bias(a)) {
+        return false;
+    }
+    return a->src[7] != NULL;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -851,4 +877,5 @@ inline bool ggml_check_edges(const struct ggml_cgraph *                cgraph,
 // expose GGUF internals for test code
 GGML_API size_t gguf_type_size(enum gguf_type type);
 GGML_API void gguf_write_to_buf(const struct gguf_context * ctx, std::vector<int8_t> & buf, bool only_meta);
+
 #endif // __cplusplus

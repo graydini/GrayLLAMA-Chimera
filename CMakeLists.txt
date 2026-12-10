@@ -215,7 +215,7 @@ include("cmake/license.cmake")
 license_add_file("llama.cpp" "LICENSE")
 license_add_file("SINQ reference and native normalization port" "licenses/LICENSE-SINQ")
 install(FILES "licenses/LICENSE-SINQ" "licenses/NOTICE-SINQ"
-    DESTINATION "share/licenses/beellama.cpp" COMPONENT Licenses)
+    DESTINATION "share/licenses/grayllama-chimera" COMPONENT Licenses)
 
 #
 # compile options

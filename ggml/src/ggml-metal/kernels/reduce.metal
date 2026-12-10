@@ -9,14 +9,14 @@ kernel void kernel_op_sum_f32(
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
 
     if (args.np == 0) {
         return;
     }
 
-    // TODO: become function constant
-    const uint nsg = (ntg.x + 31) / 32;
+    const uint nsg = (ntg.x + sgptg - 1) / sgptg;
 
     float sumf = 0;
 
@@ -116,6 +116,34 @@ typedef decltype(kernel_sum_rows_impl<float, float>) kernel_sum_rows_t;
 template [[host_name("kernel_sum_rows_f32_f32")]]   kernel kernel_sum_rows_t kernel_sum_rows_impl<float,  float>;
 template [[host_name("kernel_sum_rows_f32_f32_4")]] kernel kernel_sum_rows_t kernel_sum_rows_impl<float4, float>;
 
+kernel void kernel_sum_rows_short_f32_f32(
+        constant ggml_metal_kargs_sum_rows & args,
+        device const char * src0,
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+    if (ir >= args.ne01*args.ne02) {
+        return;
+    }
+
+    const int64_t i3 = tgpig.z;
+    const int64_t i2 = ir/args.ne01;
+    const int64_t i1 = ir%args.ne01;
+
+    device const float * src_row = (device const float *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
+    device       float * dst_row = (device       float *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3);
+
+    float sumf = 0.0f;
+
+    for (int64_t i0 = 0; i0 < args.ne00; ++i0) {
+        sumf += src_row[i0];
+    }
+
+    dst_row[0] = FC_sum_rows_op == OP_SUM_ROWS_NUM_MEAN ? sumf/args.ne00 : sumf;
+}
+
 template<typename T>
 kernel void kernel_cumsum_blk(
         constant ggml_metal_kargs_cumsum_blk & args,
@@ -127,6 +155,7 @@ kernel void kernel_cumsum_blk(
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[threads_per_simdgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int ib = tgpig[0]/args.ne01;
 
@@ -142,6 +171,14 @@ kernel void kernel_cumsum_blk(
 
     threadgroup float * shmem_f32 = (threadgroup float *) shmem;
 
+    // zero the real simd width so the exclusive prefix below reads neutral
+    // values past the live simdgroups (keeps wave64 in bounds too)
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     float v = 0.0f;
 
     if (i00 + tpitg.x < args.ne00) {
@@ -150,7 +187,8 @@ kernel void kernel_cumsum_blk(
 
     float s = simd_prefix_inclusive_sum(v);
 
-    if (tiisg == N_SIMDWIDTH - 1) {
+    // the simdgroup total lives in the last lane of the real width (63 on wave64)
+    if (tiisg == sgptg - 1) {
         shmem_f32[sgitg] = s;
     }
 

@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include <atomic>
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
@@ -2334,7 +2335,14 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+// One forward pass per call, which in decode is one token. The Metal tracer divides by this.
+extern "C" std::atomic<uint64_t> * ggml_backend_meta_pass_counter(void) {
+    static std::atomic<uint64_t> passes{0};
+    return &passes;
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    ggml_backend_meta_pass_counter()->fetch_add(1, std::memory_order_relaxed);
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;

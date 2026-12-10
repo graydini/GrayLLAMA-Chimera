@@ -441,7 +441,7 @@ extern "C" {
         GGML_TYPE_Q2_0S   = 47,
         GGML_TYPE_Q2_1    = 48,
         // Prism-private formats from PrismML's fork, kept at their upstream-fork ids so
-        // Bonsai 2 files load unchanged. type_traits is sized to COUNT, 50..141 stay unused.
+        // Bonsai 2 files load unchanged. type_traits is sized to COUNT, 52..141 stay unused.
         GGML_TYPE_PQ2_0   = 142, // ternary, group 128 (upstream Q2_0 is group 64)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128, trits packed base-3, five per byte
         GGML_TYPE_F8_E4M3 = 49, // upstream GGUF id 43 is mapped at the file boundary
@@ -450,7 +450,15 @@ extern "C" {
         GGML_TYPE_Q4_SYM16K  = 55,
         GGML_TYPE_Q2_SYM32K4 = 56,
         GGML_TYPE_QT_MS32K4  = 57,
-        GGML_TYPE_COUNT   = 144,
+        // TurboQuant weight types from the tosh work. The tosh tree numbers them 46/47,
+        // which this fork gives to the KV-only Q3_1/Q2_0S, so they sit at 50/51.
+        GGML_TYPE_TQ3_1S  = 50, // 3-bit weight: WHT-rotated 8-level Lloyd-Max, block_size=32
+        GGML_TYPE_TQ4_1S  = 51, // 4-bit weight: WHT-rotated 16-level Lloyd-Max, block_size=32
+        // KV cache only, never written to a file, so they stay clear of the ids upstream hands out
+        GGML_TYPE_TURBO2_0 = 144, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant
+        GGML_TYPE_TURBO3_0 = 145, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant
+        GGML_TYPE_TURBO4_0 = 146, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
+        GGML_TYPE_COUNT   = 147,
     };
 
     // [TAG_GGML_PREC]
@@ -493,6 +501,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_GRADIENT         = 2, // the product is a gradient: backends that sum in half accumulate in f32
     };
 
     // model file types
@@ -628,6 +637,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_TURBO_WHT,
 
         // KVarN record-oriented KV-cache operators.  They are not GGUF
         // tensor types and are never serialized in model weights.
@@ -650,6 +660,20 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_TOSH_MHC_ROUTE,
+
+        GGML_OP_SLEEP,
+
+        GGML_OP_SIGMOID_BACK,
+        GGML_OP_TOSH_DMOE_PUBLISH,
+        GGML_OP_TOSH_DMOE_JOIN,
+        GGML_OP_TOSH_DMOE_OBSERVE,
+
+        GGML_OP_COUNT_EQUAL_MASKED,
+        GGML_OP_CROSS_ENTROPY_ROWS,
+        GGML_OP_CROSS_ENTROPY_ROWS_BACK,
+        GGML_OP_FLASH_ATTN_EXT_BACK,
+        GGML_OP_GATED_DELTA_NET_BACK,
 
         GGML_OP_COUNT,
     };
@@ -1131,6 +1155,13 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // number of rows where a equals b and the mask is set
+    GGML_API struct ggml_tensor * ggml_count_equal_masked(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // predictions, i32 [n]
+            struct ggml_tensor  * b,  // targets, i32 [n]
+            struct ggml_tensor  * c); // mask, f32 [n]: 1 for rows to count, 0 to skip
+
     // if a is the same shape as b, and a is not parameter, return a
     // otherwise, return a new tensor: repeat(a) to fit in b
     GGML_API struct ggml_tensor * ggml_repeat(
@@ -1558,6 +1589,50 @@ extern "C" {
             enum ggml_op_hint    hint);
 
     // indirect matrix multiplication
+    // Mixed expert execution: publish hands the layer's routing to a host executor and returns,
+    // per routed expert, its resident slot or -1; join takes the resident rows from `gpu` and the
+    // rest from the host. Both run on one backend, so the layer never splits the graph.
+    GGML_API struct ggml_tensor * ggml_tosh_dmoe_publish(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,        // [n_embd, n_tokens] f32
+            struct ggml_tensor  * ids,        // [n_expert_used, n_tokens] i32
+            struct ggml_tensor  * residency,  // [n_expert] i32, slot or -1
+            int                   il);
+
+    GGML_API struct ggml_tensor * ggml_tosh_dmoe_join(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gpu,        // [n_embd, n_expert_used, n_tokens] f32
+            struct ggml_tensor  * slots,      // publish's result
+            int                   il);
+
+    // wide batches: ids of experts routed to at most `rows` rows of the chunk and not resident
+    // become -1, and the host computes them; join_wide writes the host rows in place
+    GGML_API struct ggml_tensor * ggml_tosh_dmoe_publish_wide(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * residency,
+            int                   il,
+            int                   rows,
+            int                   tail);      // the chunk's last `tail` tokens stay on the GPU
+
+    GGML_API struct ggml_tensor * ggml_tosh_dmoe_join_wide(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gpu,
+            struct ggml_tensor  * wide_ids,
+            int                   il);
+
+    // copies a layer's routing to the host for the residency policy, nothing else
+    GGML_API struct ggml_tensor * ggml_tosh_mhc_route(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            int                   n_iter);
+
+    GGML_API struct ggml_tensor * ggml_tosh_dmoe_observe(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,        // [n_expert_used, n_tokens] i32
+            int                   il);
+
     // an id of -1 skips the slot and zeroes the matching row of the result
     //
     // [TAG_MUL_MAT_ID_DUPLICATE_ID]
@@ -2661,6 +2736,28 @@ extern "C" {
            struct ggml_tensor  * d,
            bool                  masked);
 
+    enum ggml_flash_attn_ext_back_target {
+        GGML_FLASH_ATTN_EXT_BACK_STATS = 0, // [2, n_batch, n_head, ne3]: (logsumexp, dot(grad_o, o)) per q row
+        GGML_FLASH_ATTN_EXT_BACK_DQ    = 1, // same shape as q
+        GGML_FLASH_ATTN_EXT_BACK_DKV   = 2, // [n_embd_k, n_kv, n_head_kv, 2*ne3]: dk in ne3 [0, ne3), dv in [ne3, 2*ne3)
+    };
+
+    // backward of ggml_flash_attn_ext in 3 passes, the softmax is recomputed per row
+    // o:      the ggml_flash_attn_ext result, its op_params are reused
+    // grad_o: gradient of o, same shape
+    // stats:  result of the STATS target, NULL for STATS
+    // requires n_embd_k == n_embd_v, no sinks, max_bias == 0, logit_softcap == 0
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * o,
+            struct ggml_tensor  * grad_o,
+            struct ggml_tensor  * stats,
+            enum ggml_flash_attn_ext_back_target target);
+
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2846,6 +2943,31 @@ extern "C" {
             bool                  value,
             int                   stage_groups);
 
+    // g and beta arrive before their activations (scalar gate only):
+    //   beta -> sigmoid(beta), g -> a[h] * softplus(g + dt_bias[h])
+    // dt_bias and a are F32 with one value per head
+    // backward of ggml_gated_delta_net with a scalar gate: the gradients of q, k, v, g, beta and the initial state,
+    // packed in that order in one f32 vector; grad is the gradient of the op's output (its state rows are ignored)
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gdn,
+            struct ggml_tensor  * grad);
+
+    GGML_API void ggml_gated_delta_net_set_raw_gates(
+            struct ggml_tensor  * gdn,
+            struct ggml_tensor  * dt_bias,
+            struct ggml_tensor  * a);
+
+    // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
+    // Applies WHT rotation to 128-element groups along ne[0]: sign1 -> butterfly -> sign2 -> normalize
+    // direction: 0 = forward (signs1 -> WHT -> signs2), 1 = inverse (signs2 -> WHT -> signs1)
+    GGML_API struct ggml_tensor * ggml_turbo_wht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   direction,
+            int                   group_size,    // 0 = auto (64 or 128 from ne[0])
+            struct ggml_tensor  * scale);        // NULL = no InnerQ scaling
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
@@ -3026,6 +3148,25 @@ extern "C" {
             struct ggml_tensor  * a,  // logits
             struct ggml_tensor  * b,  // labels
             struct ggml_tensor  * c); // gradients of cross_entropy_loss result
+
+    // cross-entropy of each row of logits against one label index per row: logsumexp(a[:, r]) - a[b[r], r]
+    GGML_API struct ggml_tensor * ggml_cross_entropy_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // logits, f32 [n_classes, n]
+            struct ggml_tensor  * b); // labels, i32 [n]
+    GGML_API struct ggml_tensor * ggml_cross_entropy_rows_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // gradient of each row's loss, f32 [n]
+            struct ggml_tensor  * b,  // logits, f32 [n_classes, n]
+            struct ggml_tensor  * c); // labels, i32 [n]
+
+    // mean cross-entropy over the rows whose mask is set (assistant-only loss for instruction tuning),
+    // 0 when no row is: sum(rows*mask) / max(sum(mask), 1)
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_masked(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // logits, f32 [n_classes, n]
+            struct ggml_tensor  * b,  // labels, i32 [n]
+            struct ggml_tensor  * c); // mask, f32 [n]: 1 for rows in the loss, 0 for the rest
 
     // AdamW optimizer step
     // Paper: https://arxiv.org/pdf/1711.05101v3.pdf

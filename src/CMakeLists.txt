@@ -8,7 +8,10 @@ llama_add_compile_flags()
 
 file(GLOB LLAMA_MODELS_SOURCES "models/*.cpp")
 
+include(fork-sources.cmake) # fork
+
 set(LLAMA_CORE_SOURCES
+    ${LLAMA_CORE_FORK_SOURCES} # fork
     llama.cpp
     llama-adapter.cpp
     llama-arch.cpp

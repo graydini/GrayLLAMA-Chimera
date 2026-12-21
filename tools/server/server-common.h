@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "subproc.h"
+#include "server-disk-cache-common.h" // fork: auto disk cache
 
 #include "json.h"
 
@@ -250,6 +251,30 @@ public:
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
 
+    // fork: auto disk cache (server-disk-cache-common.cpp)
+    // per-request media signal (the server-wide has_mtmd flag is the wrong granularity
+    // here): true if THIS prompt carries any media chunk; a text-only prompt has an
+    // empty media map.
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
+    // cell-aligned token list where every media cell is LLAMA_TOKEN_NULL; unlike
+    // get_tokens() this is valid for any prompt (per-request, no server-wide mtmd
+    // assert). The list's length equals the prompt's KV cell count, which is what
+    // llama_state_seq_save_file persists; used by the auto disk cache.
+    const llama_tokens & get_cell_tokens() const;
+
+    // identity records for every media chunk, ordered by start_idx (see
+    // server_media_record). Throws if any chunk has an empty id: identity-less
+    // chunks (e.g. placeholder bitmaps) can never be re-verified, so they must
+    // not be persisted or matched by the auto disk cache.
+    std::vector<server_media_record> extract_media_records() const;
+
+    // true if splitting the token list at idx does not fall strictly inside a media
+    // chunk: a text token, a chunk start, or one-past-the-end are all safe. Shared
+    // by the auto disk cache's boundary checks (save-time index insert, scan rehash
+    // via the server_media_record overload below, lookup clamp) so they cannot drift.
+    bool boundary_is_chunk_safe(size_t idx) const;
+
     llama_tokens get_text_tokens() const;
 
     std::vector<char> serialize() const;
@@ -441,6 +466,9 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    // fork: set when the auto disk cache places a system-prompt node: chat requests then carry
+    // "preamble_end_chars" for it (see server_preamble_cache)
+    std::shared_ptr<server_preamble_cache> preamble_cache;
 };
 
 // used by /completions endpoint
@@ -485,7 +513,7 @@ json format_response_rerank(
 //
 
 // shared between server_slot and server_task_result_*
-struct server_slot_stats {
+struct server_slot_stats : server_slot_stats_disk_cache { // fork: auto disk cache fields
     uint64_t n_prompt_cached    = 0;
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
@@ -593,7 +621,7 @@ struct server_slot_stats {
 
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
-struct server_metrics {
+struct server_metrics : server_metrics_disk_cache { // fork: auto disk cache fields
     int64_t t_start = 0;
 
     struct bucket {

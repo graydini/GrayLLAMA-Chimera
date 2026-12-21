@@ -6422,7 +6422,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb01          =*/ nb01,
             /*.nb02          =*/ nb02,
             /*.nb03          =*/ nb03,
-            /*.ne11          =*/ ne11,
+            /*.ne11          =*/ has_rows ? (int32_t) ne11_attn : ne11,
             /*.ne_12_2       =*/ ne12,
             /*.ne_12_3       =*/ ne13,
             /*.ns10          =*/ int32_t(nb11/nb10),
@@ -6451,6 +6451,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.has_sinks     =*/ has_sinks ? 1 : 0,
             /*.has_mask      =*/ has_mask ? 1 : 0,
             /*.n_kv_max_padded =*/ amd_n_kv_pad,
+            // with kv_rows the vec kernel walks the row list: buffer 8 holds the list and
+            // ne11 is its length, so the mask is read at the column, not at the cache row
+            /*.has_rows      =*/ has_rows ? 1 : 0,
         };
 
         // queries per threadgroup, matching the instantiation for this head size
@@ -6478,8 +6481,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                     (int) ne00, (int) ne20, (int) ne01, (int) fa_pf_head_ok,
                     ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
         }
+        // the prefill kernel attends to the cache in column order and has no row list, so
+        // row attention stays on the vec kernel below
         if ((props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
-            ne01 >= 32 && fa_pf_head_ok && TOSH_ENV("TOSH_FA_PF_DISABLE") == NULL) {
+            ne01 >= 32 && !has_rows && fa_pf_head_ok && TOSH_ENV("TOSH_FA_PF_DISABLE") == NULL) {
             char fa_pf_pipeline[80];
             bool fa_pf_asym = false;
             if (fa_pf_mla) {
@@ -6587,7 +6592,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         // prefill goes to the tile kernel (K/V shared across 16 queries);
         // decode keeps the per-query vec kernel
-        if (ne01 >= 16 && TOSH_ENV("TOSH_FA_TILE_DISABLE") == NULL) {
+        if (ne01 >= 16 && !has_rows && TOSH_ENV("TOSH_FA_TILE_DISABLE") == NULL) {
             char fa_tile_pipeline[80];
             if (ne20 != ne00) {
                 // MLA heads carry the value width in the name: 576/512 and 320/256
@@ -6668,6 +6673,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             const char * s = TOSH_ENV("TOSH_FA_WG_DK128_MIN_KV");
             return s ? (int64_t) atoll(s) : (int64_t) -1;
         }();
+        // with kv_rows the depth that matters is the list length, not the cache size
+        const int64_t ne11_depth = has_rows ? ne11_attn : ne11;
         const bool wg_wide_head =
             ne00 == 256 || ne00 == 512 || (ne00 == 576 && ne20 == 512) ||
             (ne00 == 320 && ne20 == 256);
@@ -6682,13 +6689,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const int64_t wg_dk64_min_kv = wg_dk64_env >= 0 ? wg_dk64_env
                                      : (props_dev->simd_width == 64 ? ggml_metal_fa_wg_dk64_min_kv_w64(ne02, ne12) : 0);
         const bool wg_dk64 = ne00 == 64 && ne20 == 64 && wg_dk128_width_ok &&
-                             wg_dk64_min_kv > 0 && ne11 >= wg_dk64_min_kv;
+                             wg_dk64_min_kv > 0 && ne11_depth >= wg_dk64_min_kv;
         const bool wg_dk128 = (ne00 == 128 && ne20 == 128 && wg_dk128_width_ok &&
-                               wg_dk128_min_kv > 0 && ne11 >= wg_dk128_min_kv) || wg_dk64;
+                               wg_dk128_min_kv > 0 && ne11_depth >= wg_dk128_min_kv) || wg_dk64;
         const int fa_amd_nwg =
             (wg_wide_head || wg_dk128) && ne01 == 1 && !has_sinks &&
             (props_dev->simd_width == 32 || props_dev->simd_width == 64) &&
-            (wg_dk128 || ne11 >= 1024) &&
+            (wg_dk128 || ne11_depth >= 1024) &&
             TOSH_ENV("TOSH_FA_WG_DISABLE") == NULL ? 32 : 1;
 
         char fa_amd_wg_pipeline[96];
@@ -6765,7 +6772,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, fa_amd_nwg > 1 ? bid_tmp : bid_dst, 7);
-        ggml_metal_encoder_set_buffer  (enc, bid_amd_idx, 8);
+        ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_amd_idx, 8);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03*fa_amd_nwg, props_dev->simd_width, fa_amd_nsg, 1);
 

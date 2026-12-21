@@ -299,6 +299,16 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
     mem_recr->state_write(io, seq_id, flags);
 }
 
+void llama_memory_hybrid::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags) const {
+    const bool include_attn = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
+                              mem_attn->requires_state_for_partial_restore();
+    if (include_attn) {
+        mem_attn->state_write_range(io, seq_id, p0, p1, flags);
+    }
+    // the recurrent state is a fixed-size fold of the whole prefix: every node writes it whole
+    mem_recr->state_write(io, seq_id, flags);
+}
+
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     const bool include_attn = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
                               mem_attn->requires_state_for_partial_restore();

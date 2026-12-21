@@ -5796,6 +5796,19 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     }
 }
 
+bool llama_kv_cache::state_supports_range() const {
+    return !other && !tail_metadata_only && !has_tail_overlay() && n_swa == 0;
+}
+
+void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags) const {
+    if (flags != 0 || seq_id < 0 || (p0 < 0 && p1 < 0) || !state_supports_range()) {
+        state_write(io, seq_id, flags);
+        return;
+    }
+
+    state_write_body(io, seq_id, p0, p1);
+}
+
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
@@ -5920,7 +5933,7 @@ void llama_kv_cache::state_read_impl(
             throw std::runtime_error(
                     "legacy KV state lacks compact-tail representation metadata");
         }
-        state_read_body(io, seq_id, marker, sinfos_out, sinfos_in);
+        state_read_body(io, seq_id, marker, flags, sinfos_out, sinfos_in);
         if (has_tail_overlay()) {
             if (seq_id == -1) {
                 tail->clear();
@@ -6031,7 +6044,7 @@ void llama_kv_cache::state_read_impl(
     uint32_t body_n_stream;
     const size_t body_begin = io.n_bytes();
     io.read(&body_n_stream, sizeof(body_n_stream));
-    const auto restored_cells = state_read_body(io, seq_id, body_n_stream, sinfos_out, sinfos_in);
+    const auto restored_cells = state_read_body(io, seq_id, body_n_stream, flags, sinfos_out, sinfos_in);
     if (io.n_bytes() - body_begin != body_size) {
         throw std::runtime_error("invalid KV tail state body section size");
     }
@@ -6055,7 +6068,7 @@ void llama_kv_cache::state_read_impl(
     }
 }
 
-void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id) const {
+void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -6074,6 +6087,11 @@ void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id
 
             add_cell = add_cell && !cells.is_empty(i);
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+
+            if (add_cell && (p0 >= 0 || p1 >= 0)) {
+                const llama_pos pos = cells.pos_get(i);
+                add_cell = (p0 < 0 || pos >= p0) && (p1 < 0 || pos < p1);
+            }
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
@@ -6120,6 +6138,7 @@ void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id
 
 std::vector<std::vector<uint32_t>> llama_kv_cache::state_read_body(
         llama_io_read_i & io, llama_seq_id seq_id, uint32_t n_stream_cur,
+        llama_state_seq_flags flags,
         slot_info_vec_t * sinfos_out, const slot_info_vec_t * sinfos_in) {
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
@@ -6156,7 +6175,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_read_body(
 
         bool res = true;
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id,
-                sinfos_in ? &(*sinfos_in)[s] : nullptr);
+                sinfos_in ? &(*sinfos_in)[s] : nullptr, flags);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -6789,7 +6808,7 @@ void llama_kv_cache::state_read_tail(
 
 bool llama_kv_cache::state_read_meta(
         llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo,
-        llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+        llama_seq_id dest_seq_id, const slot_info * sinfo_in, llama_state_seq_flags flags) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -6800,7 +6819,11 @@ bool llama_kv_cache::state_read_meta(
             return false;
         }
 
-        seq_rm(dest_seq_id, -1, -1);
+        // NO_CLEAR composes a delta node: keep the cells already loaded from the parent snapshot
+        // and allocate new cells for the delta's positions.
+        if ((flags & LLAMA_STATE_SEQ_FLAGS_NO_CLEAR) == 0) {
+            seq_rm(dest_seq_id, -1, -1);
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 

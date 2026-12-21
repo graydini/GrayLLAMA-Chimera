@@ -190,6 +190,8 @@ public:
 
     bool requires_state_for_partial_restore() const override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const override;
+    bool state_supports_range() const;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
     void state_read_sinfo(
             llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
@@ -589,7 +591,7 @@ private:
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
-    void state_write_body(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_write_body(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0 = -1, llama_pos p1 = -1) const;
     void state_write_tail(llama_io_write_i & io, llama_seq_id seq_id) const;
     struct state_v2_manifest;
     state_v2_manifest state_v2_collect(llama_seq_id seq_id, bool body_only) const;
@@ -613,6 +615,7 @@ private:
     void materialize_pending_copies();
     std::vector<std::vector<uint32_t>> state_read_body(
             llama_io_read_i & io, llama_seq_id seq_id, uint32_t n_stream_cur,
+            llama_state_seq_flags flags,
             slot_info_vec_t * sinfos_out, const slot_info_vec_t * sinfos_in);
     void state_read_impl(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags,
             slot_info_vec_t * sinfos_out, const slot_info_vec_t * sinfos_in);
@@ -623,7 +626,8 @@ private:
             llama_state_seq_flags flags);
 
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,
-            slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+            slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr,
+            llama_state_seq_flags flags = 0);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);

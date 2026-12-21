@@ -318,6 +318,22 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     }
 }
 
+void llama_memory_hybrid_idx::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags) const {
+    llama_memory_hybrid::state_write_range(io, seq_id, p0, p1, flags);
+
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 && mem_idx) {
+        // the indexer cache must make the same whole/range choice as the attention cache it mirrors
+        const auto * attn = dynamic_cast<const llama_kv_cache *>(get_mem_attn());
+        const bool attn_range = (p0 >= 0 || p1 >= 0) && flags == 0 &&
+                attn != nullptr && attn->state_supports_range();
+        if (attn_range) {
+            mem_idx->state_write_range(io, seq_id, p0, p1, flags);
+        } else {
+            mem_idx->state_write(io, seq_id, flags);
+        }
+    }
+}
+
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells; each reader stages its changes on the same IO commit

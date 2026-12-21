@@ -546,7 +546,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
         // for MoE, mmq is faster even without native dp4a
         // TODO: check if cards older than pascal might benefit from this as well
-        return cc >= GGML_CUDA_CC_PASCAL && n_experts > 0;
+        // GrayLLAMA: Maxwell A/B knob. Without dp4a the tiles fall back to the
+        // scalar int dot, so this is off by default and measured per card.
+        static const bool pre_dp4a_dense = [] {
+            const char * s = getenv("GGML_CUDA_MMQ_PRE_DP4A");
+            return s && atoi(s) != 0;
+        }();
+        return (cc >= GGML_CUDA_CC_PASCAL && n_experts > 0) || pre_dp4a_dense;
     }
 
 #ifdef GGML_CUDA_FORCE_MMQ

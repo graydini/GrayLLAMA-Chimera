@@ -247,6 +247,18 @@ struct llama_memory_i {
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
 
+    // fork: disk cache. Default writes the whole sequence; classes with positional cells override
+    // this to write only cells whose position is in [p0, p1) (p0 < 0 / p1 < 0 means unbounded).
+    virtual void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const {
+        (void) p0;
+        (void) p1;
+        state_write(io, seq_id, flags);
+    }
+
+    // whether state_read accepts LLAMA_STATE_SEQ_FLAGS_SKIP_POSITIONAL / SKIP_SIDE
+    virtual bool state_can_skip_positional() const { return false; }
+    virtual bool state_can_skip_side() const { return false; }
+
     // KV-cache-compatible hooks used by composite memories such as hybrid and iSWA.
     // Non-KV memory types keep the defaults and should not be used as attention memory.
     virtual uint32_t get_kv_n_stream() const { return 0; }

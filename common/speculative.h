@@ -133,6 +133,8 @@ common_speculative_state_restore_plan * common_speculative_prepare_state(
         size_t size);
 void common_speculative_state_restore_plan_commit(common_speculative_state_restore_plan * plan);
 void common_speculative_state_restore_plan_free(common_speculative_state_restore_plan * plan);
+// fork: get_state plus the target position the blob belongs to (-1 when the implementation does not know it)
+bool common_speculative_get_state_at(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data, llama_pos & pos);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

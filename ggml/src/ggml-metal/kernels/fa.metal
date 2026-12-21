@@ -81,6 +81,16 @@ kernel void kernel_flash_attn_ext_vec_amd(
             (iq1%args.ne31)*args.n_kv_max_padded;
     }
 
+    // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice,
+    // shared by every head. The mask is compact over the list, so column j is mask
+    // entry j and the cache row is prow[j]; a negative entry is padding.
+    const bool has_rows = args.has_rows != 0;
+
+    device const int * prow = nullptr;
+    if (has_rows) {
+        prow = idx + (int64_t) iq3*args.ne11;
+    }
+
     const short sub  = tiisg/SUBW;
     const short lch  = tiisg%SUBW;
     const short gidx = sgitg*RPS + sub;
@@ -102,12 +112,13 @@ kernel void kernel_flash_attn_ext_vec_amd(
     const int n_kv = has_sparse ? args.n_kv_max_padded : args.ne11;
 
     for (int j = (iwg*NSG + sgitg)*RPS + sub; j < n_kv; j += NWG*NG) {
-        const int i11 = has_sparse ? pidx[j] : j;
+        const int i11 = has_sparse ? pidx[j] : (has_rows ? prow[j] : j);
 
         // no early-out: the sub-groups of a simdgroup sit on different rows, so the
         // skip is not uniform and the shuffle reduction below would diverge
-        const float mv = (has_sparse && i11 < 0) ? -MAXHALF
-                       : (args.has_mask ? (float) pm[i11] : 0.0f);
+        // the row list keeps the mask in column order, so it is read at j, not at i11
+        const float mv = (i11 < 0) ? -MAXHALF
+                       : (args.has_mask ? (float) pm[has_rows ? j : i11] : 0.0f);
         const bool  msk = mv <= -1e30f;
         if (RPS == 1 && msk) {
             continue;

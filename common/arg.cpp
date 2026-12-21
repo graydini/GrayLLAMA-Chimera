@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "arg-disk-cache.h" // fork
 
 #include "build-info.h"
 #include "chat.h"
@@ -1138,6 +1139,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.use_jinja ? "" : "\nnote: llama.cpp was started without --jinja, we only support commonly used templates"
         ));
     }
+
+    common_params_validate_disk_cache(params); // fork
 
     // if the preserve_reasoning kwarg was not specified explicitly, enable it by default
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
@@ -4095,7 +4098,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
     add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
-        "path to save slot kv cache (default: disabled)",
+        "path to save slot kv cache to (default: disabled); this flag alone never deletes files. "
+        "eviction/bounded-store behaviour applies only under --slot-save-auto",
         [](common_params & params, const std::string & value) {
             params.slot_save_path = value;
             if (!fs_is_directory(params.slot_save_path)) {
@@ -4107,6 +4111,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
+    common_params_add_disk_cache_args(add_opt, params); // fork
     add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",

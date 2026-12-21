@@ -1765,7 +1765,10 @@ std::string server_task_result_metrics::to_metrics() {
     };
 
     add_items("counter", counters);
+    server_metrics_disk_cache_counters(prometheus, metrics); // fork: auto disk cache
     add_items("gauge",   gauges);
+    server_metrics_disk_cache_gauges  (prometheus, metrics); // fork: auto disk cache
+    server_metrics_disk_cache_labelled(prometheus, metrics); // fork: auto disk cache
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

@@ -254,6 +254,14 @@ static void ggml_vec_dot_tq_millie2_f32(int n, float * GGML_RESTRICT s, size_t b
 // tq_millie2g : weight is 0 / +1 / -1 scaled by d*sc, stored as a 128-bit mask
 //               plus 64 sign bits (rank order over the 128-element group).
 // q4_millie2g : weight is (code - 7.5) * d*sc, code in [0,15], 4 groups of 16.
+
+// Portable popcount: MSVC has no __builtin_popcount, so keep a plain SWAR version.
+static inline int ggml_millie2_popcount32(uint32_t v) {
+    v = v - ((v >> 1) & 0x55555555u);
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    v = (v + (v >> 4)) & 0x0F0F0F0Fu;
+    return (int) ((v * 0x01010101u) >> 24);
+}
 // activations : q8_0 (32 int8 + one fp16 scale per block)
 // ---------------------------------------------------------------------------
 
@@ -332,7 +340,7 @@ static void ggml_vec_dot_tq_millie2g_q8_0(int n, float * GGML_RESTRICT s, size_t
             const uint32_t maskb = (uint32_t) c[4*w+0]       | ((uint32_t) c[4*w+1] <<  8)
                                  | ((uint32_t) c[4*w+2] << 16) | ((uint32_t) c[4*w+3] << 24);
 
-            const int nset = __builtin_popcount(maskb);
+            const int nset = ggml_millie2_popcount32(maskb);
             const uint32_t sgnb = rank < 64 ? (uint32_t) ((sign64 >> rank) & 0xFFFFFFFFu) : 0u;
 
             const uint32_t pbits = ggml_millie2_rank_expand(sgnb, maskb); // sign bits in mask positions

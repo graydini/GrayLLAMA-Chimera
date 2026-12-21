@@ -173,6 +173,8 @@ json server_slot_stats::to_json() const {
         {"predicted_per_second",   n_gen_tps()},
     };
 
+    to_json_disk_cache(base, n_prompt_cached); // fork: auto disk cache
+
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;
@@ -1842,7 +1844,14 @@ json oaicompat_chat_params_parse(
     session_params.echo = json_value(body, "echo", false);
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
-    llama_params["prompt"] = out_session.prompt().str();
+    const std::string prompt_str = out_session.prompt().str();
+
+    // fork: where the system prompt ends, for the disk cache's system node (only when that node is on)
+    if (opt.preamble_cache) {
+        llama_params["preamble_end_chars"] = opt.preamble_cache->chars(opt.tmpls.get(), inputs, prompt_str);
+    }
+
+    llama_params["prompt"] = prompt_str;
     // Preserve provenance for the shared completion and token-count paths.
     if (!out_session.prompt().parts.empty()) {
         json parts_arr = json::array();

@@ -415,6 +415,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_BIENENELFE1:
             return new llama_model_kolibri1(params);
         case LLM_ARCH_DOMYN_EDGE:
             return new llama_model_domyn_edge(params);
@@ -4436,6 +4437,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_HRM_TEXT:
         case LLM_ARCH_BEAM:
         case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_DOMYN_EDGE:
             return LLAMA_ROPE_TYPE_NEOX;
 
@@ -4480,6 +4482,16 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
 
 float llama_model_rope_freq_scale_train(const llama_model * model) {
     return model->hparams.rope_freq_scale_train;
+}
+
+uint32_t llama_model_n_ctx_orig_longrope(const llama_model * model) {
+    // mirrors llama_model::get_rope_factors: rope_freqs wins, otherwise n_ctx_seq picks long or short
+    for (const auto & layer : model->layers) {
+        if (layer.rope_freqs == nullptr && layer.rope_long != layer.rope_short) {
+            return model->hparams.n_ctx_orig_yarn;
+        }
+    }
+    return 0;
 }
 
 int32_t llama_model_meta_val_str(const llama_model * model, const char * key, char * buf, size_t buf_size) {

@@ -58,13 +58,21 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
 #if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
             return vec_dot_q4_K_q8_1_vdr4;
 #else
+#if defined(GGML_CUDA_MMVQ_K_VDR4)
+            return vec_dot_q4_K_q8_1_vdr4;
+#else
             return vec_dot_q4_K_q8_1;
+#endif
 #endif
         case GGML_TYPE_Q5_K:
 #if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
             return vec_dot_q5_K_q8_1_vdr4;
 #else
+#if defined(GGML_CUDA_MMVQ_K_VDR4)
+            return vec_dot_q5_K_q8_1_vdr4;
+#else
             return vec_dot_q5_K_q8_1;
+#endif
 #endif
         case GGML_TYPE_Q6_K:
 #if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)

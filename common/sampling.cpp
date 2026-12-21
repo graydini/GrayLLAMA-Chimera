@@ -693,6 +693,70 @@ bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl, bool incl
     return common_reasoning_budget_force_end(gsmpl->rbudget, include_message);
 }
 
+// Shared tail of common_sampler_sample() and common_sampler_sample_from_logits(): reasoning-budget
+// -> [grammar] -> chain, plus grammar-based rejection resampling. gsmpl->cur_p must already be loaded
+// by the caller; reload_cur_p reloads it identically for the resampling pass (set_logits() vs the
+// raw-logits variant). Parameterised on the reload callable so the two entry points cannot drift.
+template <typename ReloadCurP>
+static llama_token common_sampler_sample_tail(struct common_sampler * gsmpl, bool grammar_first, const ReloadCurP & reload_cur_p) {
+    auto & grmr    = gsmpl->grmr;
+    auto & rbudget = gsmpl->rbudget;
+    auto & chain   = gsmpl->chain;
+    auto & cur_p   = gsmpl->cur_p; // already loaded by the caller
+
+    // apply reasoning budget first
+    llama_sampler_apply(rbudget, &cur_p);
+
+    if (grammar_first && grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(grmr, &cur_p);
+    }
+
+    llama_sampler_apply(chain, &cur_p);
+
+    llama_token id = cur_p.data[cur_p.selected].id;
+
+    if (common_sampler_force_reasoning_end_on_eog(gsmpl, id)) {
+        reload_cur_p();
+        llama_sampler_apply(rbudget, &cur_p);
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during reasoning-end repair");
+        id = cur_p.data[cur_p.selected].id;
+    }
+
+    if (grammar_first || !grammar_should_apply(gsmpl)) {
+        return id;
+    }
+
+    // check if it the sampled token fits the grammar (grammar-based rejection sampling)
+    {
+        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+        llama_sampler_apply(grmr, &single_token_data_array);
+
+        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+        if (is_valid) {
+            return id;
+        }
+    }
+
+    // resampling:
+    // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+    reload_cur_p();
+
+    llama_sampler_apply(rbudget,  &cur_p);
+
+    if (grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(grmr,  &cur_p);
+    }
+
+    llama_sampler_apply(chain, &cur_p);
+
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+    return cur_p.data[cur_p.selected].id;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -701,9 +765,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_token id = LLAMA_TOKEN_NULL;
 
-    auto & grmr  = gsmpl->grmr;
-    auto & rbudget = gsmpl->rbudget;
-    auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     gsmpl->set_logits(ctx, idx);
@@ -730,59 +791,39 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
+    return common_sampler_sample_tail(gsmpl, grammar_first, [&]() { gsmpl->set_logits(ctx, idx); });
+}
 
-    if (grammar_first && grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr, &cur_p);
+// Rebuild the candidate set from a raw full-vocab logits buffer, mirroring
+// common_sampler::set_logits()'s full-logits branch (the else-branch above). Used by
+// common_sampler_sample_from_logits() to sample from persisted logits instead of a llama_context.
+// Callers must pre-validate logits != nullptr && n_vocab > 0 (the only caller does so via asserts).
+static void common_sampler_set_logits_raw(struct common_sampler * gsmpl, const float * logits, int n_vocab) {
+    auto & cur = gsmpl->cur;
+
+    cur.resize(n_vocab);
+    for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+        cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    gsmpl->cur_p = { cur.data(), cur.size(), -1, false };
+}
 
-    id = cur_p.data[cur_p.selected].id;
+llama_token common_sampler_sample_from_logits(struct common_sampler * gsmpl, const float * logits, int n_vocab, bool grammar_first) {
+    // Runs the same apply sequence as common_sampler_sample() via common_sampler_sample_tail(), only
+    // with set_logits(ctx,idx) replaced by common_sampler_set_logits_raw(). It intentionally omits two
+    // things that are inapplicable to replayed logits: llama_synchronize() (the logits are
+    // caller-provided, not pending in any llama_context) and the backend-sampler short-circuit (a
+    // replayed distribution never carries a backend-sampled token, and backend sampling is
+    // incompatible with grammar/reasoning-budget anyway — see common_sampler_sample).
+    GGML_ASSERT(logits != nullptr);
+    GGML_ASSERT(n_vocab > 0);
 
-    if (common_sampler_force_reasoning_end_on_eog(gsmpl, id)) {
-        gsmpl->set_logits(ctx, idx);
-        llama_sampler_apply(rbudget, &cur_p);
-        llama_sampler_apply(chain, &cur_p);
-        GGML_ASSERT(cur_p.selected != -1 && "no selected token during reasoning-end repair");
-        id = cur_p.data[cur_p.selected].id;
-    }
+    const auto tm = gsmpl->tm();
 
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
-        return id;
-    }
+    common_sampler_set_logits_raw(gsmpl, logits, n_vocab);
 
-    // check if it the sampled token fits the grammar (grammar-based rejection sampling)
-    {
-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
-
-        llama_sampler_apply(grmr, &single_token_data_array);
-
-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
-        if (is_valid) {
-            return id;
-        }
-    }
-
-    // resampling:
-    // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
-
-    llama_sampler_apply(rbudget,  &cur_p);
-
-    if (grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr,  &cur_p);
-    }
-
-    llama_sampler_apply(chain, &cur_p);
-
-    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
-
-    id = cur_p.data[cur_p.selected].id;
-
-    return id;
+    return common_sampler_sample_tail(gsmpl, grammar_first, [&]() { common_sampler_set_logits_raw(gsmpl, logits, n_vocab); });
 }
 
 bool common_sampler_can_verify_greedily(const common_sampler & sampler) {

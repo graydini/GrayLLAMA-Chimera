@@ -184,6 +184,10 @@ struct task_params {
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
+    // end of the leading system preamble in prompt tokens (server_preamble_cache), the disk cache's
+    // system-node position; -1 when unknown (no chat template render, media, probe failure)
+    int32_t preamble_end = -1;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -231,6 +235,9 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+
+    // fork: the request's chat session, for --slot-save-node-tool to parse the finished response
+    common_chat_session chat_session_node_tool;
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
@@ -373,6 +380,7 @@ struct server_task {
             return;
         }
 
+        chat_session_node_tool = session; // fork: auto disk cache
         session.apply_sampling(params.sampling);
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());

@@ -729,4 +729,6 @@ struct input_chunks {
 
 #endif
 
+#include "mtmd-stub.h" // fork: media stub chunks for the disk cache
+
 #endif

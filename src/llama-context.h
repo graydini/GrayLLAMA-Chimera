@@ -71,6 +71,8 @@ struct llama_context {
     uint32_t n_batch()   const;
     uint32_t n_ubatch()  const;
     uint32_t n_seq_max() const;
+    bool     kv_v_trans() const; // V transposition the memory was created with (fork)
+    uint32_t kv_n_stream() const;
 
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
@@ -207,13 +209,41 @@ struct llama_context {
             const char * filepath,
            llama_token * tokens_out,
                 size_t   n_token_capacity,
-                size_t * n_token_count_out);
+                size_t * n_token_count_out,
+   llama_state_seq_flags flags = 0);
 
     size_t state_seq_save_file(
           llama_seq_id   seq_id,
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count);
+
+    size_t state_seq_save_file_range(
+          llama_seq_id   seq_id,
+            const char * filepath,
+             llama_pos   p0,
+             llama_pos   p1,
+     const llama_token * tokens,
+                size_t   n_token_count);
+
+    size_t state_seq_save_sink(
+          llama_seq_id   seq_id,
+             llama_pos   p0,
+             llama_pos   p1,
+     const llama_token * tokens,
+                size_t   n_token_count,
+const llama_state_sink & sink);
+
+    size_t state_seq_get_size_deferred(llama_seq_id seq_id, llama_pos p0, llama_pos p1, size_t n_token_count, size_t * n_deferred);
+    llama_state_deferred * state_seq_save_deferred(llama_seq_id seq_id, llama_pos p0, llama_pos p1, const llama_token * tokens, size_t n_token_count);
+    void state_seq_write_for_capture(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, const llama_token * tokens, size_t n_token_count);
+
+    size_t state_seq_get_size_range(
+          llama_seq_id   seq_id,
+             llama_pos   p0,
+             llama_pos   p1,
+               uint8_t * head,
+                size_t   n_head);
 
     //
     // perf
@@ -360,6 +390,10 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+
+    // !cparams.flash_attn at memory creation, which is what every attention KV cache was built with;
+    // the -fa auto probe in sched_reserve may change cparams.flash_attn later without rebuilding the memory
+    bool mem_v_trans = false;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

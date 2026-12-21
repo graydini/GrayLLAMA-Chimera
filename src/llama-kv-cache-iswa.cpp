@@ -635,6 +635,17 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
     kv_swa->state_write(io, seq_id, flags);
 }
 
+void llama_kv_cache_iswa::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags) const {
+    const bool include_base = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
+                              kv_base->requires_state_for_partial_restore();
+    if (include_base) {
+        kv_base->state_write_range(io, seq_id, p0, p1, flags);
+    }
+
+    // the sliding-window cache is bounded: every node writes the whole window
+    kv_swa->state_write(io, seq_id, flags);
+}
+
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     const bool include_base = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
                               kv_base->requires_state_for_partial_restore();
@@ -642,7 +653,9 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         kv_base->state_read(io, seq_id, flags);
     }
 
-    kv_swa->state_read(io, seq_id, flags);
+    // the sliding-window cache is written whole at every node, so the loaded node replaces it
+    // instead of appending to the parent's window
+    kv_swa->state_read(io, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_NO_CLEAR);
 }
 
 llama_memory_i * llama_kv_cache_iswa::get_base() const {

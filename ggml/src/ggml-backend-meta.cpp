@@ -2689,7 +2689,7 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
 }
 
 // One forward pass per call, which in decode is one token. The Metal tracer divides by this.
-extern "C" GGML_API std::atomic<uint64_t> * ggml_backend_meta_pass_counter(void) {
+extern "C" std::atomic<uint64_t> * ggml_backend_meta_pass_counter(void) {
     static std::atomic<uint64_t> passes{0};
     return &passes;
 }

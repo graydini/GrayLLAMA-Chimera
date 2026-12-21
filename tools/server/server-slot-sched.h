@@ -78,9 +78,14 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // fork: token offset where the leading system preamble ends, the position of the mid-prefill
+    // system node. -1 when there is none, so the node is not armed (no-op).
+    int32_t ctx_boundary = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        ctx_boundary = -1;
     }
 
     int n_tokens() const {
@@ -88,11 +93,13 @@ struct server_prompt {
     }
 
     server_prompt clone() const {
-        return server_prompt {
+        server_prompt p {
             tokens.clone(),
             checkpoints,
             lora,
         };
+        p.ctx_boundary = ctx_boundary;
+        return p;
     }
 
     // n_prefix: tokens shared with the new prompt, must be > 0

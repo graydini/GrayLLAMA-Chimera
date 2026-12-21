@@ -581,6 +581,7 @@ typedef struct {
     int32_t  has_sinks; // read by the AMD kernels; upstream uses a function constant
     int32_t  has_mask;  // 0 for bidirectional attention (vision towers), which has no mask
     int32_t  n_kv_max_padded; // sparse: length of the per-row index list
+    int32_t  has_rows;   // K/V row lists: ne11 is then the list length and the mask is compact
 } ggml_metal_kargs_flash_attn_ext_amd;
 
 typedef struct {

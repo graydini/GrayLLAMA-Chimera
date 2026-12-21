@@ -3145,9 +3145,11 @@ static bool ggml_metal_device_supports_op_impl(ggml_metal_device_t dev, const st
                 op->src[0]->ne[0] != 640) {
                 return false;
             }
-            // our kernels for cards without simdgroup_mm attend over the whole cache, so row lists
-            // are refused and llama builds the dense mask instead
-            if (!has_simdgroup_mm && op->src[5] != NULL) {
+            // the generic kernels for cards without simdgroup_mm attend over the whole cache, so
+            // row lists are refused and llama builds the dense mask instead. The AMD vec kernel
+            // walks the lists itself (TOSH_FA_AMD), which keeps row attention on the GPU; the
+            // gate below still has to accept the K/V pair or the op returns false.
+            if (!has_simdgroup_mm && op->src[5] != NULL && TOSH_ENV("TOSH_FA_AMD") == NULL) {
                 return false;
             }
             // AMD dGPUs report no simdgroup_mm and miscompile the upstream vec kernel, so FA is

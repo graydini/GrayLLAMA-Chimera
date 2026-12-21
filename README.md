@@ -68,6 +68,10 @@ work. The credit for those belongs to Anbeeld.
 - `POST /decision` and `llama-parallel-decision`: a fixed JSON schema answered in one batched
   forward pass over several contexts, text or images. Each field comes back with a
   probability.
+- Automatic disk prompt cache (`--slot-save-auto`, `--slot-save-incremental`): the server saves
+  prompt KV state to a shared directory and restores the longest verified prefix across
+  requests, restarts and peer instances. Delta snapshots store only the new KV cells on a
+  growing conversation, including hybrid and indexer models.
 - `--moe-cache-profile` and `--moe-cache-slots`: the hot experts of a CPU-offloaded MoE stay
   resident on the GPU. `llama-moe-trace` records the profile.
 - `--prefill-experts`, plus the Qwen late-layer prefill and KV-projector hooks.
@@ -87,6 +91,13 @@ work. The credit for those belongs to Anbeeld.
   [ob7282/moe-kv-projector](https://github.com/ob7282/moe-kv-projector); the multimodal
   decision engine from [graydini/llama.cpp](https://github.com/graydini/llama.cpp) and
   [stamsam/llama.cpp](https://github.com/stamsam/llama.cpp).
+- The automatic disk prompt cache is based on the original work by
+  [F3zz1k](https://github.com/F3zz1k) in llama.cpp
+  ([PR #24004](https://github.com/ggml-org/llama.cpp/pull/24004) and
+  [PR #24003](https://github.com/ggml-org/llama.cpp/pull/24003)), modeled on
+  [vLLM Automatic Prefix Caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/)
+  and [SGLang RadixAttention](https://github.com/sgl-project/sglang). This fork extends it with
+  incremental delta snapshots and wider memory-class support.
 
 ## Build
 

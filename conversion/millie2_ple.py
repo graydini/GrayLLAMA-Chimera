@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import millie2_container as M
 
 SHARDS = [f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight" for i in range(128)]
-OUT_BIN = "/home/user/models/Millie-2-Ternary/tensors_ple.bin"
-OUT_IDX = "/home/user/models/Millie-2-Ternary/tensors_ple.json"
+OUT_BIN = os.path.join(M.SRC_DIR, "tensors_ple.bin")
+OUT_IDX = os.path.join(M.SRC_DIR, "tensors_ple.json")
 
 SUPER = np.dtype([("d", "<f2"), ("sc", "i1", (32,)), ("pl", "u1", (768,))])
 SUPER_ELEMS = 4096

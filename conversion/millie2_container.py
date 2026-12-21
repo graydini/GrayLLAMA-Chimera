@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "gguf-py"))
 import gguf
 from gguf.constants import GGMLQuantizationType as QT, GGUFValueType as VT
 
-SRC_DIR = "/home/user/models/Millie-2-Ternary"
+SRC_DIR = os.environ.get("MILLIE2_DIR", os.path.join(os.path.expanduser("~"), "models", "Millie-2-Ternary"))
 SRC = os.path.join(SRC_DIR, "Millie-2-Ternary.gguf")
 OUT = os.path.join(SRC_DIR, "Millie-2-Ternary-fork.gguf")
 

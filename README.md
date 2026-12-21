@@ -80,7 +80,9 @@ work. The credit for those belongs to Anbeeld.
 - [BeeLlama.cpp](https://github.com/Anbeeld/beellama.cpp) — the common ancestor: KVarN KV
   cache, the precision tail, the low-bit cache types, adaptive draft control, loop protection.
   Its feature docs are still accurate for those parts.
-- The Metal backend grew out of the ToshLLM work; the MoE expert cache came from
+- The AMD Metal backend started in [ToshLLM](https://github.com/engeldlgado/toshllm) by
+  Engelbert Delgado: the initial AMD-first Metal work (ToshGEMM, FA-AMD, the wave64 port).
+  This fork adds kernel improvements on top of it. The MoE expert cache came from
   [GenerelSchwerz/llama.cpp](https://github.com/GenerelSchwerz/llama.cpp) and
   [ob7282/moe-kv-projector](https://github.com/ob7282/moe-kv-projector); the multimodal
   decision engine from [graydini/llama.cpp](https://github.com/graydini/llama.cpp) and

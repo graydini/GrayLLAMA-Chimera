@@ -1,6 +1,7 @@
 #include "server-connect.h"
 #include "server-context.h"
 #include "server-http.h"
+#include "server-jeveration.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
 #include "server-stream.h"
@@ -187,6 +188,15 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
     ctx_http.get ("/v1/models",                ex_wrapper(routes.get_models));
+    ctx_http.get ("/healthz",                  [](const server_http_req &) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->data = "{\"status\":\"ok\"}";
+        return res;
+    });
+    ctx_http.get ("/backends",                 ex_wrapper(routes.get_backends));
+    ctx_http.post("/load",                     ex_wrapper(routes.post_load));
+    ctx_http.post("/generate",                 ex_wrapper(routes.post_generate));
+    ctx_http.post("/v1/generate",              ex_wrapper(routes.post_generate));
     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy
     ctx_http.post("/completions",              ex_wrapper(routes.post_completions));
     ctx_http.post("/v1/completions",           ex_wrapper(routes.post_completions_oai));
@@ -563,6 +573,32 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lora_adapters          = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
+    routes.post_load                   = models_routes->proxy_post;
+    routes.post_generate               = models_routes->proxy_post;
+    routes.get_backends                = [&models_routes](const server_http_req &) -> server_http_res_ptr {
+        json backbones = json::array();
+        for (const auto & m : models_routes->models.get_all_meta()) {
+            if (m.hidden) {
+                continue;
+            }
+            backbones.push_back(json{
+                {"id", m.name}, {"name", m.name}, {"current", false},
+            });
+        }
+        json out = {
+            {"backbones", backbones},
+            {"default", backbones.empty() ? json(nullptr) : json(backbones[0].at("id"))},
+            {"current", nullptr},
+            {"loaded", false},
+            {"loading", false},
+            {"healthy", true},
+            {"error", nullptr},
+            {"i2i_tasks", json::array({"hed", "depth", "colorize", "anime", "ghibli", "watercolor"})},
+        };
+        auto res = std::make_unique<server_http_res>();
+        res->data = out.dump();
+        return res;
+    };
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;
@@ -592,6 +628,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             models_routes->stopping.store(true); // maybe redundant, but just to be safe
             models_routes->models.unload_all();
         }
+        server_jeveration_shutdown();
         mcp_mgr.shutdown();
         llama_backend_free();
     };
@@ -676,6 +713,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
     server_routes  routes(params, ctx_server);
     server_tools   tools;
 
+    // native Jeveration endpoints use the same loaded model as chat
+    routes.get_backends = [&params, &ctx_server](const server_http_req &) {
+        return server_jeveration_backends(params, ctx_server.get_llama_model(), ctx_server.get_mtmd_context(), server_get_model_name(params));
+    };
+    routes.post_load = [&params, &ctx_server](const server_http_req & req) {
+        return server_jeveration_load(params, ctx_server.get_llama_model(), ctx_server.get_mtmd_context(), server_get_model_name(params), req.body);
+    };
+    routes.post_generate = [&params, &ctx_server](const server_http_req & req) {
+        return server_jeveration_generate(params, ctx_server.get_llama_model(), ctx_server.get_mtmd_context(), server_get_model_name(params), req.body);
+    };
+
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");
@@ -704,6 +752,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
         ctx_http.stop();
+        server_jeveration_shutdown();
         ctx_server.terminate();
         mcp_mgr.shutdown();
         llama_backend_free();

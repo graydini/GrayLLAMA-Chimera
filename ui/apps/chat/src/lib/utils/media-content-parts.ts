@@ -86,7 +86,11 @@ export async function toolResultMediaParts(
 	for (const extra of withoutRepeatedAttachments(extras)) {
 		if (extra.type === AttachmentType.AUDIO && input.audio) {
 			parts.push(audioContentPart(extra));
-		} else if (extra.type === AttachmentType.IMAGE && input.vision) {
+		} else if (
+			extra.type === AttachmentType.IMAGE &&
+			extra.referenceOnly !== true &&
+			input.vision
+		) {
 			parts.push(
 				// a tool can return a format the cap cannot draw: send it as it is
 				await imageContentPart(extra, maxMegapixels).catch(() => ({

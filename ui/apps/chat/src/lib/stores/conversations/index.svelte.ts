@@ -6,7 +6,7 @@
  * overrides, reasoning effort, cwd) live in ConversationPreferences,
  * composed as {@link ConversationsStore.preferences}.
  */
-import { NEW_CHAT_TAB_ID, ROUTES } from '#lib/constants/index.ts';
+import { NEW_CHAT_TAB_ID, ROUTES, withDefaultDisabledTools } from '#lib/constants/index.ts';
 import { MessageRole } from '#lib/enums/index.ts';
 import { ConversationTransferService } from '#lib/services/conversation-transfer.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
@@ -533,7 +533,10 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		// exports can predate search_chats or come from another device, keep it off like for existing chats
 		const result = await DatabaseService.importConversations(
 			(Array.isArray(data) ? data : [data]).map(({ conv, messages }) => ({
-				conv: { ...conv, disabledTools: withSearchChatsDisabled(conv.disabledTools) },
+				conv: {
+					...conv,
+					disabledTools: withDefaultDisabledTools(withSearchChatsDisabled(conv.disabledTools))
+				},
 				messages
 			}))
 		);

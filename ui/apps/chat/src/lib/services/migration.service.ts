@@ -21,6 +21,7 @@ import {
 	NEW_TO_DEPRECATED_MAP,
 	SEARCH_CHATS_TOOL_KEY,
 	SETTINGS_KEYS,
+	withDefaultDisabledTools,
 	STORAGE_APP_NAME,
 	STORAGE_APP_NAME_DEPRECATED
 } from '#lib/constants/index.ts';
@@ -867,6 +868,76 @@ const searchChatsDefaultDisabledMigration: Migration = {
 		}
 	}
 };
+const TIME_INFO_DEFAULT_DISABLED_MIGRATION_ID = 'time-info-default-disabled-v1';
+const timeInfoDefaultDisabledMigration: Migration = {
+	description: 'Disable the get_datetime and get_info tools by default, globally and in existing conversations',
+	id: TIME_INFO_DEFAULT_DISABLED_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		let defaults: string[] = [];
+
+		try {
+			const raw = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
+			const parsed: unknown = raw ? JSON.parse(raw) : [];
+
+			if (Array.isArray(parsed))
+				defaults = parsed.filter((k): k is string => typeof k === 'string');
+		} catch {
+			// unreadable defaults are replaced below
+		}
+
+		localStorage.setItem(
+			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+			JSON.stringify(withDefaultDisabledTools(defaults))
+		);
+
+		const db = await getDatabaseService();
+		const conversations = await db.getAllConversations();
+
+		for (const conv of conversations) {
+			const disabledTools = withDefaultDisabledTools(conv.disabledTools);
+
+			if (disabledTools.length === (conv.disabledTools?.length ?? 0)) continue;
+
+			await db.updateConversation(conv.id, { disabledTools });
+		}
+	}
+};
+const GENERATE_IMAGE_DEFAULT_DISABLED_MIGRATION_ID = 'generate-image-default-disabled-v1';
+const generateImageDefaultDisabledMigration: Migration = {
+	description: 'Disable the generate_image tool by default, globally and in existing conversations',
+	id: GENERATE_IMAGE_DEFAULT_DISABLED_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		let defaults: string[] = [];
+
+		try {
+			const raw = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
+			const parsed: unknown = raw ? JSON.parse(raw) : [];
+
+			if (Array.isArray(parsed))
+				defaults = parsed.filter((k): k is string => typeof k === 'string');
+		} catch {
+			// unreadable defaults are replaced below
+		}
+
+		localStorage.setItem(
+			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+			JSON.stringify(withDefaultDisabledTools(defaults))
+		);
+
+		const db = await getDatabaseService();
+		const conversations = await db.getAllConversations();
+
+		for (const conv of conversations) {
+			const disabledTools = withDefaultDisabledTools(conv.disabledTools);
+
+			if (disabledTools.length === (conv.disabledTools?.length ?? 0)) continue;
+
+			await db.updateConversation(conv.id, { disabledTools });
+		}
+	}
+};
 const IN_PROGRESS_COLLAPSED_MIGRATION_ID = 'in-progress-collapsed-default-v1';
 /**
  * Thoughts and tool calls now stay collapsed while a reply generates. The
@@ -914,6 +985,8 @@ const migrations: Migration[] = [
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
 	searchChatsDefaultDisabledMigration,
+	timeInfoDefaultDisabledMigration,
+	generateImageDefaultDisabledMigration,
 	inProgressCollapsedMigration
 ];
 

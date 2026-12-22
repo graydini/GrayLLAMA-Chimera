@@ -20,7 +20,12 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
-import { DEFAULT_AGENTIC_CONFIG, NEWLINE, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	DEFAULT_AGENTIC_CONFIG,
+	NEWLINE,
+	SETTINGS_KEYS,
+	generatedImageName
+} from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
@@ -40,6 +45,7 @@ import {
 	ToolCallType
 } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/index.ts';
+import { ImageGenerationService } from '#lib/services/image-generation.service.ts';
 import { ReadMediaService } from '#lib/services/read-media.service.ts';
 import { SandboxService } from '#lib/services/sandbox.service.ts';
 import { SearchChatsService } from '#lib/services/search-chats.service.ts';
@@ -156,6 +162,9 @@ class AgenticStore {
 	// permission, continue and steering gates the loop waits on between turns
 	private gates = new AgenticGates();
 	private sessions = new SvelteMap<string, AgenticSession>();
+	// next saved-image number per conversation, so every generate_image result
+	// gets its own stable generated-image-N.png reference
+	private generatedImageCounts = new Map<string, number>();
 
 	get isAnyRunning(): boolean {
 		for (const session of this.sessions.values()) {
@@ -190,6 +199,7 @@ class AgenticStore {
 		conversationsStore.onConversationsDeleted((convIds) => {
 			for (const convId of convIds) {
 				this.sessions.delete(convId);
+				this.generatedImageCounts.delete(convId);
 			}
 		});
 	}
@@ -507,6 +517,12 @@ class AgenticStore {
 		if (toolSource === ToolSource.BROWSER) {
 			const args = this.parseToolArguments(toolCall.function.arguments);
 
+			if (toolName === BuiltInTool.BROWSER_GENERATE_IMAGE) {
+				return ImageGenerationService.executeTool(args, effectiveModel, signal, (ref) =>
+					this.resolveImageGenerationSource(ref)
+				);
+			}
+
 			if (toolName === BuiltInTool.BROWSER_GET_DATETIME) return executeGetDatetimeTool();
 
 			if (toolName === BuiltInTool.SERVER_GET_INFO) return executeBrowserInfoTool();
@@ -810,7 +826,21 @@ class AgenticStore {
 		}
 
 		const durationMs = performance.now() - toolStartTime;
-		const { attachments, cleanedResult } = this.extractBase64Attachments(execution.content);
+		const generatedImageStart = this.generatedImageCounts.get(conversationId) ?? 0;
+		const generatedReferenceOnly =
+			toolName === BuiltInTool.BROWSER_GENERATE_IMAGE && execution.referenceOnly === true;
+		const { attachments, cleanedResult } = this.extractBase64Attachments(
+			execution.content,
+			toolName,
+			generatedImageStart,
+			generatedReferenceOnly
+		);
+
+		if (toolName === BuiltInTool.BROWSER_GENERATE_IMAGE) {
+			const generatedImages = attachments.filter((a) => a.type === AttachmentType.IMAGE).length;
+
+			this.generatedImageCounts.set(conversationId, generatedImageStart + generatedImages);
+		}
 
 		return {
 			content: cleanedResult,
@@ -828,7 +858,53 @@ class AgenticStore {
 		};
 	}
 
-	private extractBase64Attachments(result: string): {
+	/**
+	 * Resolve a generate_image source_image reference (a filename or "latest") to the base64
+	 * data URL of an image attached in this conversation, newest first.
+	 */
+	private resolveImageGenerationSource(ref: string): string | null {
+		const want = ref.trim().toLowerCase();
+		const latest =
+			!want ||
+			want === 'latest' ||
+			want === 'attached' ||
+			want === 'attachment' ||
+			want === 'current' ||
+			want === 'previous' ||
+			want === 'recent';
+		const messages = conversationsStore.activeMessages;
+
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const extras = messages[i].extra;
+
+			if (!extras) continue;
+
+			for (let j = extras.length - 1; j >= 0; j--) {
+				const extra = extras[j];
+
+				if (extra.type !== AttachmentType.IMAGE) continue;
+
+				const url = 'base64Url' in extra ? extra.base64Url : '';
+
+				if (!url) continue;
+
+				if (latest) return url;
+
+				const name = (extra.name ?? '').toLowerCase();
+
+				if (name === want || name.includes(want) || `generated-image-${want}` === name) return url;
+			}
+		}
+
+		return null;
+	}
+
+	private extractBase64Attachments(
+		result: string,
+		toolName?: string,
+		generatedImageStartIndex = 0,
+		referenceOnlyGenerated = false
+	): {
 		cleanedResult: string;
 		attachments: DatabaseMessageExtra[];
 	} {
@@ -857,10 +933,18 @@ class AgenticStore {
 			}
 
 			attachmentIndex += 1;
-			const name = this.buildAttachmentName(mimeType, attachmentIndex);
+			const generatedImage = toolName === BuiltInTool.BROWSER_GENERATE_IMAGE;
+			const name = generatedImage
+				? generatedImageName(generatedImageStartIndex + attachmentIndex)
+				: this.buildAttachmentName(mimeType, attachmentIndex);
 
 			if (mimeType.startsWith(MIME_TYPE_PREFIXES.IMAGE)) {
-				attachments.push({ base64Url: trimmedLine, name, type: AttachmentType.IMAGE });
+				attachments.push({
+					base64Url: trimmedLine,
+					name,
+					...(generatedImage && referenceOnlyGenerated ? { referenceOnly: true } : {}),
+					type: AttachmentType.IMAGE
+				});
 
 				return `[Attachment saved: ${name}]`;
 			}

@@ -10,9 +10,11 @@
 import { AGENTIC_ENABLED } from '#lib/constants/app.constants.ts';
 import {
 	buildBrowserInfoToolDefinition,
+	buildGenerateImageToolDefinition,
 	buildGetDatetimeToolDefinition,
 	buildReadMediaToolDefinition,
 	buildSearchChatsToolDefinition,
+	DEFAULT_DISABLED_TOOL_KEYS,
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
 	HOME_TILDE,
@@ -119,6 +121,7 @@ class ToolsStore {
 
 	get browserTools(): OpenAIToolDefinition[] {
 		const tools: OpenAIToolDefinition[] = [
+			buildGenerateImageToolDefinition(),
 			buildGetDatetimeToolDefinition(),
 			buildSandboxToolDefinition(!!settingsStore.config.symbolicMathEnabled),
 			// disabled by default, see searchChatsDefaultDisabledMigration
@@ -372,7 +375,7 @@ class ToolsStore {
 		// browser-only init: skip on SSR to avoid localStorage/fetch side effects
 		if (!browser) return;
 
-		try {
+				try {
 			const stored = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
 
 			if (stored) {
@@ -383,6 +386,8 @@ class ToolsStore {
 						if (typeof key === 'string') this._disabledTools.add(key);
 					}
 				}
+			} else {
+				for (const key of DEFAULT_DISABLED_TOOL_KEYS) this._disabledTools.add(key);
 			}
 		} catch (err) {
 			console.error('[ToolsStore] Failed to load disabled tools from localStorage:', err);

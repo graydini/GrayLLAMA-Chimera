@@ -26,6 +26,7 @@
 		CHAT_FORM_MOVE_TO_BOTTOM_OUT_MS,
 		ROUTES
 	} from '#lib/constants/index.ts';
+	import type { GenerateImageOptions } from '#lib/services/index.ts';
 	import { useChatScreenActiveModel } from '#lib/hooks/use-chat-screen-active-model.svelte.ts';
 	import { useChatScreenDragAndDrop } from '#lib/hooks/use-chat-screen-drag-and-drop.svelte.ts';
 	import { useChatScreenFileUpload } from '#lib/hooks/use-chat-screen-file-upload.svelte.ts';
@@ -155,6 +156,15 @@
 		await chatStore.sendMessage(message, result?.extras);
 
 		return true;
+	}
+
+	async function handleGenerateImage(
+		prompt: string,
+		options?: GenerateImageOptions
+	): Promise<boolean> {
+		stick.glideToBottom();
+
+		return chatStore.generateImage(prompt, options);
 	}
 
 	let lastScrolledConversationId: string | null = null;
@@ -382,6 +392,7 @@
 				isLoading={isCurrentConversationLoading}
 				onFileRemove={fileUpload.handleFileRemove}
 				onFileUpload={fileUpload.handleFileUpload}
+				onGenerateImage={handleGenerateImage}
 				onSend={handleSendMessage}
 				onStop={() => chatStore.stopGeneration()}
 			/>

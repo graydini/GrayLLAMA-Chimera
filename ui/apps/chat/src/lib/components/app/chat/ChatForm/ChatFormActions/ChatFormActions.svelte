@@ -1,4 +1,5 @@
 <script lang="ts">
+	import ChatFormGenerateImageMenu from './ChatFormGenerateImageMenu.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { LoaderCircle, SkipForward, Square } from '@lucide/svelte';
 	import {
@@ -16,11 +17,13 @@
 	import { setChatFormActionsContext } from '#lib/contexts/index.ts';
 	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
 	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
-	import { ChatService } from '#lib/services/index.ts';
+	import { ChatService, type GenerateImageOptions } from '#lib/services/index.ts';
 	import { conversationsStore, deviceStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
+	import type { ChatUploadedFile } from '#lib/types/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
 
 	interface Props {
+		canGenerateImage?: boolean;
 		canSend?: boolean;
 		class?: string;
 		disabled?: boolean;
@@ -47,10 +50,13 @@
 		};
 		showAddButton?: boolean;
 		showModelSelector?: boolean;
+		/** Files attached in the composer, available as image-to-image / dense sources. */
+		uploadedFiles?: ChatUploadedFile[];
 		/** The chat's working directory, which the + menu names. */
 		workingDirectory?: string | null;
 		onFileUpload?: () => void;
 		onFilesSelect?: (files: File[]) => void;
+		onGenerateImage?: (options?: GenerateImageOptions) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
 		onSystemPromptClick?: () => void;
@@ -58,6 +64,7 @@
 	}
 
 	let {
+		canGenerateImage = false,
 		canSend = false,
 		class: className = '',
 		disabled = false,
@@ -69,12 +76,14 @@
 		micWarning = null,
 		onFilesSelect,
 		onFileUpload,
+		onGenerateImage,
 		onMicClick,
 		onStop,
 		onSystemPromptClick,
 		onWorkingDirectoryClick,
 		showAddButton = true,
 		showModelSelector = true,
+		uploadedFiles = [],
 		voice,
 		workingDirectory = null
 	}: Props = $props();
@@ -201,7 +210,16 @@
 		</span>
 	{/if}
 
-	{#if isReasoning && !canSend}
+		{#if onGenerateImage}
+			<ChatFormGenerateImageMenu
+				{canGenerateImage}
+				{disabled}
+				{onGenerateImage}
+				{uploadedFiles}
+			/>
+		{/if}
+
+		{#if isReasoning && !canSend}
 		<Button
 			class="group size-8 rounded-full p-0 max-md:size-9"
 			onclick={() =>

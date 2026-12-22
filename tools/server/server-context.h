@@ -12,6 +12,7 @@
 #include <set>
 
 struct server_context_impl; // private implementation
+struct mtmd_context;
 struct mtmd_helper_video_decoder; // see mtmd-helper.h
 
 struct server_context_meta {
@@ -88,6 +89,10 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // get the underlying llama_model (borrowed; owned by the server context)
+    llama_model * get_llama_model() const;
+    mtmd_context * get_mtmd_context() const;
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 
@@ -151,6 +156,9 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t get_backends;
+    server_http_context::handler_t post_load;
+    server_http_context::handler_t post_generate;
 
     // to be used in router mode
     json get_model_info() const;

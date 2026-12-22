@@ -3,6 +3,7 @@
 	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
+	import type { GenerateImageOptions } from '#lib/services/index.ts';
 	import { chatStore, conversationsStore, deviceStore, settingsStore } from '#lib/stores/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -15,6 +16,7 @@
 		isLoading?: boolean;
 		onFileRemove?: (fileId: string) => void;
 		onFileUpload?: (files: File[]) => void;
+		onGenerateImage?: (prompt: string, options?: GenerateImageOptions) => Promise<boolean>;
 		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
@@ -26,6 +28,7 @@
 		isLoading = false,
 		onFileRemove,
 		onFileUpload,
+		onGenerateImage,
 		onSend,
 		onStop,
 		uploadedFiles = $bindable([])
@@ -77,6 +80,26 @@
 
 	function handleFilesAdd(files: File[]) {
 		onFileUpload?.(files);
+	}
+
+	async function handleGenerateImage(options?: GenerateImageOptions) {
+		if (!message.trim() || disabled || hasLoadingAttachments || isLoading) return false;
+
+		if (!chatFormRef?.checkModelSelected()) return false;
+
+		const prompt = message.trim();
+
+		message = '';
+		clearDraft();
+
+		const success = await onGenerateImage?.(prompt, options);
+
+		if (!success) {
+			message = prompt;
+			await tick();
+		}
+
+		return success;
 	}
 
 	async function handleSubmit() {
@@ -218,6 +241,7 @@
 		expandable
 		{isLoading}
 		onFilesAdd={handleFilesAdd}
+		onGenerateImage={onGenerateImage ? handleGenerateImage : undefined}
 		{onStop}
 		onSubmit={handleSubmit}
 		onSystemPromptClick={handleSystemPromptClick}

@@ -14,6 +14,11 @@ export const API_CHAT = {
 	CONTROL: './v1/chat/completions/control'
 };
 
+// native Jeveration image generation endpoint
+export const API_GENERATE = {
+	GENERATE: '/generate'
+};
+
 // slot introspection, requires the --slots flag on the server
 export const API_SLOTS = {
 	LIST: './slots'

@@ -96,6 +96,141 @@ std::filesystem::path get_server_exec_path() {
 #endif
 }
 
+static uint32_t server_png_crc_update(uint32_t crc, const uint8_t * data, size_t len) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t n = 0; n < 256; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            table[n] = c;
+        }
+        init = true;
+    }
+    for (size_t i = 0; i < len; ++i) crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+static void server_png_put_u32_be(std::string & out, uint32_t v) {
+    out.push_back((char) ((v >> 24) & 0xff));
+    out.push_back((char) ((v >> 16) & 0xff));
+    out.push_back((char) ((v >> 8) & 0xff));
+    out.push_back((char) (v & 0xff));
+}
+
+static void server_png_chunk(std::string & out, const char * type, const std::string & data) {
+    server_png_put_u32_be(out, (uint32_t) data.size());
+    out.append(type, 4);
+    out.append(data);
+    uint32_t crc = server_png_crc_update(0xffffffffu, (const uint8_t *) type, 4);
+    crc = server_png_crc_update(crc, (const uint8_t *) data.data(), data.size()) ^ 0xffffffffu;
+    server_png_put_u32_be(out, crc);
+}
+
+static uint32_t server_png_adler32(const uint8_t * data, size_t len) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < len; ++i) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+std::string server_image_png_encode(const uint8_t * rgb, uint32_t w, uint32_t h) {
+    std::string raw;
+    raw.reserve((size_t) h * (1 + (size_t) w * 3));
+    for (uint32_t y = 0; y < h; ++y) {
+        raw.push_back(0); // filter: none
+        raw.append((const char *) rgb + (size_t) y * w * 3, (size_t) w * 3);
+    }
+
+    std::string z;
+    z.reserve(raw.size() + raw.size() / 16000 + 16);
+    z.push_back(0x78);
+    z.push_back(0x01);
+    size_t off = 0;
+    while (off < raw.size()) {
+        const size_t n = std::min<size_t>(65535, raw.size() - off);
+        const bool last = off + n == raw.size();
+        z.push_back(last ? 0x01 : 0x00);
+        z.push_back((char) (n & 0xff));
+        z.push_back((char) ((n >> 8) & 0xff));
+        const uint16_t nlen = (uint16_t) ~n;
+        z.push_back((char) (nlen & 0xff));
+        z.push_back((char) ((nlen >> 8) & 0xff));
+        z.append(raw, off, n);
+        off += n;
+    }
+    server_png_put_u32_be(z, server_png_adler32((const uint8_t *) raw.data(), raw.size()));
+
+    std::string out;
+    out.reserve(z.size() + 128);
+    out.append("\x89PNG\r\n\x1a\n", 8);
+    std::string ihdr;
+    server_png_put_u32_be(ihdr, w);
+    server_png_put_u32_be(ihdr, h);
+    ihdr.push_back(8);
+    ihdr.push_back(2);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    server_png_chunk(out, "IHDR", ihdr);
+    server_png_chunk(out, "IDAT", z);
+    server_png_chunk(out, "IEND", std::string());
+    return out;
+}
+
+std::string server_image_png_data_url(const uint8_t * rgb, uint32_t w, uint32_t h) {
+    const std::string png = server_image_png_encode(rgb, w, h);
+    return "data:image/png;base64," + base64::encode(png.data(), png.size());
+}
+
+void server_image_fit_rgb(const uint8_t * src, uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th, std::vector<uint8_t> & dst) {
+    if (sw == tw && sh == th) {
+        dst.assign(src, src + (size_t) sw * sh * 3);
+        return;
+    }
+    const double sw_a = (double) sw / sh;
+    const double tw_a = (double) tw / th;
+    double cw = sw, ch = sh;
+    if (tw_a > sw_a) {
+        ch = sw / tw_a;
+    } else {
+        cw = sh * tw_a;
+    }
+    const double x0 = (sw - cw) * 0.5;
+    const double y0 = (sh - ch) * 0.5;
+    dst.resize((size_t) tw * th * 3);
+    for (uint32_t y = 0; y < th; ++y) {
+        const double sy = y0 + (y + 0.5) * ch / th - 0.5;
+        int y1 = (int) std::floor(sy);
+        const double fy = sy - y1;
+        int y2 = y1 + 1;
+        if (y1 < 0) y1 = 0;
+        if (y2 < 0) y2 = 0;
+        if (y1 >= (int) sh) y1 = (int) sh - 1;
+        if (y2 >= (int) sh) y2 = (int) sh - 1;
+        for (uint32_t x = 0; x < tw; ++x) {
+            const double sx = x0 + (x + 0.5) * cw / tw - 0.5;
+            int x1 = (int) std::floor(sx);
+            const double fx = sx - x1;
+            int x2 = x1 + 1;
+            if (x1 < 0) x1 = 0;
+            if (x2 < 0) x2 = 0;
+            if (x1 >= (int) sw) x1 = (int) sw - 1;
+            if (x2 >= (int) sw) x2 = (int) sw - 1;
+            for (int c = 0; c < 3; ++c) {
+                const double p11 = src[((size_t) y1 * sw + x1) * 3 + c];
+                const double p12 = src[((size_t) y1 * sw + x2) * 3 + c];
+                const double p21 = src[((size_t) y2 * sw + x1) * 3 + c];
+                const double p22 = src[((size_t) y2 * sw + x2) * 3 + c];
+                const double v = (p11 * (1 - fx) + p12 * fx) * (1 - fy) + (p21 * (1 - fx) + p22 * fx) * fy;
+                dst[((size_t) y * tw + x) * 3 + c] = (uint8_t) std::lround(std::clamp(v, 0.0, 255.0));
+            }
+        }
+    }
+}
+
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
     int code = 500;
@@ -239,7 +374,7 @@ std::string pcm_f32_to_s16(const float * samples, size_t n) {
 // model output modalities
 //
 
-std::vector<std::string> server_model_output_modalities(common_decision_type decision_type, bool has_cap_chat, bool has_cap_tts) {
+std::vector<std::string> server_model_output_modalities(common_decision_type decision_type, bool has_cap_chat, bool has_cap_tts, bool has_image) {
     std::vector<std::string> out;
     switch (decision_type) {
         case COMMON_DECISION_TYPE_OPENJEV:
@@ -274,11 +409,15 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
     if (has_cap_tts) {
         out.push_back("audio");
     }
+    if (has_image) {
+        out.push_back("image");
+    }
     return out;
 }
 
 std::vector<std::string> server_model_output_modalities(const llama_model * model, bool has_cap_chat, bool has_cap_tts) {
-    return server_model_output_modalities(common_get_decision_type(model), has_cap_chat, has_cap_tts);
+    const common_decision_type dt = common_get_decision_type(model);
+    return server_model_output_modalities(dt, has_cap_chat, has_cap_tts, dt == COMMON_DECISION_TYPE_NONE);
 }
 
 json server_model_architecture_json(
@@ -1161,12 +1300,18 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
+std::recursive_mutex & server_mtmd_mutex() {
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
+    std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
@@ -1264,6 +1409,7 @@ server_tokens server_tokenize_prompt_parts(
         const mtmd_helper_init_opt & init_opt,
         bool add_special,
         bool is_placeholder) {
+    std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
     const bool protect = common_chat_parts_have_special_input(vocab, parts);
 
     // No media to interleave: plain input-marking-aware tokenization.

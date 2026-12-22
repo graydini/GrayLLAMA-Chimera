@@ -424,7 +424,7 @@ void server_model_meta::update_caps(const common_params & base) {
         const common_gguf_info info = common_get_gguf_info(params.model.path);
         // same rule as mtmd_helper_get_capabilities()
         const bool can_chat = !gen_audio || info.has_chat_tmpl;
-        output_modalities = server_model_output_modalities(info.decision_type, can_chat, gen_audio);
+        output_modalities = server_model_output_modalities(info.decision_type, can_chat, gen_audio, info.decision_type == COMMON_DECISION_TYPE_NONE);
         n_ctx_train       = info.n_ctx_train;
     }
 
@@ -2186,6 +2186,10 @@ void server_models_routes::init_routes() {
         std::string method = "POST";
         json body = json::parse(req.body);
         std::string name = json_value(body, "model", std::string());
+        if (name.empty()) {
+            // Jeveration clients may name the backbone instead of the model
+            name = json_value(body, "backbone", std::string());
+        }
         bool autoload = is_autoload(params, req);
         auto error_res = std::make_unique<server_http_res>();
         if (!router_validate_model(name, models, autoload, error_res)) {

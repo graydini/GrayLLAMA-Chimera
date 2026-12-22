@@ -13,6 +13,56 @@ BeeLlama is the common ancestor. Its KV-cache work (KVarN, the precision tail, t
 cache types) and its speculative decoding are still underneath all of this, and they still
 work. The credit for those belongs to Anbeeld.
 
+## Jeveration image generation
+
+**Native Jeveration text-to-image runs inside GrayLLAMA's `llama-server` on the already-loaded
+Qwen3.5-4B backbone.** Other backbones with a different hidden width can use the same head
+through a fitted width bridge (two GGUF linear maps run in the native ggml graph). The
+Jeveration image head, codec and LoRA adapter use GrayLLAMA's own ggml/llama.cpp stack: there
+is no Python backend and no second model loader.
+
+- Endpoints: `POST /generate` and `POST /v1/generate`. Send `prompt` and optional `model`,
+  `seed`, `width`, `height`; `task` defaults to `text_to_image`. In router mode, `model`
+  (or the legacy `backbone` field) selects the child backbone.
+- Chat page: the composer has a **Generate image** button, and the `generate_image` chat tool
+  lets the model generate images by itself. The tool is disabled by default, like the other
+  optional tools; enable it in the tools menu for a chat or globally.
+- Assets: Jeveration weights and companion codecs are not redistributed in this repository.
+  Download and convert them with:
+
+  ```sh
+  scripts/download-jeveration.sh
+  ```
+
+  The script fetches the Jeveration checkpoint (`linlinlinlinsdada/Jeveration`), TA-TiTok
+  (`turkeyju/tokenizer_tatitok_bl128_vq`) and CLIP (`timm/vit_large_patch14_clip_336.openai`)
+  at pinned revisions, then builds our Q8_0-quantized `jeveration-head.gguf`,
+  `jeveration-codec.gguf` and `jeveration-lora.gguf` with `conversion/jeveration.py`;
+  quantized files that already exist are reused. It does **not** download Qwen: use the
+  Qwen GGUF you already serve (the script finds a local `Qwen3.5-4B*.gguf`), or set
+  `JEVERATION_BACKBONE_GGUF` to its path. Pass
+  `JEVERATION_HEAD`, `JEVERATION_CODEC`, `JEVERATION_LORA` and `JEVERATION_CLIP` to the
+  server if the files are not at the default paths.
+- If image generation fails because these files are missing, the error names the missing
+  files and tells you to run `scripts/download-jeveration.sh`.
+- Width bridge for other backbones: the Jeveration head expects 2560-wide hidden states. When
+  the active backbone has another width, the server skips the Qwen LoRA adapter and loads a
+  bridge automatically if `JEVERATION_BRIDGE_DIR` (default
+  `$HOME/jeveration-gguf`) holds `jeveration-bridge-<model>.gguf` or
+  `<model>.gguf`, where `<model>` is the model alias or GGUF filename without `.gguf`. Set
+  `JEVERATION_BRIDGE=/path/to/bridge.gguf` to force one bridge for the server. With no bridge,
+  a width mismatch uses dimension pad/truncate and logs a warning. Fit a bridge between the
+  Qwen3.5-4B+LoRA teacher and a target backbone with `conversion/jeveration_bridge.py`:
+  collect hidden states with `llama-server --embeddings --pooling none` for both backbones,
+  then run `fit --teacher <qwen.npz> --target <target.npz> --out <bridge.gguf>`.
+- Native text-to-image is implemented. `image_to_image` (`hed`, `depth`, `colorize`, `anime`,
+  `ghibli`, `watercolor`) and `dense` (Segmentation, Depth, Normals) use the server's loaded
+  vision projector (`--mmproj`, through `mtmd`) and the Jeveration source decoder. Send `task`,
+  `image_b64`, `i2i_task`, `caption`, `from_photo` and optional `seed`, `width`, `height`.
+  The chat `generate_image` tool exposes the same settings for images attached in the chat.
+  `from_photo=true` for `hed`/`depth` needs the external HED / Depth Anything annotators, which
+  are not part of the native engine; it returns a 400 error asking for a prepared edge/depth map.
+
 ## What is in here
 
 ### Metal

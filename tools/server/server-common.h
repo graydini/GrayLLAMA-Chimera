@@ -98,6 +98,11 @@ struct server_grammar_trigger {
 
 json format_error_response(const std::string & message, const enum error_type type);
 
+// shared image output helpers (RGB8 row-major input)
+std::string server_image_png_encode(const uint8_t * rgb, uint32_t w, uint32_t h);
+std::string server_image_png_data_url(const uint8_t * rgb, uint32_t w, uint32_t h);
+void server_image_fit_rgb(const uint8_t * src, uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th, std::vector<uint8_t> & dst);
+
 // path of the running llama-server binary, used to spawn siblings. throws on failure
 std::filesystem::path get_server_exec_path();
 
@@ -125,7 +130,7 @@ std::string pcm_f32_to_s16(const float * samples, size_t n);
 
 // output modalities for architecture.output_modalities in GET /models
 // has_cap_chat: false for a tts-only model, has_cap_tts: the model can generate audio
-std::vector<std::string> server_model_output_modalities(common_decision_type decision_type, bool has_cap_chat, bool has_cap_tts);
+std::vector<std::string> server_model_output_modalities(common_decision_type decision_type, bool has_cap_chat, bool has_cap_tts, bool has_image = false);
 // same, with the decision type read from a loaded model
 std::vector<std::string> server_model_output_modalities(const llama_model * model, bool has_cap_chat, bool has_cap_tts);
 
@@ -357,6 +362,9 @@ void handle_media(
         bool allow_private_urls = false);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
+// serializes use of the shared mtmd_context across chat slots and /generate
+std::recursive_mutex & server_mtmd_mutex();
+
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
 server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,

@@ -29,6 +29,7 @@
 		SYSTEM_MESSAGE_PLACEHOLDER,
 		VOICE_EDITOR_SELECTOR
 	} from '#lib/constants/index.ts';
+	import type { GenerateImageOptions } from '#lib/services/index.ts';
 	import {
 		ContentPartType,
 		FileExtensionText,
@@ -100,6 +101,7 @@
 		// Event Handlers
 		onAttachmentRemove?: (index: number) => void;
 		onFilesAdd?: (files: File[]) => void;
+		onGenerateImage?: (options?: GenerateImageOptions) => unknown;
 		onStop?: () => void;
 		onSubmit?: () => void;
 		onSystemPromptClick?: (draft: { message: string; files: ChatUploadedFile[] }) => void;
@@ -119,6 +121,7 @@
 		isLoading = false,
 		onAttachmentRemove,
 		onFilesAdd,
+		onGenerateImage,
 		onStop,
 		onSubmit,
 		onSystemPromptClick,
@@ -291,6 +294,15 @@
 		(attachments && attachments.length > 0) || (uploadedFiles && uploadedFiles.length > 0)
 	);
 	let canSubmit = $derived(value.trim().length > 0 || hasAttachments);
+	let canGenerateImage = $derived(
+		!!onGenerateImage &&
+			value.trim().length > 0 &&
+			!disabled &&
+			!isLoading &&
+			!hasLoadingAttachments &&
+			!systemMode &&
+			hasModelSelected
+	);
 	// while a voice message records, what is being said shows in the empty message box; once
 	// it stops, the text goes with the clip, as its transcript
 	let voicePlaceholder = $derived(
@@ -703,6 +715,14 @@
 	// a send asked for while the dictated text is still being refined waits for it
 	let isSendWaiting = $state(false);
 
+	function generateImage(options?: GenerateImageOptions) {
+		if (!canGenerateImage) return;
+
+		if (pickers.isWorkingDirectoryPickerOpen) pickers.handleWorkingDirectoryClose();
+
+		void onGenerateImage?.(options);
+	}
+
 	/** Sends the message; dictated text that is still being refined is sent refined. */
 	async function submit() {
 		if (!canSubmit || disabled || hasLoadingAttachments || isSendWaiting) return;
@@ -948,8 +968,11 @@
 						{isSendWaiting}
 						isVoiceRefining={voice.isRefining}
 						micWarning={micUnavailableReason ?? micError}
+						canGenerateImage={canGenerateImage}
 						onFileUpload={handleFileUpload}
 						onFilesSelect={handleFileSelect}
+						onGenerateImage={onGenerateImage ? generateImage : undefined}
+						{uploadedFiles}
 						onMicClick={handleMicClick}
 						{onStop}
 						onSystemPromptClick={() =>

@@ -23,7 +23,8 @@
 		AgenticSection,
 		ChatMessageAgenticTimings,
 		ChatMessageAgenticTurnStats,
-		DatabaseMessage
+		DatabaseMessage,
+		DatabaseMessageExtra
 	} from '#lib/types/index.ts';
 	import {
 		deriveAgenticSections,
@@ -114,6 +115,31 @@
 	}
 
 	const sections = $derived(deriveAgenticSections(message, toolMessages, [], isStreaming));
+
+	// Tool results carry their images on their own messages. Pass them along
+	// with the answer's attachments so markdown image references in the trace
+	// resolve to the media the tool calls produced.
+	const NO_ATTACHMENTS: DatabaseMessageExtra[] = [];
+	let lastAttachmentSources: DatabaseMessageExtra[] = NO_ATTACHMENTS;
+	let lastAttachments: DatabaseMessageExtra[] = NO_ATTACHMENTS;
+	const traceAttachments = $derived.by(() => {
+		const sources: DatabaseMessageExtra[] = [
+			...(message?.extra ?? []),
+			...sections.flatMap((section) => section.toolResultExtras ?? [])
+		];
+
+		if (
+			sources.length === lastAttachmentSources.length &&
+			sources.every((extra, index) => extra === lastAttachmentSources[index])
+		) {
+			return lastAttachments;
+		}
+
+		lastAttachmentSources = sources;
+		lastAttachments = sources;
+
+		return lastAttachments;
+	});
 
 	// The command the pending call would run, for the permission card: the gate
 	// names the call it is asking about, so an earlier call of the same tool
@@ -309,11 +335,11 @@
 {#snippet renderSection(section: AgenticSection, index: number, inOpenGroup = false)}
 	{#if section.type === AgenticSectionType.TEXT}
 		<div class="agent-trace-text">
-			<MarkdownContent attachments={message?.extra} content={section.content} />
+			<MarkdownContent attachments={traceAttachments} content={section.content} />
 		</div>
 	{:else if section.type === AgenticSectionType.REASONING || section.type === AgenticSectionType.REASONING_PENDING}
 		<ChatMessageReasoningBlock
-			attachments={message?.extra}
+			attachments={traceAttachments}
 			{hasReasoningError}
 			{isStreaming}
 			onToggle={() => toggleExpanded(index, section)}

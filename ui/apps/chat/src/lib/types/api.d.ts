@@ -218,6 +218,23 @@ export interface ApiModelDetails {
 	};
 }
 
+export interface ApiGenerateImageResponse {
+	backbone?: string;
+	images?: { b64: string; label?: string }[];
+	prepared?: { b64: string; label?: string };
+	prompt?: string;
+	seconds?: number;
+	seed?: number;
+	task?: string;
+	i2i_task?: string;
+	from_photo?: boolean;
+	keep_tokens?: boolean;
+	kept_tokens?: number;
+	note?: string;
+	width?: number;
+	height?: number;
+}
+
 export interface ApiLlamaCppServerProps {
 	default_generation_settings: {
 		id: number;

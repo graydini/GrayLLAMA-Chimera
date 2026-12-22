@@ -12,18 +12,21 @@
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
+	generatedImageName,
+	NEWLINE,
 	REASONING_EFFORT_TOKENS,
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
 } from '#lib/constants/index.ts';
 import {
+	AttachmentType,
 	ErrorDialogType,
 	MessageRole,
 	MessageType,
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
-import { ChatService } from '#lib/services/chat.service.ts';
+import { ChatService, type GenerateImageOptions } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -45,6 +48,7 @@ import type {
 	ChatMessagePromptProgress,
 	ChatMessageTimings,
 	ChatStreamCallbacks,
+	DatabaseConversation,
 	DatabaseMessage,
 	DatabaseMessageExtra,
 	ErrorDialogState
@@ -778,6 +782,159 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		if (index !== -1) conversationsStore.updateMessageAtIndex(index, { content });
 	}
 
+	private async prepareConversationRoot(
+		currentConv: DatabaseConversation,
+		isNewConversation: boolean
+	): Promise<string | undefined> {
+		let parentIdForUserMessage: string | undefined;
+
+		if (isNewConversation) {
+			const rootId = await DatabaseService.createRootMessage(currentConv.id);
+			const currentConfig = settingsStore.config;
+			const systemPrompt = (
+				this.pendingSystemMessage ?? currentConfig.systemMessage?.toString()
+			)?.trim();
+
+			this.pendingSystemMessage = null;
+
+			let sysOrRootId = rootId;
+
+			if (systemPrompt) {
+				const systemMessage = await DatabaseService.createSystemMessage(
+					currentConv.id,
+					systemPrompt,
+					rootId
+				);
+
+				conversationsStore.addMessageToActive(systemMessage);
+				sysOrRootId = systemMessage.id;
+			}
+
+			// Reflect a working directory picked on the new-chat screen into
+			// chat history before the first user message, so the model sees
+			// it on its first turn. createConversation() has already threaded
+			// the pending pick onto the conversation.
+			if (currentConv.cwd) {
+				const cwdMessage = await this.addMessage(
+					MessageRole.USER,
+					formatCwdMessage(currentConv.cwd, await toolsStore.resolveServerHome()),
+					MessageType.TEXT,
+					sysOrRootId,
+					undefined,
+					true
+				);
+
+				parentIdForUserMessage = cwdMessage.id;
+			} else {
+				parentIdForUserMessage = sysOrRootId;
+			}
+		}
+
+		return parentIdForUserMessage;
+	}
+
+	async generateImage(prompt: string, options?: GenerateImageOptions): Promise<boolean> {
+		const text = prompt.trim();
+
+		if (!text) return false;
+
+		const activeConv = conversationsStore.activeConversation;
+
+		if (activeConv && (agenticStore.isRunning(activeConv.id) || this.isChatLoadingInternal(activeConv.id))) {
+			return false;
+		}
+
+		const model = modelsStore.activeModelId ?? modelsStore.selectedModelName ?? undefined;
+
+		if (!model) {
+			this.showErrorDialog({ message: 'Please select a model first', type: ErrorDialogType.SERVER });
+
+			return false;
+		}
+
+		let isNewConversation = false;
+
+		if (!activeConv) {
+			await conversationsStore.createConversation();
+			isNewConversation = true;
+		}
+
+		const currentConv = conversationsStore.activeConversation;
+
+		if (!currentConv) return false;
+
+		this.showErrorDialog(null);
+		this.setChatLoading(currentConv.id, true);
+		this.clearChatStreaming(currentConv.id);
+
+		try {
+			const parentIdForUserMessage = await this.prepareConversationRoot(
+				currentConv,
+				isNewConversation
+			);
+			const userMessage = await this.addMessage(
+				MessageRole.USER,
+				text,
+				MessageType.TEXT,
+				parentIdForUserMessage ?? '-1'
+			);
+
+			if (isNewConversation) await conversationsStore.applyTitleFromContent(currentConv.id, text);
+
+			const assistantMessage = await this.createAssistantMessage(userMessage.id);
+
+			conversationsStore.addMessageToActive(assistantMessage);
+
+			const result = await ChatService.generateImage(text, model, undefined, options);
+			const images = (result.images ?? []).filter((image) => Boolean(image.b64));
+
+			if (images.length === 0) throw new Error('Image generation returned no image');
+
+			const keepTokens = options?.keepTokens === true && result.keep_tokens === true;
+			const referenceOnly = !keepTokens;
+			const multiple = images.length > 1;
+			const extras: DatabaseMessageExtra[] = images.map((image, index) => ({
+				base64Url: image.b64,
+				name: multiple ? generatedImageName(index + 1) : 'generated-image.png',
+				...(referenceOnly ? { referenceOnly: true } : {}),
+				type: AttachmentType.IMAGE
+			}));
+			const content = multiple
+				? extras
+						.map(
+							(extra, index) =>
+								`**${images[index].label ?? 'Result'}**${NEWLINE}${NEWLINE}![${images[index].label ?? 'Result'}](${extra.name})`
+						)
+						.join(`${NEWLINE}${NEWLINE}`)
+				: `![Generated image](${extras[0].name})`;
+			const updates: Partial<DatabaseMessage> = {
+				content,
+				extra: extras,
+				model
+			};
+
+			await DatabaseService.updateMessage(assistantMessage.id, updates);
+
+			const idx = conversationsStore.findMessageIndex(assistantMessage.id);
+
+			if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, updates);
+
+			conversationsStore.updateConversationTimestamp();
+
+			return true;
+		} catch (error) {
+			console.error('Failed to generate image:', error);
+			this.showErrorDialog({
+				message: error instanceof Error ? error.message : 'Unknown error',
+				type: ErrorDialogType.SERVER
+			});
+
+			return false;
+		} finally {
+			this.setChatLoading(currentConv.id, false);
+		}
+	}
+
 	async sendMessage(content: string, extras?: DatabaseMessageExtra[]): Promise<void> {
 		if (!content.trim() && (!extras || extras.length === 0)) return;
 
@@ -819,49 +976,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.setChatLoading(currentConv.id, true);
 		this.clearChatStreaming(currentConv.id);
 		try {
-			let parentIdForUserMessage: string | undefined;
-
-			if (isNewConversation) {
-				const rootId = await DatabaseService.createRootMessage(currentConv.id);
-				const currentConfig = settingsStore.config;
-				const systemPrompt = (
-					this.pendingSystemMessage ?? currentConfig.systemMessage?.toString()
-				)?.trim();
-
-				this.pendingSystemMessage = null;
-
-				let sysOrRootId = rootId;
-
-				if (systemPrompt) {
-					const systemMessage = await DatabaseService.createSystemMessage(
-						currentConv.id,
-						systemPrompt,
-						rootId
-					);
-
-					conversationsStore.addMessageToActive(systemMessage);
-					sysOrRootId = systemMessage.id;
-				}
-
-				// Reflect a working directory picked on the new-chat screen into
-				// chat history before the first user message, so the model sees
-				// it on its first turn. createConversation() has already threaded
-				// the pending pick onto the conversation.
-				if (currentConv.cwd) {
-					const cwdMessage = await this.addMessage(
-						MessageRole.USER,
-						formatCwdMessage(currentConv.cwd, await toolsStore.resolveServerHome()),
-						MessageType.TEXT,
-						sysOrRootId,
-						undefined,
-						true
-					);
-
-					parentIdForUserMessage = cwdMessage.id;
-				} else {
-					parentIdForUserMessage = sysOrRootId;
-				}
-			}
+			const parentIdForUserMessage = await this.prepareConversationRoot(
+				currentConv,
+				isNewConversation
+			);
 
 			const userMessage = await this.addMessage(
 				MessageRole.USER,

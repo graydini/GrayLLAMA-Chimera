@@ -28,6 +28,12 @@ function stringArg(args: Record<string, unknown> | null, key: string): string | 
 
 const chatToolResolver: ToolCallResolver = (call) => {
 	switch (call.name) {
+		case BuiltInTool.BROWSER_GENERATE_IMAGE:
+			return {
+				phrasing: TOOL_CALL_PHRASING[call.name],
+				target: stringArg(call.args(), 'prompt')
+			};
+
 		case BuiltInTool.BROWSER_READ_MEDIA:
 			return {
 				phrasing: TOOL_CALL_PHRASING[call.name],

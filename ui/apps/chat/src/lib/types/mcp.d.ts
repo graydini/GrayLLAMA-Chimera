@@ -283,6 +283,8 @@ export interface ToolCallParams {
 export interface ToolExecutionResult {
 	content: string;
 	isError: boolean;
+	/** Image attachments are display/reference only and not sent to the model (saves VRAM). */
+	referenceOnly?: boolean;
 }
 
 export interface ServerToolInfo {

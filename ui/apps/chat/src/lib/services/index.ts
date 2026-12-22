@@ -58,6 +58,7 @@
  * @see conversationsStore in stores/conversations/index.svelte.ts — provides message context
  */
 export { ChatService } from './chat.service';
+export type { GenerateImageOptions } from './chat.service';
 
 /**
  * **DatabaseService** - IndexedDB persistence layer via Dexie ORM

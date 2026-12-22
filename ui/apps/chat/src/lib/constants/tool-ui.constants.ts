@@ -15,6 +15,7 @@ import FilePen from '@lucide/svelte/icons/file-pen';
 import FilePlus from '@lucide/svelte/icons/file-plus';
 import FileSearch from '@lucide/svelte/icons/file-search';
 import FileText from '@lucide/svelte/icons/file-text';
+import ImagePlus from '@lucide/svelte/icons/image-plus';
 import Info from '@lucide/svelte/icons/info';
 import MessagesSquare from '@lucide/svelte/icons/messages-square';
 import SearchCode from '@lucide/svelte/icons/search-code';
@@ -23,6 +24,11 @@ import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
 import type { ToolUiEntry } from '#lib/types/index.ts';
 
 export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
+	[BuiltInTool.BROWSER_GENERATE_IMAGE]: {
+		icon: ImagePlus,
+		label: 'Generate image',
+		source: ToolSource.BROWSER
+	},
 	[BuiltInTool.BROWSER_GET_DATETIME]: {
 		icon: Clock,
 		label: 'Current time',

@@ -9,6 +9,7 @@
 import { dropIncompleteToolCalls } from '../utils/incomplete-tool-calls';
 import {
 	API_CHAT,
+	API_GENERATE,
 	API_SLOTS,
 	API_STREAM,
 	CONTROL_ACTION,
@@ -39,6 +40,7 @@ import type {
 	ApiChatCompletionToolCall,
 	ApiChatMessageContentPart,
 	ApiChatMessageData,
+	ApiGenerateImageResponse,
 	ApiStreamSession
 } from '#lib/types/api.js';
 import type {
@@ -47,7 +49,7 @@ import type {
 } from '#lib/types/index.ts';
 import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { isAbortError } from '#lib/utils/abort.ts';
-import { ApiError } from '#lib/utils/api-fetch.ts';
+import { ApiError, apiPost } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
 import { formatAttachmentText } from '#lib/utils/formatters.ts';
 import {
@@ -78,6 +80,19 @@ function streamStorageKey(conversationId: string): string {
 	return STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX + conversationId;
 }
 
+/** Options for image generation (text-to-image, Jeveration image-to-image, dense prediction). */
+export interface GenerateImageOptions {
+	task?: 'text_to_image' | 'image_to_image' | 'dense';
+	imageB64?: string;
+	i2iTask?: string;
+	caption?: string;
+	fromPhoto?: boolean;
+	keepTokens?: boolean;
+	seed?: number;
+	width?: number;
+	height?: number;
+}
+
 export class ChatService {
 	// Per-chunk localStorage writes are throttled to at most one per
 	// conversation per interval (saveStreamStateThrottled). The resume offset
@@ -103,6 +118,54 @@ export class ChatService {
 	 * @param model - Optional model name to check slots for (required in ROUTER mode)
 	 * @returns {Promise<boolean>} Promise that resolves to true if all slots are idle, false if any is processing
 	 */
+	static async generateImage(
+		prompt: string,
+		model?: string | null,
+		signal?: AbortSignal,
+		options?: GenerateImageOptions
+	): Promise<ApiGenerateImageResponse> {
+		const task = options?.task ?? 'text_to_image';
+		const body: {
+			model?: string;
+			prompt?: string;
+			seed: number;
+			task: string;
+			image_b64?: string;
+			i2i_task?: string;
+			caption?: string;
+			from_photo?: boolean;
+			keep_tokens?: boolean;
+			width?: number;
+			height?: number;
+		} = {
+			seed: options?.seed ?? Math.floor(Math.random() * 2147483647),
+			task
+		};
+
+		if (task === 'text_to_image') {
+			body.prompt = prompt;
+		}
+
+		if (options?.imageB64) body.image_b64 = options.imageB64;
+
+		if (task === 'image_to_image') {
+			body.i2i_task = options?.i2iTask ?? 'hed';
+			body.caption = options?.caption ?? prompt;
+			if (options?.fromPhoto) body.from_photo = true;
+		}
+
+		if (task !== 'dense') body.keep_tokens = options?.keepTokens === true;
+
+		if (options?.width !== undefined || options?.height !== undefined) {
+			body.width = options?.width ?? 512;
+			body.height = options?.height ?? 512;
+		}
+
+		if (model) body.model = model;
+
+		return apiPost<ApiGenerateImageResponse>(API_GENERATE.GENERATE, body, { signal });
+	}
+
 	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
 		try {
 			const url = model ? `${API_SLOTS.LIST}?model=${encodeURIComponent(model)}` : API_SLOTS.LIST;
@@ -245,7 +308,7 @@ export class ChatService {
 
 		const imageFiles = message.extra.filter(
 			(extra: DatabaseMessageExtra): extra is DatabaseMessageExtraImageFile =>
-				extra.type === AttachmentType.IMAGE
+				extra.type === AttachmentType.IMAGE && extra.referenceOnly !== true
 		);
 
 		for (const image of imageFiles) {

@@ -1106,6 +1106,7 @@ struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
 static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+    std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
@@ -1147,6 +1148,7 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
 static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+    std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -5694,15 +5696,32 @@ private:
             }
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+            const size_t n_embd_chunk = mtmd_input_chunk_get_n_tokens(chunk.get()) * batch.n_embd;
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            // copy the embeddings out while holding the mtmd lock, so a concurrent encode
+            // (another chat slot or a /generate image task) cannot overwrite the batch buffer
+            std::vector<float> embd_copy;
+            float * embd = nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
+                const float * cached = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                if (cached) {
+                    embd_copy.assign(cached, cached + n_embd_chunk);
+                    embd = embd_copy.data();
+                }
+            }
             if (!embd) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
+                    std::lock_guard<std::recursive_mutex> mtmd_lock(server_mtmd_mutex());
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    if (res == 0) {
+                        const float * out = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get());
+                        if (out) embd_copy.assign(out, out + n_embd_chunk);
+                    }
                 });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                if (res == 0 && !embd_copy.empty()) embd = embd_copy.data();
             }
 
             if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
@@ -6423,6 +6442,14 @@ void server_context::terminate() {
 
 llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
+}
+
+llama_model * server_context::get_llama_model() const {
+    return impl->model_tgt;
+}
+
+mtmd_context * server_context::get_mtmd_context() const {
+    return impl->mctx;
 }
 
 server_response_reader server_context::get_response_reader() {

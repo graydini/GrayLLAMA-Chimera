@@ -55,6 +55,12 @@ set(TARGET llama-server-impl)
 
 add_library(${TARGET}
     server.cpp
+    server-jeveration.cpp
+    server-jeveration.h
+    ../jeveration/engine.cpp
+    ../jeveration/engine.h
+    ../jeveration/codec.cpp
+    ../jeveration/codec.h
     server-connect.cpp
     server-connect.h
     server-http.cpp
@@ -67,7 +73,7 @@ add_library(${TARGET}
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
+target_include_directories(${TARGET} PRIVATE ../mtmd ../jeveration ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tools)
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 
 add_dependencies(${TARGET} llama-ui-assets)

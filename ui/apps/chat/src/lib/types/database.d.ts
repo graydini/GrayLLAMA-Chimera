@@ -60,6 +60,8 @@ export interface DatabaseMessageExtraImageFile {
 	name: string;
 	size?: number;
 	base64Url: string;
+	/** Displayed and saved, but not sent to the model (saves KV cache / VRAM). */
+	referenceOnly?: boolean;
 }
 
 /**

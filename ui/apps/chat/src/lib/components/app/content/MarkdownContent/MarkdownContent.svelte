@@ -137,6 +137,7 @@
 	const CACHE_KEY_ALLOW_HTML = 'allow-html';
 	const transformCache = new SvelteMap<string, string>();
 	let previousContent = '';
+	let previousAttachments: DatabaseMessageExtra[] | undefined;
 
 	/**
 	 * Removes click event listeners from copy and preview buttons.
@@ -630,7 +631,18 @@
 	});
 
 	$effect(() => {
-		updateRenderedBlocks(content);
+		const currentContent = content;
+		const currentAttachments = attachments;
+
+		// Attachments can arrive after the text (tool results land later): the
+		// processor resolves image sources from them, so redo the blocks.
+		if (currentAttachments !== previousAttachments) {
+			previousAttachments = currentAttachments;
+			transformCache.clear();
+			previousContent = '';
+		}
+
+		updateRenderedBlocks(currentContent);
 	});
 
 	$effect(() => {

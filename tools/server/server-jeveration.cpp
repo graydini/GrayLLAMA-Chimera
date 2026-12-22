@@ -10,6 +10,7 @@
 #include "base64.hpp"
 #include "chat-auto-parser-helpers.h"
 #include "common.h"
+#include "ggml-backend.h"
 #include "jeveration/engine.h"
 #include "json.h"
 #include "llama.h"
@@ -384,6 +385,62 @@ void jev_to_gray(std::vector<uint8_t> & rgb) {
 
 } // namespace
 
+void server_jeveration_reserve_gpu_memory(common_params & params, const std::string & model_name) {
+    if (!params.fit_params || params.n_ctx != 0 || params.fit_params_target.empty()) {
+        return;
+    }
+    size_t dev_index = (size_t) -1;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
+        std::string rname = name ? name : "";
+        std::transform(rname.begin(), rname.end(), rname.begin(),
+                [](unsigned char c) { return (char) std::tolower(c); });
+        if (rname.find("cuda") != std::string::npos) {
+            dev_index = i;
+            break;
+        }
+    }
+    if (dev_index >= params.fit_params_target.size()) {
+        return;
+    }
+
+    const std::string head  = jev_path("JEVERATION_HEAD",  jev_home_path("jeveration-gguf/jeveration-head.gguf"));
+    const std::string codec = jev_path("JEVERATION_CODEC", jev_home_path("jeveration-gguf/jeveration-codec.gguf"));
+    auto regular_size = [](const std::string & path) -> size_t {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            return 0;
+        }
+        const auto size = std::filesystem::file_size(path, ec);
+        return ec ? 0 : (size_t) size;
+    };
+    const size_t head_bytes  = regular_size(head);
+    const size_t codec_bytes = regular_size(codec);
+    if (head_bytes == 0 || codec_bytes == 0) {
+        return;
+    }
+
+    size_t reserve = head_bytes + codec_bytes;
+    if (!std::getenv("JEV_NO_LORA")) {
+        reserve += regular_size(jev_path("JEVERATION_LORA", jev_home_path("jeveration-gguf/jeveration-lora.gguf")));
+    }
+    const std::string bridge = jev_find_bridge(params, model_name);
+    if (!bridge.empty()) {
+        reserve += regular_size(bridge);
+    }
+    // the engine also builds its own short backbone context and the head/codec graphs
+    reserve += (size_t) 2048 * 1024 * 1024;
+    params.fit_params_target[dev_index] += reserve;
+    LOG_INF("jeveration: reserving %.0f MiB in the fit target for the image engine\n",
+            (double) reserve / (1024.0 * 1024.0));
+}
+
 void server_jeveration_shutdown() {
     auto & rt = jeveration_runtime();
     std::lock_guard<std::mutex> lock(rt.mutex);
@@ -452,9 +509,10 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
         return make_error(ERROR_TYPE_INVALID_REQUEST, "invalid JSON body");
     }
 
-    std::string task = trim_whitespace(json_value(req, "task", std::string("text_to_image")));
+    std::string task = trim_whitespace(json_value(req, "task", std::string()));
     if (task.empty()) {
-        task = "text_to_image";
+        const std::string image_b64 = json_value(req, "image_b64", std::string());
+        task = image_b64.empty() ? "text_to_image" : "image_to_image";
     }
     if (task != "text_to_image" && task != "image_to_image" && task != "dense") {
         return make_error(ERROR_TYPE_INVALID_REQUEST, "Unknown task: " + task);

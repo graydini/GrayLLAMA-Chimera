@@ -810,6 +810,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
+    server_jeveration_reserve_gpu_memory(params, model_name);
+
     if (!ctx_server.load_model(params)) {
         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
         clean_up();

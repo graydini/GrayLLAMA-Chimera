@@ -57,7 +57,7 @@
  * @see agenticStore in stores/agentic/index.svelte.ts — uses ChatService for agentic loop streaming
  * @see conversationsStore in stores/conversations/index.svelte.ts — provides message context
  */
-export { ChatService } from './chat.service';
+export { ChatService, isGenerateImageRequestValid } from './chat.service';
 export type { GenerateImageOptions } from './chat.service';
 
 /**

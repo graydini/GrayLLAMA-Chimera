@@ -84,6 +84,7 @@ function streamStorageKey(conversationId: string): string {
 export interface GenerateImageOptions {
 	task?: 'text_to_image' | 'image_to_image' | 'dense';
 	imageB64?: string;
+	sourceName?: string;
 	i2iTask?: string;
 	caption?: string;
 	fromPhoto?: boolean;
@@ -91,6 +92,12 @@ export interface GenerateImageOptions {
 	seed?: number;
 	width?: number;
 	height?: number;
+}
+
+export function isGenerateImageRequestValid(prompt: string, options?: GenerateImageOptions): boolean {
+	const task = options?.task ?? 'text_to_image';
+
+	return task === 'text_to_image' ? prompt.trim().length > 0 : Boolean(options?.imageB64?.trim());
 }
 
 export class ChatService {

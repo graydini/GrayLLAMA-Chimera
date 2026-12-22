@@ -91,8 +91,7 @@
 		activeModelId: () => activeModel.activeModelId,
 		capabilities: () => ({
 			hasAudio: activeModel.hasAudioModality,
-			hasVideo: activeModel.hasVideoModality,
-			hasVision: activeModel.hasVisionModality
+			hasVideo: activeModel.hasVideoModality
 		})
 	});
 	const dragAndDrop = useChatScreenDragAndDrop({

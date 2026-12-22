@@ -109,8 +109,8 @@
 
 	// the sheet's own pickers keep it open while the native picker is up; it closes once files arrive
 	const canPickFiles = $derived(!!chatFormActions.onFilesSelect);
-	// the camera only makes sense for a model that can see what it gives
-	const canUseCamera = $derived(chatFormActions.hasVisionModality && canPickFiles);
+	// images are accepted as prompts/sources even without a vision projector
+	const canUseCamera = $derived(canPickFiles);
 
 	const toolsPanel = useToolsPanel();
 	const allGroups = $derived([...toolsPanel.categoryGroups, ...toolsPanel.mcpGroups]);

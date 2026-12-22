@@ -3,7 +3,7 @@
 	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import type { GenerateImageOptions } from '#lib/services/index.ts';
+	import { isGenerateImageRequestValid, type GenerateImageOptions } from '#lib/services/index.ts';
 	import { chatStore, conversationsStore, deviceStore, settingsStore } from '#lib/stores/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -83,19 +83,23 @@
 	}
 
 	async function handleGenerateImage(options?: GenerateImageOptions) {
-		if (!message.trim() || disabled || hasLoadingAttachments || isLoading) return false;
+		const prompt = message.trim();
+
+		if (!isGenerateImageRequestValid(prompt, options) || disabled || hasLoadingAttachments || isLoading)
+			return false;
 
 		if (!chatFormRef?.checkModelSelected()) return false;
 
-		const prompt = message.trim();
-
+		const files = [...uploadedFiles];
 		message = '';
+		uploadedFiles = [];
 		clearDraft();
 
 		const success = await onGenerateImage?.(prompt, options);
 
 		if (!success) {
 			message = prompt;
+			uploadedFiles = files;
 			await tick();
 		}
 

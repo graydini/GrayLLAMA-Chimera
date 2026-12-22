@@ -34,4 +34,8 @@ std::unique_ptr<server_http_res> server_jeveration_load(
         const std::string & model_name,
         const std::string & body);
 
+// Add the Jeveration GPU engine footprint to the memory-fit target for the CUDA
+// device it will use, so automatic context fitting leaves room for it on any backbone.
+void server_jeveration_reserve_gpu_memory(common_params & params, const std::string & model_name);
+
 void server_jeveration_shutdown();

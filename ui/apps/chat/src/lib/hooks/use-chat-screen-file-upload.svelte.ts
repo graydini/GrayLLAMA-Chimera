@@ -11,7 +11,7 @@ import { processFilesToChatUploaded } from '#lib/utils/browser-only.ts';
 import { filterFilesByModalities, isFileTypeSupported } from '#lib/utils/index.ts';
 
 interface UseChatScreenFileUploadOptions {
-	capabilities: () => { hasVision: boolean; hasAudio: boolean; hasVideo: boolean };
+	capabilities: () => { hasAudio: boolean; hasVideo: boolean };
 	activeModelId: () => string | null | undefined;
 }
 
@@ -51,10 +51,8 @@ export function useChatScreenFileUpload(options: UseChatScreenFileUploadOptions)
 		const allUnsupportedFiles = [...generallyUnsupported, ...unsupportedFiles];
 
 		if (allUnsupportedFiles.length > 0) {
-			const supportedTypes: string[] = ['text files', 'PDFs'];
+			const supportedTypes: string[] = ['text files', 'PDFs', 'images'];
 			const caps = options.capabilities();
-
-			if (caps.hasVision) supportedTypes.push('images');
 
 			if (caps.hasAudio) supportedTypes.push('audio files');
 

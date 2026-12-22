@@ -31,6 +31,7 @@
 	} from '#lib/constants/index.ts';
 	import type { GenerateImageOptions } from '#lib/services/index.ts';
 	import {
+		AttachmentType,
 		ContentPartType,
 		FileExtensionText,
 		KeyboardKey,
@@ -294,9 +295,20 @@
 		(attachments && attachments.length > 0) || (uploadedFiles && uploadedFiles.length > 0)
 	);
 	let canSubmit = $derived(value.trim().length > 0 || hasAttachments);
+	let hasImageSource = $derived(
+		uploadedFiles.some((file) => file.file.type.startsWith('image/')) ||
+			conversationsStore.activeMessages.some((message) =>
+				message.extra?.some(
+					(extra: DatabaseMessageExtra) =>
+						extra.type === AttachmentType.IMAGE &&
+						'base64Url' in extra &&
+						Boolean(extra.base64Url)
+				)
+			)
+	);
 	let canGenerateImage = $derived(
 		!!onGenerateImage &&
-			value.trim().length > 0 &&
+			(value.trim().length > 0 || hasImageSource) &&
 			!disabled &&
 			!isLoading &&
 			!hasLoadingAttachments &&
@@ -969,6 +981,7 @@
 						isVoiceRefining={voice.isRefining}
 						micWarning={micUnavailableReason ?? micError}
 						canGenerateImage={canGenerateImage}
+						hasPrompt={value.trim().length > 0}
 						onFileUpload={handleFileUpload}
 						onFilesSelect={handleFileSelect}
 						onGenerateImage={onGenerateImage ? generateImage : undefined}

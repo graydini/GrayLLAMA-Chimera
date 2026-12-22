@@ -38,8 +38,9 @@ export function isFileTypeSupportedByModel(
 			return true;
 
 		case FileTypeCategory.IMAGE:
-			// Images require vision support
-			return capabilities.hasVision;
+			// Images are always accepted: Jeveration image tasks use the image as the
+			// prompt/source and do not require a vision projector on the chat model.
+			return true;
 
 		case FileTypeCategory.AUDIO:
 			// Audio files require audio support
@@ -72,7 +73,7 @@ export function filterFilesByModalities(
 	const supportedFiles: File[] = [];
 	const unsupportedFiles: File[] = [];
 	const modalityReasons: Record<string, string> = {};
-	const { hasAudio, hasVideo, hasVision } = capabilities;
+	const { hasAudio, hasVideo } = capabilities;
 
 	for (const file of files) {
 		const category = getFileTypeCategory(file.type);
@@ -82,11 +83,7 @@ export function filterFilesByModalities(
 
 		switch (category) {
 			case FileTypeCategory.IMAGE:
-				if (!hasVision) {
-					isSupported = false;
-					reason = 'Images require a vision-capable model';
-				}
-
+				// Images are always accepted (normal chat or Jeveration source image).
 				break;
 
 			case FileTypeCategory.AUDIO:
@@ -141,7 +138,7 @@ export function generateModalityErrorMessage(
 ): string {
 	if (unsupportedFiles.length === 0) return '';
 
-	const { hasAudio, hasVideo, hasVision } = capabilities;
+	const { hasAudio, hasVideo } = capabilities;
 
 	let message: string;
 
@@ -157,9 +154,7 @@ export function generateModalityErrorMessage(
 	}
 
 	// Add helpful information about what is supported
-	const supportedTypes: string[] = ['text files', 'PDFs'];
-
-	if (hasVision) supportedTypes.push('images');
+	const supportedTypes: string[] = ['text files', 'PDFs', 'images'];
 
 	if (hasAudio) supportedTypes.push('audio files');
 

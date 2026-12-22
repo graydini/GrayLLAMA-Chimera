@@ -22,8 +22,10 @@ Jeveration image head, codec and LoRA adapter use GrayLLAMA's own ggml/llama.cpp
 is no Python backend and no second model loader.
 
 - Endpoints: `POST /generate` and `POST /v1/generate`. Send `prompt` and optional `model`,
-  `seed`, `width`, `height`; `task` defaults to `text_to_image`. In router mode, `model`
-  (or the legacy `backbone` field) selects the child backbone.
+  `seed`, `width`, `height`; `task` defaults to `text_to_image`, or `image_to_image` when
+  `image_b64` is supplied without `task`. `image_to_image` and `dense` accept an image without
+  prompt text; only `text_to_image` requires a prompt. In router mode, `model` (or the legacy
+  `backbone` field) selects the child backbone.
 - Chat page: the composer has a **Generate image** button, and the `generate_image` chat tool
   lets the model generate images by itself. The tool is disabled by default, like the other
   optional tools; enable it in the tools menu for a chat or globally.

@@ -26,7 +26,11 @@ import {
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
-import { ChatService, type GenerateImageOptions } from '#lib/services/chat.service.ts';
+	import {
+		ChatService,
+		isGenerateImageRequestValid,
+		type GenerateImageOptions
+	} from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -836,7 +840,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	async generateImage(prompt: string, options?: GenerateImageOptions): Promise<boolean> {
 		const text = prompt.trim();
 
-		if (!text) return false;
+		if (!isGenerateImageRequestValid(text, options)) return false;
 
 		const activeConv = conversationsStore.activeConversation;
 
@@ -872,14 +876,26 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				currentConv,
 				isNewConversation
 			);
+			const userExtras: DatabaseMessageExtra[] | undefined = options?.imageB64
+				? [
+						{
+							base64Url: options.imageB64,
+							name: options.sourceName ?? 'source-image.png',
+							referenceOnly: true,
+							type: AttachmentType.IMAGE
+						}
+					]
+				: undefined;
 			const userMessage = await this.addMessage(
 				MessageRole.USER,
 				text,
 				MessageType.TEXT,
-				parentIdForUserMessage ?? '-1'
+				parentIdForUserMessage ?? '-1',
+				userExtras
 			);
 
-			if (isNewConversation) await conversationsStore.applyTitleFromContent(currentConv.id, text);
+			if (isNewConversation && text)
+				await conversationsStore.applyTitleFromContent(currentConv.id, text);
 
 			const assistantMessage = await this.createAssistantMessage(userMessage.id);
 

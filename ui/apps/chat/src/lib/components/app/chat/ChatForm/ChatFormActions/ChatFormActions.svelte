@@ -25,6 +25,7 @@
 	interface Props {
 		canGenerateImage?: boolean;
 		canSend?: boolean;
+		hasPrompt?: boolean;
 		class?: string;
 		disabled?: boolean;
 		/** Lay the actions out in the row around them, the add button first, the rest last. */
@@ -66,6 +67,7 @@
 	let {
 		canGenerateImage = false,
 		canSend = false,
+		hasPrompt = true,
 		class: className = '',
 		disabled = false,
 		inline = false,
@@ -214,6 +216,7 @@
 			<ChatFormGenerateImageMenu
 				{canGenerateImage}
 				{disabled}
+				{hasPrompt}
 				{onGenerateImage}
 				{uploadedFiles}
 			/>

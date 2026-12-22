@@ -742,6 +742,7 @@ jev_engine * jev_engine_load(const jev_engine_params & p, std::string & err) {
     lcp.n_threads = p.n_threads;
     lcp.n_threads_batch = p.n_threads;
     lcp.embeddings = true;
+    lcp.embeddings_only = true;
     lcp.pooling_type = LLAMA_POOLING_TYPE_NONE;
     e->ctx = llama_init_from_model(e->model, lcp);
     if (!e->ctx) {

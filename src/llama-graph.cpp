@@ -5948,8 +5948,8 @@ void llm_graph_context::build_pooling(
 }
 
 void llm_graph_context::build_logits() const {
-    // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
-    if (cparams.embeddings && pooling_type != LLAMA_POOLING_TYPE_NONE) {
+    // a pooled embeddings context outputs one vector per sequence, and embeddings_only contexts never need logits, so their graphs skip the LM head
+    if (cparams.embeddings && (cparams.embeddings_only || pooling_type != LLAMA_POOLING_TYPE_NONE)) {
         res->t_logits = nullptr;
     }
 

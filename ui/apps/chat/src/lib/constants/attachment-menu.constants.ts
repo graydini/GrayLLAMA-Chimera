@@ -14,8 +14,7 @@ export const ATTACHMENT_FILE_ITEMS: AttachmentMenuItem[] = [
 	{
 		action: AttachmentAction.FILE_UPLOAD,
 		class: 'images-button',
-		disabledTooltip: 'Image processing requires a vision model',
-		enabledWhen: AttachmentItemEnabledWhen.HAS_VISION_MODALITY,
+		enabledWhen: AttachmentItemEnabledWhen.ALWAYS,
 		icon: FILE_TYPE_ICONS.image,
 		id: AttachmentMenuItemId.IMAGES,
 		label: 'Images'

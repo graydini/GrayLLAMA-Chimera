@@ -20,6 +20,7 @@
 	interface Props {
 		canGenerateImage?: boolean;
 		disabled?: boolean;
+		hasPrompt?: boolean;
 		uploadedFiles?: ChatUploadedFile[];
 		onGenerateImage?: (options?: GenerateImageOptions) => void;
 	}
@@ -27,15 +28,18 @@
 	let {
 		canGenerateImage = false,
 		disabled = false,
+		hasPrompt = true,
 		uploadedFiles = [],
 		onGenerateImage
 	}: Props = $props();
 
-	const TASK_LABELS: Record<GenerateImageTask, string> = {
+	const TASK_LABELS: Record<GenerateImageTask | 'auto', string> = {
+		auto: 'Auto (from prompt or image)',
 		dense: 'Dense prediction (seg / depth / normal)',
 		image_to_image: 'Image to image (edit)',
 		text_to_image: 'Text to image'
 	};
+	const TASK_OPTIONS: readonly (GenerateImageTask | 'auto')[] = ['auto', ...GENERATE_IMAGE_TASKS];
 
 	const I2I_TASK_LABELS: Record<GenerateImageI2ITask, string> = {
 		anime: 'Anime style',
@@ -49,12 +53,13 @@
 	interface SourceOption {
 		key: string;
 		label: string;
+		name: string;
 		dataUrl?: string;
 		file?: File;
 	}
 
 	let open = $state(false);
-	let task = $state<GenerateImageTask>('text_to_image');
+	let task = $state<GenerateImageTask | 'auto'>('auto');
 	let i2iTask = $state<GenerateImageI2ITask>('hed');
 	let sourceKey = $state('');
 	let caption = $state('');
@@ -73,7 +78,8 @@
 			options.push({
 				file: uploaded.file,
 				key: `file:${uploaded.id}`,
-				label: `Attached: ${uploaded.name}`
+				label: `Attached: ${uploaded.name}`,
+				name: uploaded.name
 			});
 		}
 
@@ -96,7 +102,8 @@
 				options.push({
 					dataUrl,
 					key: `conversation:${messages[mi].id}:${ei}`,
-					label: `Conversation: ${extra.name || 'image'}`
+					label: `Conversation: ${extra.name || 'image'}`,
+					name: extra.name || 'image.png'
 				});
 			}
 		}
@@ -107,13 +114,28 @@
 	let selectedSource = $derived(
 		sourceOptions.find((option) => option.key === sourceKey) ?? sourceOptions[0]
 	);
-	let usesSource = $derived(task !== 'text_to_image');
+	// Auto takes its inputs as they are: text when there is a prompt, the image when
+	// there is only an image. It does not change the selected mode in the menu.
+	let usesSource = $derived(
+		task === 'image_to_image' || task === 'dense' || (task === 'auto' && !hasPrompt)
+	);
+	let resolvedTask = $derived.by((): GenerateImageTask =>
+		task === 'auto' ? (usesSource ? 'image_to_image' : 'text_to_image') : task
+	);
 	let showCaption = $derived(
 		task === 'image_to_image' && (i2iTask === 'hed' || i2iTask === 'depth')
 	);
-	let canSubmit = $derived(
-		canGenerateImage && !disabled && !isPreparing && (!usesSource || !!selectedSource)
-	);
+	let canSubmit = $derived.by(() => {
+		if (!canGenerateImage || disabled || isPreparing) return false;
+		if (task === 'text_to_image') return hasPrompt;
+		if (task === 'auto') return hasPrompt || !!selectedSource;
+
+		return !!selectedSource;
+	});
+
+	function handleTaskChange(value: string) {
+		task = value as GenerateImageTask | 'auto';
+	}
 
 	function parseNumber(raw: string): number | undefined {
 		const trimmed = raw.trim();
@@ -142,11 +164,11 @@
 
 		try {
 			const options: GenerateImageOptions = {
-				keepTokens: task !== 'dense' && keepTokens,
-				task
+				keepTokens: resolvedTask !== 'dense' && keepTokens,
+				task: resolvedTask
 			};
 
-			if (task !== 'dense') {
+			if (resolvedTask !== 'dense') {
 				const parsedSeed = parseNumber(seed);
 				const parsedWidth = parseNumber(width);
 				const parsedHeight = parseNumber(height);
@@ -156,7 +178,7 @@
 				if (parsedHeight !== undefined) options.height = parsedHeight;
 			}
 
-			if (task === 'image_to_image') {
+			if (resolvedTask === 'image_to_image') {
 				options.i2iTask = i2iTask;
 
 				if (showCaption && caption.trim()) options.caption = caption.trim();
@@ -172,6 +194,7 @@
 				if (!dataUrl) return;
 
 				options.imageB64 = dataUrl;
+				options.sourceName = selectedSource.name;
 			}
 
 			open = false;
@@ -214,7 +237,8 @@
 			<div class="flex flex-col gap-0.5">
 				<h2 class="text-body-sm font-medium">Generate image</h2>
 				<p class="text-caption text-muted-foreground">
-					Uses the message text as the prompt (or caption for image-to-image).
+					Uses the message text as the prompt, or an attached image for image-to-image or
+					dense prediction.
 				</p>
 			</div>
 
@@ -222,7 +246,7 @@
 				<span class="text-caption text-muted-foreground">Task</span>
 
 				<Select.Root
-					onValueChange={(value) => value && (task = value as GenerateImageTask)}
+					onValueChange={(value) => value && handleTaskChange(value)}
 					type="single"
 					value={task}
 				>
@@ -231,7 +255,7 @@
 					</Select.Trigger>
 
 					<Select.Content>
-						{#each GENERATE_IMAGE_TASKS as option (option)}
+						{#each TASK_OPTIONS as option (option)}
 							<Select.Item label={TASK_LABELS[option]} value={option}>
 								{TASK_LABELS[option]}
 							</Select.Item>

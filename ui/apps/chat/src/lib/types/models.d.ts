@@ -80,7 +80,6 @@ export interface ModelSidecarBadge {
 
 /** Modality capabilities for file validation. */
 export interface ModalityCapabilities {
-	hasVision: boolean;
 	hasAudio: boolean;
 	hasVideo: boolean;
 }

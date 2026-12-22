@@ -473,9 +473,21 @@ struct llama_model * llama_model_init_from_user(
     return llama_model_load_from_file_impl(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, /*file*/ nullptr, params);
 }
 
+struct llama_gguf_part_guard {
+    std::string prev = gguf_get_part();
+    bool active = false;
+    void set(const char * part) { active = true; gguf_set_part(part); }
+    ~llama_gguf_part_guard() { if (active) gguf_set_part(prev.c_str()); }
+};
+
 struct llama_model * llama_model_load_from_file(
         const char * path_model,
         struct llama_model_params params) {
+    // a Teveration one-file model presents its backbone part when loaded as a model
+    llama_gguf_part_guard part_guard;
+    if (path_model && gguf_get_part()[0] == '\0' && gguf_file_is_single(path_model)) {
+        part_guard.set("backbone");
+    }
     std::vector<std::string> splits = {};
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
 }

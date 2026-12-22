@@ -65,6 +65,50 @@ is no Python backend and no second model loader.
   `from_photo=true` for `hed`/`depth` needs the external HED / Depth Anything annotators, which
   are not part of the native engine; it returns a 400 error asking for a prepared edge/depth map.
 
+## Teveration-2 single-file image generation
+
+**Teveration-2 is supported natively as a single GGUF file.** A Teveration-2 file
+(`https://huggingface.co/DmitrofNET/Teveration-2`, metadata `single.version`) contains the
+backbone, its LoRA adapter, the image head, decoder and CLIP text tower, and the vision tower
+all in one file. When that file is the active model, `llama-server` runs `/generate` and
+`/v1/generate` through GrayLLAMA's native Teveration engine, using the server's already
+loaded backbone and the same GGUF for every other part. No Python runner is used.
+
+- **The separate Jeveration parts are toggled off automatically.** With a single-file model
+the server ignores `JEVERATION_HEAD`, `JEVERATION_CODEC`, `JEVERATION_LORA`, `JEVERATION_CLIP`,
+`JEVERATION_BRIDGE`, `JEVERATION_BRIDGE_DIR` and the server's `--mmproj`: it does not load
+or require them, and image input is decoded without an mtmd projector. The vision tower comes
+from the file's `mmproj` part; a file without that part is text-to-image only.
+- Set `JEVERATION_ENGINE=auto` (default) to select Teveration when the active model has
+`single.version` and the Jeveration parts otherwise. `JEVERATION_ENGINE=teveration` or
+`JEVERATION_ENGINE=jeveration` forces one engine. Responses include `"engine": "teveration"`
+or `"engine": "jeveration"`.
+- **Tasks:** `POST /generate` / `POST /v1/generate` accepts the same body as Jeveration:
+`text_to_image` (`prompt`), `image_to_image` (`image_b64`, `i2i_task` one of `hed`, `depth`,
+`colorize`, `anime`, `ghibli`, `watercolor`, optional `caption`) and `dense` (`image_b64`,
+returns rendered Segmentation, Depth and Normals views). `seed`, `width` and `height` work
+as before (`width`/`height` fit the 512×512 result after generation). Dense output is
+returned at the uploaded picture size, capped at 1024 px on the long side. The chat
+**Generate image** button and `generate_image` tool use the same endpoint.
+- **Model file:** put the Teveration-2 GGUF in the router's `--models-dir` with a `.gguf`
+filename so `/v1/models` lists it. If the file was saved as `Teveration-2.gguf?download=true`,
+add a symlink `Teveration-2.gguf` to it (keeps the original download); add a router preset
+with a small `ctx-size` (Teveration's backbone context is 1024 tokens) and `--models-max 1`
+on the 1070. The server reserves the image + adapter + vision part sizes plus 2 GiB in the
+fit target so automatic context fitting leaves room for them.
+- **Runtime:** GPU only, no CPU fallback. The backbone context uses `n_ctx=1024`,
+`n_batch=n_ubatch=512`, `n_outputs_max=432`, `embeddings_only=true` (no LM head); text tokens
+use one position and image/decision embeddings use the three-axis `(t, h, w)` M-RoPE
+positions; the decision block runs in one non-causal batch. Part filtering is done in
+GrayLLAMA's GGUF loader (`gguf_set_part`), with automatic part selection in the model and
+adapter loaders and around the shared mtmd vision loader for single-file models.
+- **Knobs:** `TEVERATION_FLASH_ATTN=1` enables flash attention (plain attention by default);
+`GGML_CUDA_Q_MMQ_MAX_BATCH` defaults to `0` for Teveration so Q4_0/Q8_0 adapter weights use
+repeatable dequant + cuBLAS instead of MMQ tiles (set a batch size to re-enable MMQ);
+`GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH` keeps GrayLLAMA's own PTQ1_0 default. The Teveration
+runtime files (`tools/jeveration/teveration_*`) are ported from
+`DmitrofNETDev/Teveration-2` (Apache-2.0).
+
 ## What is in here
 
 ### Metal

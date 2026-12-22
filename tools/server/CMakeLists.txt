@@ -61,6 +61,13 @@ add_library(${TARGET}
     ../jeveration/engine.h
     ../jeveration/codec.cpp
     ../jeveration/codec.h
+    ../jeveration/teveration.cpp
+    ../jeveration/teveration.h
+    ../jeveration/teveration_image.cpp
+    ../jeveration/teveration_image.h
+    ../jeveration/teveration_clip_bpe.cpp
+    ../jeveration/teveration_clip_bpe.h
+    ../jeveration/teveration_util.h
     server-connect.cpp
     server-connect.h
     server-http.cpp
@@ -75,6 +82,7 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ../mtmd ../jeveration ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/tools)
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE vendor::stb)
 
 add_dependencies(${TARGET} llama-ui-assets)
 

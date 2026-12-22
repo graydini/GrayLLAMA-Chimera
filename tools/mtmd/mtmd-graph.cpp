@@ -88,6 +88,11 @@ ggml_tensor * mtmd_graph::resize_position_embeddings(uint32_t interpolation_mode
 
     GGML_ASSERT(pos_embd);
 
+    // some converted checkpoints store the learned position embeddings in F16; interpolation runs in F32
+    if (pos_embd->type != GGML_TYPE_F32) {
+        pos_embd = ggml_cast(ctx0, pos_embd, GGML_TYPE_F32);
+    }
+
     if (height == n_per_side && width == n_per_side) {
         return pos_embd;
     }

@@ -80,6 +80,12 @@ extern "C" {
     // callback to simulate or wrap a FILE pointer - read up to `len` bytes at `offset` into `output` and return the number of bytes read
     typedef size_t (*gguf_reader_callback_t)(void * userdata, void * output, uint64_t offset, size_t len);
 
+    // One-file models (Teveration): name the part ("backbone", "adapter", "image", "mmproj") that the next gguf_init_*
+    // calls present as a file of its own; "" or NULL turns it off. Files without the key "single.version" are read as they are.
+    GGML_API void        gguf_set_part(const char * part);
+    GGML_API const char * gguf_get_part(void);
+    GGML_API bool        gguf_file_is_single(const char * fname);
+
     GGML_API struct gguf_context * gguf_init_empty(void);
     GGML_API struct gguf_context * gguf_init_from_file_ptr(FILE * file, struct gguf_init_params params);
     GGML_API struct gguf_context * gguf_init_from_file(const char * fname, struct gguf_init_params params);

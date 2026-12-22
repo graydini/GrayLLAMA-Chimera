@@ -12,7 +12,9 @@
 #include "common.h"
 #include "ggml-backend.h"
 #include "jeveration/engine.h"
+#include "jeveration/teveration.h"
 #include "json.h"
+#include "stb/stb_image.h"
 #include "llama.h"
 #include "log.h"
 #include "mtmd-helper.h"
@@ -35,9 +37,11 @@ namespace {
 struct jeveration_server_runtime {
     std::mutex mutex;
     jev_engine * engine = nullptr;
+    tev_engine * tev = nullptr;
     llama_model * shared_model = nullptr;
     mtmd_context * mctx = nullptr;
     std::string model_name;
+    std::string mode;
 };
 
 jeveration_server_runtime & jeveration_runtime() {
@@ -121,6 +125,26 @@ std::string jev_find_bridge(const common_params & params, const std::string & mo
     return {};
 }
 
+std::string jev_active_model_path(const common_params & params, const std::string & model_name) {
+    if (!params.model.path.empty()) {
+        return params.model.path;
+    }
+    return model_name;
+}
+
+bool jev_use_teveration(const common_params & params, const std::string & model_name) {
+    if (const char * mode = std::getenv("JEVERATION_ENGINE")) {
+        if (*mode) {
+            std::string m(mode);
+            std::transform(m.begin(), m.end(), m.begin(),
+                    [](unsigned char c) { return (char) std::tolower(c); });
+            if (m == "jeveration") return false;
+            if (m == "teveration") return true;
+        }
+    }
+    return tev_is_single_file(jev_active_model_path(params, model_name));
+}
+
 // caller holds runtime mutex
 jev_engine * ensure_engine_locked(
         jeveration_server_runtime & rt,
@@ -129,7 +153,7 @@ jev_engine * ensure_engine_locked(
         mtmd_context * mctx,
         const std::string & model_name,
         std::string & err) {
-    if (rt.engine && rt.shared_model == model && rt.mctx == mctx) {
+    if (rt.engine && rt.shared_model == model && rt.mctx == mctx && rt.mode == "jeveration") {
         return rt.engine;
     }
     if (!model) {
@@ -140,6 +164,11 @@ jev_engine * ensure_engine_locked(
         jev_engine_free(rt.engine);
         rt.engine = nullptr;
     }
+    if (rt.tev) {
+        tev_engine_free(rt.tev);
+        rt.tev = nullptr;
+    }
+    rt.mode.clear();
     jev_engine_params ep;
     ep.shared_model = model;
     ep.mctx = mctx;
@@ -158,9 +187,53 @@ jev_engine * ensure_engine_locked(
     rt.shared_model = model;
     rt.mctx = mctx;
     rt.model_name = model_name;
+    rt.mode = "jeveration";
     LOG_INF("jeveration: native engine ready on backbone '%s' (vision %s)\n",
             model_name.c_str(), mctx ? "on" : "off");
     return rt.engine;
+}
+
+// caller holds runtime mutex
+tev_engine * ensure_teveration_locked(
+        jeveration_server_runtime & rt,
+        const common_params & params,
+        llama_model * model,
+        const std::string & model_name,
+        const std::string & model_path,
+        std::string & err) {
+    if (rt.tev && rt.shared_model == model && rt.mode == "teveration") {
+        return rt.tev;
+    }
+    if (!model) {
+        err = "llama-server has no loaded model to use as the Teveration backbone";
+        return nullptr;
+    }
+    if (rt.tev) {
+        tev_engine_free(rt.tev);
+        rt.tev = nullptr;
+    }
+    if (rt.engine) {
+        jev_engine_free(rt.engine);
+        rt.engine = nullptr;
+    }
+    rt.mode.clear();
+    tev_engine_params ep;
+    ep.model_path = model_path;
+    ep.shared_model = model;
+    ep.n_gpu_layers = 99;
+    ep.n_threads = std::max(1, params.cpuparams.n_threads);
+    ep.use_gpu = true;
+    rt.tev = tev_engine_load(ep, err);
+    if (!rt.tev) {
+        return nullptr;
+    }
+    rt.shared_model = model;
+    rt.mctx = nullptr;
+    rt.model_name = model_name;
+    rt.mode = "teveration";
+    LOG_INF("jeveration: Teveration-2 single-file engine ready on backbone '%s' (device %s, vision %s); separate Jeveration parts and --mmproj are off\n",
+            model_name.c_str(), tev_engine_backend_name(rt.tev).c_str(), tev_engine_has_vision(rt.tev) ? "on" : "off");
+    return rt.tev;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +371,37 @@ bool jev_decode_image_b64(mtmd_context * mctx, const std::string & b64,
     return true;
 }
 
+bool jev_decode_image_b64_stb(const std::string & b64, jev_decoded_image & out, std::string & err) {
+    if (b64.empty()) {
+        err = "Upload an image first.";
+        return false;
+    }
+    std::string data = b64;
+    const size_t comma = data.find(',');
+    if (comma != std::string::npos) {
+        data = data.substr(comma + 1);
+    }
+    std::string raw;
+    try {
+        raw = base64::decode(data);
+    } catch (const std::exception & e) {
+        err = std::string("Could not read the uploaded image: ") + e.what();
+        return false;
+    }
+    int w = 0, h = 0, comp = 0;
+    unsigned char * px = stbi_load_from_memory((const unsigned char *) raw.data(), (int) raw.size(), &w, &h, &comp, 3);
+    if (!px || w <= 0 || h <= 0) {
+        if (px) stbi_image_free(px);
+        err = "Could not read the uploaded image.";
+        return false;
+    }
+    out.w = w;
+    out.h = h;
+    out.rgb.assign(px, px + (size_t) w * h * 3);
+    stbi_image_free(px);
+    return true;
+}
+
 double jev_cubic_weight(double t) {
     t = std::fabs(t);
     const double a = -0.5;
@@ -383,7 +487,89 @@ void jev_to_gray(std::vector<uint8_t> & rgb) {
     }
 }
 
+void jev_render_tev_dense(const tev_dense_result & r, const std::vector<uint8_t> & pic,
+                          std::vector<std::vector<uint8_t>> & views, std::string & classes,
+                          float & depth_min, float & depth_max) {
+    static const uint8_t palette[13][3] = {
+        {230, 159, 0}, {204, 121, 167}, {240, 228, 186}, {213, 94, 0}, {166, 118, 82},
+        {86, 180, 233}, {0, 158, 115}, {240, 200, 60}, {180, 70, 110}, {120, 90, 200},
+        {40, 40, 40}, {200, 205, 215}, {110, 200, 230},
+    };
+    static const float ramp[5][3] = {
+        {252.0f, 253.0f, 191.0f}, {252.0f, 137.0f, 97.0f}, {183.0f, 55.0f, 121.0f},
+        {81.0f, 18.0f, 124.0f}, {0.0f, 0.0f, 4.0f},
+    };
+    const size_t px = (size_t) r.width * r.height;
+    views.assign(3, std::vector<uint8_t>(px * 3, 0));
+    if (r.seg.size() == px) {
+        uint32_t mask = 0;
+        for (size_t i = 0; i < px; ++i) {
+            const int cls = r.seg[i] % 13;
+            mask |= 1u << cls;
+            for (int c = 0; c < 3; ++c) {
+                const float src = i * 3 + c < pic.size() ? (float) pic[i * 3 + c] : 0.0f;
+                views[0][i * 3 + c] = (uint8_t) std::clamp<long>(
+                        std::lround(0.85f * (float) palette[cls][c] + 0.15f * src), 0, 255);
+            }
+        }
+        for (int i = 0; i < 13; ++i) {
+            if (mask & (1u << i)) {
+                if (!classes.empty()) classes += ", ";
+                classes += i < (int) r.classes.size() ? r.classes[i] : NYU13[i];
+            }
+        }
+    }
+    depth_min = depth_max = 0.0f;
+    if (r.depth.size() == px && px > 0) {
+        std::vector<float> sorted = r.depth;
+        std::sort(sorted.begin(), sorted.end());
+        const float lo = sorted[(size_t) (0.02 * (double) (px - 1))];
+        const float hi = sorted[(size_t) (0.98 * (double) (px - 1))];
+        const float span = std::max(hi - lo, 1e-3f);
+        depth_min = sorted.front();
+        depth_max = sorted.back();
+        for (size_t i = 0; i < px; ++i) {
+            const float t = std::clamp((r.depth[i] - lo) / span, 0.0f, 1.0f) * 4.0f;
+            const int k = std::min((int) t, 3);
+            const float frac = t - (float) k;
+            for (int c = 0; c < 3; ++c) {
+                const float val = ramp[k][c] * (1.0f - frac) + ramp[k + 1][c] * frac;
+                views[1][i * 3 + c] = (uint8_t) std::clamp<long>(std::lround(val), 0, 255);
+            }
+        }
+    }
+    if (r.normal.size() == px * 3) {
+        for (size_t i = 0; i < px * 3; ++i) {
+            const float v = std::clamp(r.normal[i], -1.0f, 1.0f);
+            views[2][i] = (uint8_t) std::clamp<long>(std::lround((v + 1.0f) * 127.5f), 0, 255);
+        }
+    }
+}
+
 } // namespace
+
+void server_jeveration_prepare_model(common_params & params, const std::string & model_name) {
+    tev_single_info sinfo;
+    if (!tev_is_single_file(jev_active_model_path(params, model_name), &sinfo)) {
+        return;
+    }
+    if (!params.mmproj.path.empty() || !params.mmproj.url.empty()) {
+        LOG_INF("jeveration: Teveration single-file model: ignoring separate --mmproj '%s'\n",
+                params.mmproj.path.c_str());
+    }
+    // the vision tower is read from the model's own mmproj part; never load a sidecar projector
+    params.mmproj = {};
+    params.no_mmproj = true;
+    // GrayLLAMA's CUDA Q4_0/Q8_0 MMQ tiles are not repeatable for the Teveration adapter; arm the
+    // dequantize + cuBLAS route before the server warms up the backbone (where the MMQ limit is cached).
+    if (!std::getenv("GGML_CUDA_Q_MMQ_MAX_BATCH")) {
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_Q_MMQ_MAX_BATCH", "0");
+#else
+        setenv("GGML_CUDA_Q_MMQ_MAX_BATCH", "0", 1);
+#endif
+    }
+}
 
 void server_jeveration_reserve_gpu_memory(common_params & params, const std::string & model_name) {
     if (!params.fit_params || params.n_ctx != 0 || params.fit_params_target.empty()) {
@@ -410,8 +596,6 @@ void server_jeveration_reserve_gpu_memory(common_params & params, const std::str
         return;
     }
 
-    const std::string head  = jev_path("JEVERATION_HEAD",  jev_home_path("jeveration-gguf/jeveration-head.gguf"));
-    const std::string codec = jev_path("JEVERATION_CODEC", jev_home_path("jeveration-gguf/jeveration-codec.gguf"));
     auto regular_size = [](const std::string & path) -> size_t {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec)) {
@@ -420,6 +604,23 @@ void server_jeveration_reserve_gpu_memory(common_params & params, const std::str
         const auto size = std::filesystem::file_size(path, ec);
         return ec ? 0 : (size_t) size;
     };
+
+    tev_single_info sinfo;
+    if (tev_is_single_file(jev_active_model_path(params, model_name), &sinfo)) {
+        size_t reserve = 0;
+        if (sinfo.has_image)   reserve += (size_t) sinfo.image_size;
+        if (sinfo.has_adapter) reserve += (size_t) sinfo.adapter_size;
+        if (sinfo.has_mmproj)  reserve += (size_t) sinfo.mmproj_size;
+        // the image head, adapter, vision tower and their scratch buffers run beside the shared backbone
+        reserve += (size_t) 2048 * 1024 * 1024;
+        params.fit_params_target[dev_index] += reserve;
+        LOG_INF("jeveration: Teveration single-file model: reserving %.0f MiB in the fit target for the image+adapter+vision parts\n",
+                (double) reserve / (1024.0 * 1024.0));
+        return;
+    }
+
+    const std::string head  = jev_path("JEVERATION_HEAD",  jev_home_path("jeveration-gguf/jeveration-head.gguf"));
+    const std::string codec = jev_path("JEVERATION_CODEC", jev_home_path("jeveration-gguf/jeveration-codec.gguf"));
     const size_t head_bytes  = regular_size(head);
     const size_t codec_bytes = regular_size(codec);
     if (head_bytes == 0 || codec_bytes == 0) {
@@ -448,9 +649,14 @@ void server_jeveration_shutdown() {
         jev_engine_free(rt.engine);
         rt.engine = nullptr;
     }
+    if (rt.tev) {
+        tev_engine_free(rt.tev);
+        rt.tev = nullptr;
+    }
     rt.shared_model = nullptr;
     rt.mctx = nullptr;
     rt.model_name.clear();
+    rt.mode.clear();
 }
 
 std::unique_ptr<server_http_res> server_jeveration_backends(
@@ -461,7 +667,9 @@ std::unique_ptr<server_http_res> server_jeveration_backends(
     (void) params;
     (void) model;
     (void) mctx;
+    const bool tev_mode = jev_use_teveration(params, model_name);
     const json out = {
+        {"engine", tev_mode ? "teveration" : "jeveration"},
         {"backbones", json::array({json{{"id", model_name}, {"name", model_name}, {"current", true}}})},
         {"default", model_name},
         {"current", model_name},
@@ -493,7 +701,7 @@ std::unique_ptr<server_http_res> server_jeveration_load(
                 "backbone '" + backbone +
                 "' is not the model served here; choose it with the model field through the router");
     }
-    return make_json(200, json{{"ok", true}, {"backbone", model_name}, {"name", model_name}, {"gpu", nullptr}});
+    return make_json(200, json{{"ok", true}, {"engine", jev_use_teveration(params, model_name) ? "teveration" : "jeveration"}, {"backbone", model_name}, {"name", model_name}, {"gpu", nullptr}});
 }
 
 std::unique_ptr<server_http_res> server_jeveration_generate(
@@ -517,6 +725,8 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
     if (task != "text_to_image" && task != "image_to_image" && task != "dense") {
         return make_error(ERROR_TYPE_INVALID_REQUEST, "Unknown task: " + task);
     }
+    const bool tev_mode = jev_use_teveration(params, model_name);
+    const std::string model_path = jev_active_model_path(params, model_name);
     // dense prediction returns maps, not generated image tokens
     const bool keep_tokens = task != "dense" && json_value(req, "keep_tokens", false);
 
@@ -550,15 +760,25 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
         {
             auto & rt = jeveration_runtime();
             std::lock_guard<std::mutex> lock(rt.mutex);
-            jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
-            if (!eng) {
-                return make_error(ERROR_TYPE_SERVER, err);
+            if (tev_mode) {
+                tev_engine * eng = ensure_teveration_locked(rt, params, model, model_name, model_path, err);
+                if (!eng) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                if (!tev_engine_t2i(eng, prompt.c_str(), seed, rgb.data(), codes.data(), err)) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+            } else {
+                jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
+                if (!eng) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                if (!jev_engine_t2i(eng, prompt.c_str(), seed, rgb.data(), codes.data(), keep_tokens, err)) {
+                    jev_engine_clear_kv(eng);
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                kept_tokens = keep_tokens ? jev_engine_kv_tokens(eng) : 0;
             }
-            if (!jev_engine_t2i(eng, prompt.c_str(), seed, rgb.data(), codes.data(), keep_tokens, err)) {
-                jev_engine_clear_kv(eng);
-                return make_error(ERROR_TYPE_SERVER, err);
-            }
-            kept_tokens = keep_tokens ? jev_engine_kv_tokens(eng) : 0;
         }
 
         std::vector<uint8_t> fitted;
@@ -575,6 +795,7 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
 
         json result = {
             {"backbone", model_name},
+            {"engine", tev_mode ? "teveration" : "jeveration"},
             {"backbone_name", model_name},
             {"task", task},
             {"seed", (long long) seed},
@@ -614,37 +835,53 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
 
         jev_decoded_image img;
         std::string err;
-        if (!jev_decode_image_b64(mctx, image_b64, img, err)) {
+        const bool decoded = tev_mode ? jev_decode_image_b64_stb(image_b64, img, err)
+                                      : jev_decode_image_b64(mctx, image_b64, img, err);
+        if (!decoded) {
             return make_error(ERROR_TYPE_INVALID_REQUEST, err);
         }
         std::vector<uint8_t> source;
-        jev_load_square_rgb(img.rgb.data(), img.w, img.h, 512, source);
-        if (i2i_task == "colorize") {
-            jev_to_gray(source);
-        }
-
         std::string instruction, decoder_text;
         int decoder_task_id = 0;
-        if (!jev_i2i_texts(i2i_task, caption, instruction, decoder_text, decoder_task_id)) {
-            return make_error(ERROR_TYPE_INVALID_REQUEST, "Unknown image-to-image task: " + i2i_task);
+        if (!tev_mode) {
+            jev_load_square_rgb(img.rgb.data(), img.w, img.h, 512, source);
+            if (i2i_task == "colorize") {
+                jev_to_gray(source);
+            }
+            if (!jev_i2i_texts(i2i_task, caption, instruction, decoder_text, decoder_task_id)) {
+                return make_error(ERROR_TYPE_INVALID_REQUEST, "Unknown image-to-image task: " + i2i_task);
+            }
         }
 
         std::vector<uint8_t> out_rgb(512 * 512 * 3);
+        std::vector<uint8_t> prepared_rgb(512 * 512 * 3);
         std::vector<int32_t> codes(128);
         int kept_tokens = 0;
         {
             auto & rt = jeveration_runtime();
             std::lock_guard<std::mutex> lock(rt.mutex);
-            jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
-            if (!eng) {
-                return make_error(ERROR_TYPE_SERVER, err);
+            if (tev_mode) {
+                tev_engine * eng = ensure_teveration_locked(rt, params, model, model_name, model_path, err);
+                if (!eng) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                if (!tev_engine_i2i(eng, i2i_task.c_str(), caption.c_str(),
+                                    img.rgb.data(), img.w, img.h, seed,
+                                    out_rgb.data(), codes.data(), prepared_rgb.data(), err)) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+            } else {
+                jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
+                if (!eng) {
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                if (!jev_engine_i2i(eng, instruction.c_str(), decoder_text.c_str(), decoder_task_id,
+                                    source.data(), seed, out_rgb.data(), codes.data(), keep_tokens, err)) {
+                    jev_engine_clear_kv(eng);
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                kept_tokens = keep_tokens ? jev_engine_kv_tokens(eng) : 0;
             }
-            if (!jev_engine_i2i(eng, instruction.c_str(), decoder_text.c_str(), decoder_task_id,
-                                source.data(), seed, out_rgb.data(), codes.data(), keep_tokens, err)) {
-                jev_engine_clear_kv(eng);
-                return make_error(ERROR_TYPE_SERVER, err);
-            }
-            kept_tokens = keep_tokens ? jev_engine_kv_tokens(eng) : 0;
         }
 
         std::vector<uint8_t> fitted;
@@ -656,12 +893,13 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
             out_w = width;
             out_h = height;
         }
-        const std::string prepared_url = server_image_png_data_url(source.data(), 512, 512);
+        const std::string prepared_url = server_image_png_data_url(tev_mode ? prepared_rgb.data() : source.data(), 512, 512);
         const std::string result_url = server_image_png_data_url(out, out_w, out_h);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
         json result = {
             {"backbone", model_name},
+            {"engine", tev_mode ? "teveration" : "jeveration"},
             {"backbone_name", model_name},
             {"task", task},
             {"seed", (long long) seed},
@@ -689,7 +927,9 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
     const std::string image_b64 = json_value(req, "image_b64", std::string());
     jev_decoded_image img;
     std::string err;
-    if (!jev_decode_image_b64(mctx, image_b64, img, err)) {
+    const bool decoded = tev_mode ? jev_decode_image_b64_stb(image_b64, img, err)
+                                  : jev_decode_image_b64(mctx, image_b64, img, err);
+    if (!decoded) {
         return make_error(ERROR_TYPE_INVALID_REQUEST, err);
     }
     std::vector<uint8_t> picture;
@@ -706,38 +946,56 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
     static const char * const dense_tasks[3] = { "seg", "depth", "normal" };
     static const char * const dense_labels[3] = { "Segmentation", "Depth", "Normals" };
     std::vector<std::vector<uint8_t>> views(3);
-    jev_dense_info seg_info, depth_info;
-    {
-        auto & rt = jeveration_runtime();
-        std::lock_guard<std::mutex> lock(rt.mutex);
-        jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
-        if (!eng) {
-            return make_error(ERROR_TYPE_SERVER, err);
-        }
-        for (int t = 0; t < 3; ++t) {
-            views[t].resize((size_t) pic_w * pic_h * 3);
-            jev_dense_info info;
-            if (!jev_engine_dense(eng, dense_tasks[t], jev_dense_instruction(dense_tasks[t]),
-                                  picture.data(), pic_w, pic_h, views[t].data(), info, err)) {
-                jev_engine_clear_kv(eng);
+    std::string classes;
+    float depth_min = 0.0f, depth_max = 0.0f;
+    if (tev_mode) {
+        tev_dense_result r;
+        {
+            auto & rt = jeveration_runtime();
+            std::lock_guard<std::mutex> lock(rt.mutex);
+            tev_engine * eng = ensure_teveration_locked(rt, params, model, model_name, model_path, err);
+            if (!eng) {
                 return make_error(ERROR_TYPE_SERVER, err);
             }
-            if (t == 0) seg_info = info;
-            if (t == 1) depth_info = info;
+            if (!tev_engine_dense(eng, picture.data(), pic_w, pic_h, r, err)) {
+                return make_error(ERROR_TYPE_SERVER, err);
+            }
         }
-        jev_engine_clear_kv(eng);
-    }
-
-    std::string classes;
-    for (int i = 0; i < 13; ++i) {
-        if (seg_info.seg_class_mask & (1u << i)) {
-            if (!classes.empty()) classes += ", ";
-            classes += NYU13[i];
+        jev_render_tev_dense(r, picture, views, classes, depth_min, depth_max);
+    } else {
+        jev_dense_info seg_info, depth_info;
+        {
+            auto & rt = jeveration_runtime();
+            std::lock_guard<std::mutex> lock(rt.mutex);
+            jev_engine * eng = ensure_engine_locked(rt, params, model, mctx, model_name, err);
+            if (!eng) {
+                return make_error(ERROR_TYPE_SERVER, err);
+            }
+            for (int t = 0; t < 3; ++t) {
+                views[t].resize((size_t) pic_w * pic_h * 3);
+                jev_dense_info info;
+                if (!jev_engine_dense(eng, dense_tasks[t], jev_dense_instruction(dense_tasks[t]),
+                                      picture.data(), pic_w, pic_h, views[t].data(), info, err)) {
+                    jev_engine_clear_kv(eng);
+                    return make_error(ERROR_TYPE_SERVER, err);
+                }
+                if (t == 0) seg_info = info;
+                if (t == 1) depth_info = info;
+            }
+            jev_engine_clear_kv(eng);
         }
+        for (int i = 0; i < 13; ++i) {
+            if (seg_info.seg_class_mask & (1u << i)) {
+                if (!classes.empty()) classes += ", ";
+                classes += NYU13[i];
+            }
+        }
+        depth_min = depth_info.depth_min;
+        depth_max = depth_info.depth_max;
     }
     char note_buf[512];
     std::snprintf(note_buf, sizeof(note_buf), "depth %.2f to %.2f m; classes: %s",
-                  (double) depth_info.depth_min, (double) depth_info.depth_max, classes.c_str());
+                  (double) depth_min, (double) depth_max, classes.c_str());
 
     json images = json::array();
     for (int t = 0; t < 3; ++t) {
@@ -749,6 +1007,7 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     json result = {
         {"backbone", model_name},
+        {"engine", tev_mode ? "teveration" : "jeveration"},
         {"backbone_name", model_name},
         {"task", task},
         {"seed", (long long) seed},

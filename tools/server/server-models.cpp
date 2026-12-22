@@ -3,6 +3,7 @@
 #include "server-models.h"
 #include "server-context.h"
 #include "server-stream.h"
+#include "jeveration/teveration.h"
 
 #include "build-info.h"
 #include "preset.h"
@@ -401,6 +402,12 @@ void server_model_meta::update_caps(const common_params & base) {
     } catch (const std::exception & e) {
         LOG_WRN("failed to resolve the model of '%s': %s\n", name.c_str(), e.what());
         return;
+    }
+
+    // a Teveration single-file model carries its own vision tower; ignore a sidecar mmproj
+    if (!params.model.path.empty() && tev_is_single_file(params.model.path)) {
+        params.mmproj = {};
+        params.no_mmproj = true;
     }
 
     bool inp_image = false;

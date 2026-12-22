@@ -436,6 +436,17 @@ llama_adapter_lora * llama_adapter_lora_init(llama_model * model, const char * p
         return nullptr;
     }
 
+    // a Teveration one-file model presents its adapter part when loaded as LoRA
+    struct part_guard_t {
+        std::string prev = gguf_get_part();
+        bool active = false;
+        void set(const char * part) { active = true; gguf_set_part(part); }
+        ~part_guard_t() { if (active) gguf_set_part(prev.c_str()); }
+    } part_guard;
+    if (gguf_get_part()[0] == '\0' && gguf_file_is_single(path_lora)) {
+        part_guard.set("adapter");
+    }
+
     llama_adapter_lora * adapter = llama_adapter_lora_init_from_file_ptr(model, file);
     fclose(file);
 

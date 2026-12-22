@@ -539,6 +539,18 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 #endif
 
+    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) {
+        // Teveration: above this batch size Q4_0 and Q8_0 weights take the dequantize + cuBLAS path instead of the
+        // tensor-core MMQ tiles (0: always cuBLAS). Unset: the fork's default.
+        static const int64_t max_batch = [] {
+            const char * s = getenv("GGML_CUDA_Q_MMQ_MAX_BATCH");
+            return s ? (int64_t) atoll(s) : (int64_t) INT64_MAX;
+        }();
+        if (ne11 > max_batch) {
+            return false;
+        }
+    }
+
     if (turing_mma_available(cc)) {
         return true;
     }

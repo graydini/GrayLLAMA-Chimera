@@ -153,6 +153,36 @@ size_t gguf_type_size(enum gguf_type type) {
     return it == GGUF_TYPE_SIZE.end() ? 0 : it->second;
 }
 
+// the part of a one-file model that gguf_init_* presents (empty: the file as it is)
+static std::string & gguf_part() {
+    static thread_local std::string part;
+    return part;
+}
+
+void gguf_set_part(const char * part) {
+    gguf_part() = part ? part : "";
+}
+
+const char * gguf_get_part(void) {
+    return gguf_part().c_str();
+}
+
+bool gguf_file_is_single(const char * fname) {
+    if (!fname || !*fname) {
+        return false;
+    }
+    const std::string saved = gguf_part();
+    gguf_part().clear();
+    struct gguf_init_params params = { /*no_alloc*/ true, /*ctx*/ nullptr };
+    struct gguf_context * ctx = gguf_init_from_file(fname, params);
+    const bool single = ctx && gguf_find_key(ctx, "single.version") >= 0;
+    if (ctx) {
+        gguf_free(ctx);
+    }
+    gguf_part() = saved;
+    return single;
+}
+
 struct gguf_kv {
     std::string key;
 
@@ -809,6 +839,48 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     }
     GGML_ASSERT(int64_t(ctx->info.size()) == n_tensors);
 
+    // One-file models (Teveration): the file holds several models; the part named with gguf_set_part() is presented as if
+    // it were a file of its own. Its metadata keys and tensor names lose their prefix; tensor offsets stay relative to the
+    // file's one data section, so a loader that reads at gguf_get_data_offset() + gguf_get_tensor_offset() needs no change.
+    bool part_filtered = false;
+    if (!gguf_part().empty() && gguf_find_key(ctx, "single.version") >= 0) {
+        const std::string part = gguf_part();
+        const bool base = part == "backbone";
+        const std::string tpre = part == "image" ? "img." : part == "adapter" ? "adp." : part == "mmproj" ? "mmp." : "";
+        const std::string kpre = "part." + part + ".";
+        if (!base && tpre.empty()) {
+            GGML_LOG_ERROR("%s: unknown part '%s'\n", __func__, part.c_str());
+            gguf_free(ctx);
+            return nullptr;
+        }
+        auto starts = [](const std::string & v, const char * p) { return v.rfind(p, 0) == 0; };
+        std::vector<struct gguf_kv> kv;
+        for (const auto & e : ctx->kv) {
+            const bool own = starts(e.key, "part.") || starts(e.key, "single.");
+            if (base ? !own : starts(e.key, kpre.c_str())) {
+                kv.push_back(e);
+                if (!base) {
+                    kv.back().key = e.key.substr(kpre.size());
+                }
+            }
+        }
+        std::vector<struct gguf_tensor_info> info;
+        for (const auto & ti : ctx->info) {
+            const std::string name = ti.t.name;
+            const bool other = starts(name, "img.") || starts(name, "adp.") || starts(name, "mmp.");
+            if (base ? !other : starts(name, tpre.c_str())) {
+                info.push_back(ti);
+                if (!base) {
+                    ggml_set_name(&info.back().t, name.substr(tpre.size()).c_str());
+                }
+            }
+        }
+        ctx->kv.swap(kv);
+        ctx->info.swap(info);
+        n_tensors = (int64_t) ctx->info.size();
+        part_filtered = true;
+    }
+
     // we require the data section to be aligned, so take into account any padding
     if (n_tensors > 0 && !gr.seek(gr.start() + GGML_PAD(gr.tell() - gr.start(), ctx->alignment))) {
         GGML_LOG_ERROR("%s: failed to seek to beginning of data section\n", __func__);
@@ -826,7 +898,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         bool   has_q2_0          = false;
         for (size_t i = 0; i < ctx->info.size(); ++i) {
             const gguf_tensor_info & ti = ctx->info[i];
-            if (ti.offset != ctx->size) {
+            if (!part_filtered && ti.offset != ctx->size) {
                 GGML_LOG_ERROR("%s: tensor '%s' has offset %" PRIu64 ", expected %zu\n",
                     __func__, ti.t.name, ti.offset, ctx->size);
                 if (has_q2_0 && ti.offset == size_if_legacy_q2) {
@@ -849,23 +921,36 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 return nullptr;
             }
             const size_t padded_size = GGML_PAD(nbytes, ctx->alignment);
-            if (SIZE_MAX - ctx->size < padded_size) {
-                GGML_LOG_ERROR("%s: tensor '%s' size overflow, cannot accumulate size %zu + %zu\n",
-                    __func__, ti.t.name, ctx->size, padded_size);
-                gguf_free(ctx);
-                return nullptr;
-            }
-            ctx->size += padded_size;
-
-            // track the size the data section would have if the Q2_0 tensors used the
-            // legacy Prism group-128 layout, which is byte-identical to PQ2_0
-            if (ti.t.type == GGML_TYPE_Q2_0) {
-                has_q2_0 = true;
-                const size_t nrows = ggml_nrows(&ti.t);
-                const size_t nbytes_legacy = ggml_row_size(GGML_TYPE_PQ2_0, ti.t.ne[0]) * nrows;
-                size_if_legacy_q2 += GGML_PAD(nbytes_legacy, ctx->alignment);
+            if (part_filtered) {
+                if (ti.offset > SIZE_MAX - padded_size) {
+                    GGML_LOG_ERROR("%s: tensor '%s' size overflow, cannot accumulate size %" PRIu64 " + %zu\n",
+                        __func__, ti.t.name, ti.offset, padded_size);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                const size_t end = (size_t) ti.offset + padded_size;
+                if (end > ctx->size) {
+                    ctx->size = end;
+                }
             } else {
-                size_if_legacy_q2 += padded_size;
+                if (SIZE_MAX - ctx->size < padded_size) {
+                    GGML_LOG_ERROR("%s: tensor '%s' size overflow, cannot accumulate size %zu + %zu\n",
+                        __func__, ti.t.name, ctx->size, padded_size);
+                    gguf_free(ctx);
+                    return nullptr;
+                }
+                ctx->size += padded_size;
+
+                // track the size the data section would have if the Q2_0 tensors used the
+                // legacy Prism group-128 layout, which is byte-identical to PQ2_0
+                if (ti.t.type == GGML_TYPE_Q2_0) {
+                    has_q2_0 = true;
+                    const size_t nrows = ggml_nrows(&ti.t);
+                    const size_t nbytes_legacy = ggml_row_size(GGML_TYPE_PQ2_0, ti.t.ne[0]) * nrows;
+                    size_if_legacy_q2 += GGML_PAD(nbytes_legacy, ctx->alignment);
+                } else {
+                    size_if_legacy_q2 += padded_size;
+                }
             }
         }
     }

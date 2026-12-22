@@ -692,6 +692,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
     const bool managed = role.is_managed_by_router();
     const std::string model_name = server_get_model_name(params);
+    server_jeveration_prepare_model(params, model_name);
     server_models_sse sse(/* replay_last */ true);
     std::atomic<bool> sse_stopping = false;
 
@@ -810,6 +811,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
+    // resolve again after any -hf / -mu download so a single-file model still disables --mmproj
+    server_jeveration_prepare_model(params, model_name);
     server_jeveration_reserve_gpu_memory(params, model_name);
 
     if (!ctx_server.load_model(params)) {

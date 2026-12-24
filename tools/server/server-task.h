@@ -269,6 +269,9 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+        std::string adapter_path;
+        std::string donor_gguf;
+        std::string target_gguf;
     };
     slot_action slot_action;
 

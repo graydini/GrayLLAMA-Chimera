@@ -26,6 +26,7 @@
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "../../tools/memory-transplant/mt-slot-kv.h"
+#include "../../tools/memory-transplant/mt-gpu-apply.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -4440,11 +4441,21 @@ private:
                     std::vector<llama_token> prefix;
                     size_t n_layers = 0;
                     size_t n_bytes = 0;
+                    size_t n_gpu_layers = 0;
                     std::string err;
-                    if (!mt_slot_kv::import_dir(slot->ctx_tgt, slot->id, task.slot_action.filepath,
-                            prefix, n_layers, n_bytes, err)) {
+                    const bool ok = !task.slot_action.adapter_path.empty()
+                        ? mt_gpu_apply::import_dir_apply(slot->ctx_tgt, slot->id, task.slot_action.filepath,
+                                task.slot_action.adapter_path, task.slot_action.donor_gguf,
+                                task.slot_action.target_gguf, prefix, n_layers, n_bytes, n_gpu_layers, err)
+                        : mt_slot_kv::import_dir(slot->ctx_tgt, slot->id, task.slot_action.filepath,
+                                prefix, n_layers, n_bytes, err);
+                    if (!ok) {
                         send_error(task, std::string("Unable to import KV: ") + err, ERROR_TYPE_SERVER);
                         break;
+                    }
+                    if (!task.slot_action.adapter_path.empty()) {
+                        SRV_INF("in-runner GPU KV map apply: %zu layers, %zu bytes, gpu applied %zu\n",
+                                n_layers, n_bytes, n_gpu_layers);
                     }
                     server_prompt restored;
                     llama_tokens prefix_toks(prefix.begin(), prefix.end());
@@ -8726,6 +8737,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_import_kv(cons
         return res;
     }
     std::string filepath = params.slot_save_path + filename;
+    std::string adapter_path = request_data.value("adapter", std::string());
+    std::string donor_gguf = request_data.value("donor_gguf", std::string());
+    std::string target_gguf = request_data.value("target_gguf", std::string());
+    if (!adapter_path.empty() && adapter_path[0] != '/') {
+        adapter_path = params.slot_save_path + adapter_path;
+    }
+    if (!adapter_path.empty() && (donor_gguf.empty() || target_gguf.empty())) {
+        res->error(format_error_response("adapter import needs donor_gguf and target_gguf", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     auto & rd = res->rd;
     {
         server_task task(SERVER_TASK_TYPE_SLOT_IMPORT_KV);
@@ -8733,6 +8754,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_import_kv(cons
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.adapter_path = adapter_path;
+        task.slot_action.donor_gguf = donor_gguf;
+        task.slot_action.target_gguf = target_gguf;
         rd.post_task(std::move(task));
     }
     auto result = rd.next(req.should_stop);

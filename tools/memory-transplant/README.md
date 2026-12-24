@@ -77,8 +77,17 @@ build-mt/bin/mt-kv inject -m $NB -p $W/e2.txt --kv-in $W/inject_s2n_e2 \
 The normal target run is `truth`; the identity control rewrites the target's own rows
 and must give `KL=0`, `cos=1`; the transplant run gives the measured gap.
 
-## Not wired yet
+## Router slot KV endpoints and runner GPU apply
 
-The `llama-server` slot endpoints (`/slots/{id}?action=...` export/import of raw adapted
-KV) and the router model switch are not part of this change. `mt-kv capture/inject` is
-the real path for now.
+The server exposes `/slots/{id}?action=export-kv` (save the slot's current raw K/V rows
+to a capture directory) and `/slots/{id}?action=import-kv` (load a capture directory into
+the slot without a target prefill). `import-kv` also accepts optional `adapter`,
+`donor_gguf` and `target_gguf` fields: when an adapter is given, the server aligns the
+donor capture to the target tokenizer and applies the per-layer K/V matrices on the GPU
+inside the runner (`tools/memory-transplant/mt-gpu-apply.h`), so no Python apply pass is
+needed. The map uses the adapter GGUF metadata and the RoPE specs read from the donor and
+target GGUFs.
+
+Content quality is still open: attention-output fitting raised held-out attention-output
+R2 (forward 0.364 -> 0.431; reverse 0.588 -> 0.597) but did not yet make handoff text
+match the target baseline. See the handoff reports for the current measurements.

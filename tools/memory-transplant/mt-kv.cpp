@@ -16,6 +16,9 @@
 // KV cache dtype is forced to F16 so the capture is what the model wrote.
 
 #include "llama.h"
+#include "ggml.h"
+#include <array>
+#include <map>
 #include "llama-context.h"
 #include "llama-memory.h"
 #include "llama-kv-cache.h"
@@ -190,6 +193,44 @@ static void write_row(const row_src & s, uint32_t cell, const float * src) {
     ggml_backend_tensor_set(s.t, raw.data(), (size_t) cell * s.stride, s.row);
 }
 
+struct attn_dump {
+    std::map<std::string, std::vector<float>> data;
+    std::map<std::string, std::array<int64_t, 4>> dims;
+};
+static attn_dump * g_attn_dump = nullptr;
+
+static bool attn_dump_cb(ggml_tensor * t, bool ask, void * user_data) {
+    if (!t) { return false; }
+    const std::string name = ggml_get_name(t);
+    bool want = false;
+    const size_t dash = name.find_last_of('-');
+    if (dash != std::string::npos && dash + 1 < name.size()) {
+        const std::string pre = name.substr(0, dash);
+        bool digits = true;
+        for (size_t i = dash + 1; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') { digits = false; break; }
+        }
+        want = digits && (pre == "Qcur" || pre == "Qcur_rope" || pre == "kqv_out");
+    }
+    if (!want) { return false; }
+    if (ask) { return true; }
+    auto * d = (attn_dump *) user_data;
+    const size_t ne = ggml_nelements(t);
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) { return false; }
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    std::vector<float> v(ne);
+    if (t->type == GGML_TYPE_F32) {
+        memcpy(v.data(), raw.data(), ne * sizeof(float));
+    } else {
+        const ggml_fp16_t * h = (const ggml_fp16_t *) raw.data();
+        for (size_t i = 0; i < ne; ++i) { v[i] = ggml_fp16_to_fp32(h[i]); }
+    }
+    d->data[name] = std::move(v);
+    d->dims[name] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+    return true;
+}
+
 static llama_context * make_ctx(llama_model * model, uint32_t n_ctx, int n_batch, int n_ub, int n_threads) {
     auto cp = llama_context_default_params();
     cp.n_ctx = n_ctx;
@@ -202,6 +243,10 @@ static llama_context * make_ctx(llama_model * model, uint32_t n_ctx, int n_batch
     cp.type_k = GGML_TYPE_F16;
     cp.type_v = GGML_TYPE_F16;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (g_attn_dump) {
+        cp.cb_eval = attn_dump_cb;
+        cp.cb_eval_user_data = g_attn_dump;
+    }
     llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) { die("failed to create context"); }
     return ctx;
@@ -247,6 +292,7 @@ static std::vector<float> decode_probe(llama_context * ctx, llama_token tok, lla
 static int cmd_capture(int argc, char ** argv) {
     std::string model_path, prompt_path, out_dir, kv_type = "f16";
     int ngl = 0, n_threads = 0, n_batch = 2048, n_ub = 512;
+    bool dump_attn = false;
     uint32_t n_ctx = 4096;
 
     for (int i = 2; i < argc; ++i) {
@@ -264,6 +310,7 @@ static int cmd_capture(int argc, char ** argv) {
         else if (a == "-b") { n_batch = atoi(next("b").c_str()); }
         else if (a == "-ub") { n_ub = atoi(next("ub").c_str()); }
         else if (a == "--kv") { kv_type = next("kv"); }
+        else if (a == "--dump-attn") { dump_attn = true; }
         else { die("unknown argument " + a); }
     }
     if (model_path.empty() || prompt_path.empty() || out_dir.empty()) {
@@ -290,6 +337,11 @@ static int cmd_capture(int argc, char ** argv) {
             std::to_string(n_swa) + " positions, shorten the prompt");
     }
     if ((uint32_t) N >= n_ctx) { n_ctx = (uint32_t) N + 64; }
+    if (dump_attn) {
+        n_batch = N > 2048 ? N : 2048;
+        n_ub = n_batch;
+        g_attn_dump = new attn_dump();
+    }
 
     llama_context * ctx = make_ctx(model, n_ctx, n_batch, n_ub, n_threads);
     prefill(ctx, toks, N, n_batch);
@@ -347,8 +399,29 @@ static int cmd_capture(int argc, char ** argv) {
         fprintf(man, "%s\n    {\"il\":%u,\"k_dim\":%d,\"v_dim\":%d,\"k_file\":\"%s\",\"v_file\":\"%s\"}",
                 li ? "," : "", il, k_dim, v_dim, kfile.c_str(), vfile.c_str());
     }
-    fprintf(man, "\n  ]\n}\n");
+    fprintf(man, "\n  ]");
+    if (g_attn_dump) {
+        fprintf(man, ",\n  \"attn\": [");
+        bool first = true;
+        for (const auto & e : g_attn_dump->data) {
+            const std::string & name = e.first;
+            const size_t dash = name.find_last_of('-');
+            if (dash == std::string::npos) { continue; }
+            const int il = atoi(name.substr(dash + 1).c_str());
+            const std::string kind = name.rfind("kqv_out-", 0) == 0 ? "o" : "q";
+            const std::string file = "attn_" + kind + "_l" + pad3(il) + ".bin";
+            write_file(out_dir + "/" + file, e.second.data(), e.second.size() * sizeof(float));
+            const auto & dm = g_attn_dump->dims[name];
+            fprintf(man, "%s\n    {\"il\":%d,\"kind\":\"%s\",\"file\":\"%s\",\"name\":\"%s\",\"dims\":[%lld,%lld,%lld,%lld]}",
+                    first ? "" : ",", il, kind.c_str(), file.c_str(), name.c_str(),
+                    (long long) dm[0], (long long) dm[1], (long long) dm[2], (long long) dm[3]);
+            first = false;
+        }
+        fprintf(man, "\n  ]");
+    }
+    fprintf(man, "\n}\n");
     fclose(man);
+    if (g_attn_dump) { delete g_attn_dump; g_attn_dump = nullptr; }
 
     llama_free(ctx);
     llama_model_free(model);

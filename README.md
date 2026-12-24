@@ -55,8 +55,18 @@ is no Python backend and no second model loader.
   `JEVERATION_BRIDGE=/path/to/bridge.gguf` to force one bridge for the server. With no bridge,
   a width mismatch uses dimension pad/truncate and logs a warning. Fit a bridge between the
   Qwen3.5-4B+LoRA teacher and a target backbone with `conversion/jeveration_bridge.py`:
-  collect hidden states with `llama-server --embeddings --pooling none` for both backbones,
-  then run `fit --teacher <qwen.npz> --target <target.npz> --out <bridge.gguf>`.
+  collect hidden states with `llama-server --embeddings --pooling none` for both backbones
+  (for the Qwen3.5-4B teacher also pass `--lora jeveration-lora.gguf`; the collector mirrors
+  `/embeddings` special-token parsing and requests `/tokenize` with pieces to save UTF-8
+  token spans), then run `fit --teacher <qwen.npz> --target <target.npz>
+  --out <bridge.gguf>`. `fit` supports PlatoKeys-style float64 closed-form maps with
+  `--method ridge|ridge_norm|procrustes|procrustes_norm|pca|pca_norm` (`--ridge`,
+  `--pca-dim`; `pca`/`pca_norm` are PCA-Procrustes), aligns different tokenizers by shared
+  UTF-8 byte-end boundaries (the PlatoKeys calibrate_comfy.py pairing), bakes the affine intercept
+  `b = mu_y - W @ mu_x` into the F32 biases, exports Q8_0 weights in the existing bridge
+  GGUF layout, and reports held-out token cosine, centered cosine, R², relative L2, norm
+  ratio, channel-std correlation, and post-Q8 metrics (`--val-fraction`,
+  `--report-json`).
 - Native text-to-image is implemented. `image_to_image` (`hed`, `depth`, `colorize`, `anime`,
   `ghibli`, `watercolor`) and `dense` (Segmentation, Depth, Normals) use the server's loaded
   vision projector (`--mmproj`, through `mtmd`) and the Jeveration source decoder. Send `task`,
@@ -109,6 +119,34 @@ repeatable dequant + cuBLAS instead of MMQ tiles (set a batch size to re-enable 
 runtime files (`tools/jeveration/teveration_*`) are ported from
 `DmitrofNETDev/Teveration-2` (Apache-2.0).
 
+## Dory 2.0 (Nemotron-Labs) support
+
+**NVIDIA Nemotron-Labs Dory 2.0 is a native GrayLLAMA architecture.** The GGUF
+architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
+`conversion/dory2.py`. No Python runner and no second model loader are used.
+
+- The model is a hybrid: input layers, a recurrent block that is visited several times
+  (`num_loops`), and output layers. The `layer_pattern` string marks attention (`*`),
+  recurrent mixer (`M`) and feed-forward (`-`) layers. Attention KV is shared across
+  loops only when `recurrent_kv_cache_mode = last_loop`; the GDN and convolution
+  states stay per loop.
+- Each loop is conditioned by the loop conditioner (gate and beta from the previous
+  loop state) and the seam tensors: entry norm, entry gamma/beta, exit gate and the
+  optional input mix.
+- The recurrent mixer uses the householder GDN path with a rectangular state: the key
+  width `S_k` and the value width `S_v` may differ. The GDN graph, the CPU kernel and
+  the CUDA kernel carry `S_k` separately from `S_v`; other backends refuse the
+  rectangular case instead of computing it wrong.
+- The CPU `q5_K` token-batched dot kernel is fixed for the second 16-byte half (it read
+  the wrong high bits), so quantized Dory prefill is correct on a CPU without AVX.
+- Convert with `python convert_hf_to_gguf.py <checkpoint> --outfile dory2.gguf
+  --outtype q8_0`, then quantize as usual. The Dory 2.0 chat template reads
+  `enable_thinking`; pass `--reasoning off` when the server must return the answer in
+  `content` instead of thinking text.
+- On the r710 GTX 1070 the 4B Q4_K_M runs in the router with `ctx-size = 147456`,
+  `parallel = 2`, q4_0 K/V, flash attention and `--decision-seqs 12`. It fits the 8 GiB
+  card with about 1.7 GiB free.
+
 ## What is in here
 
 ### Metal
@@ -155,6 +193,7 @@ runtime files (`tools/jeveration/teveration_*`) are ported from
   the two-stream hyper-connection mix.
 - Inkling 2 and Inkling 2 Loop.
 - Millie 2 types: `q1_sym32k` and `q4_sym16k`, with the Vulkan kernels.
+- NVIDIA Nemotron-Labs Dory 2.0: a looped hybrid GDN model with its own `dory2` loader.
 - MiniCPM5-MoE.
 - A runtime loop window: a plain Qwen3.5/3.6 GGUF can run a loop without a conversion step,
   either from the checkpoint's own keys or from `--loop-start/--loop-end/--loop-count`.

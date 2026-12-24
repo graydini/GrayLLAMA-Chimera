@@ -5241,16 +5241,16 @@ void ggml_mul_mat_q5_K_q8_K_tokens(int n, float * GGML_RESTRICT s, size_t hs,
                 const __m128i lo_0 = _mm_add_epi8(_mm_and_si128(q5bits_0, m4),
                         _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_0, hmask), bit), 4));
                 const __m128i lo_1 = _mm_add_epi8(_mm_and_si128(q5bits_1, m4),
-                        _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_1, hmask), bit + 1), 4));
+                        _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_1, hmask), bit), 4));
                 hmask = _mm_slli_epi16(hmask, 1);
-                bit += 2;
+                bit += 1;
 
                 const __m128i hi_0 = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(q5bits_0, 4), m4),
                         _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_0, hmask), bit), 4));
                 const __m128i hi_1 = _mm_add_epi8(_mm_and_si128(_mm_srli_epi16(q5bits_1, 4), m4),
-                        _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_1, hmask), bit + 1), 4));
+                        _mm_slli_epi16(_mm_srli_epi16(_mm_and_si128(hbits_1, hmask), bit), 4));
                 hmask = _mm_slli_epi16(hmask, 1);
-                bit += 2;
+                bit += 1;
 
                 for (int u = 0; u < B; ++u) {
                     const int8_t * GGML_RESTRICT y8 =

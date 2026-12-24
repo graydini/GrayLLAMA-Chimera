@@ -1085,6 +1085,9 @@ struct llama_model {
     // looped architectures run some layers more than once and give each later pass its own cache slot
     virtual int layer_phys(int il) const { return il; }
 
+    // number of layers that hold weights (and are reported by llama_model_n_layer)
+    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
+
     // number of layers that hold weights, the unit of n_gpu_layers and tensor_split
     // cache slots that alias another layer follow the device of that layer
     int n_layer_offload() const;

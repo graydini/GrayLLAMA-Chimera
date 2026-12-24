@@ -25,6 +25,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../tools/memory-transplant/mt-slot-kv.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -4384,6 +4385,87 @@ private:
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_SLOT_EXPORT_KV:
+                {
+                    const int id_slot = task.slot_action.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    const int64_t t_start = ggml_time_us();
+                    std::vector<llama_token> toks;
+                    toks.reserve(slot->prompt.tokens.size());
+                    for (size_t i = 0; i < slot->prompt.tokens.size(); ++i) {
+                        toks.push_back(slot->prompt.tokens[i]);
+                    }
+                    size_t n_bytes = 0;
+                    std::string err;
+                    if (!mt_slot_kv::export_capture(slot->ctx_tgt, slot->id, toks,
+                            task.slot_action.filepath, n_bytes, err)) {
+                        send_error(task, std::string("Unable to export KV: ") + err, ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+                    auto res = std::make_unique<server_task_result_slot_save_load>();
+                    res->id       = task.id;
+                    res->id_slot  = id_slot;
+                    res->filename = task.slot_action.filename;
+                    res->is_save  = true;
+                    res->n_tokens = toks.size();
+                    res->n_bytes  = n_bytes;
+                    res->t_ms     = t_ms;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SLOT_IMPORT_KV:
+                {
+                    const int id_slot = task.slot_action.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    const int64_t t_start = ggml_time_us();
+                    slot->prompt_clear();
+                    std::vector<llama_token> prefix;
+                    size_t n_layers = 0;
+                    size_t n_bytes = 0;
+                    std::string err;
+                    if (!mt_slot_kv::import_dir(slot->ctx_tgt, slot->id, task.slot_action.filepath,
+                            prefix, n_layers, n_bytes, err)) {
+                        send_error(task, std::string("Unable to import KV: ") + err, ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    server_prompt restored;
+                    llama_tokens prefix_toks(prefix.begin(), prefix.end());
+                    restored.tokens = server_tokens(prefix_toks, slot->mctx != nullptr);
+                    if (!restored.tokens.validate(slot->ctx_tgt)) {
+                        slot->prompt_clear();
+                        send_error(task, "Invalid tokens in imported KV state", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    slot->prompt = std::move(restored);
+                    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+                    auto res = std::make_unique<server_task_result_slot_save_load>();
+                    res->id       = task.id;
+                    res->id_slot  = id_slot;
+                    res->filename = task.slot_action.filename;
+                    res->is_save  = false;
+                    res->n_tokens = prefix.size();
+                    res->n_bytes  = n_bytes;
+                    res->t_ms     = t_ms;
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
                     const int id_slot = task.slot_action.id_slot;
@@ -7543,6 +7625,12 @@ void server_routes::init_routes() {
         if (action == "erase") {
             return handle_slots_erase(req, id_slot);
         }
+        if (action == "export-kv") {
+            return handle_slots_export_kv(req, id_slot);
+        }
+        if (action == "import-kv") {
+            return handle_slots_import_kv(req, id_slot);
+        }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
         return res;
@@ -8594,6 +8682,68 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
     }
 
     GGML_ASSERT(dynamic_cast<server_task_result_slot_save_load*>(result.get()) != nullptr);
+    res->ok(result->to_json());
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_slots_export_kv(const server_http_req & req, int id_slot) {
+    auto res = create_response();
+    const json request_data = json::parse(req.body);
+    std::string filename = request_data.at("filename");
+    if (!fs_validate_filename(filename)) {
+        res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    std::string filepath = params.slot_save_path + filename;
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_SLOT_EXPORT_KV);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot  = id_slot;
+        task.slot_action.filename = filename;
+        task.slot_action.filepath = filepath;
+        rd.post_task(std::move(task));
+    }
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+    res->ok(result->to_json());
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_slots_import_kv(const server_http_req & req, int id_slot) {
+    auto res = create_response();
+    const json request_data = json::parse(req.body);
+    std::string filename = request_data.at("filename");
+    if (!fs_validate_filename(filename)) {
+        res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    std::string filepath = params.slot_save_path + filename;
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_SLOT_IMPORT_KV);
+        task.id = rd.get_new_id();
+        task.slot_action.id_slot  = id_slot;
+        task.slot_action.filename = filename;
+        task.slot_action.filepath = filepath;
+        rd.post_task(std::move(task));
+    }
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
     res->ok(result->to_json());
     return res;
 }

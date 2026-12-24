@@ -209,6 +209,12 @@ public:
     // return all cell indices for seq_id at the given position
     std::vector<uint32_t> cells_at(llama_seq_id seq_id, llama_pos p) const;
 
+    // memory-transplant: reserve cells for seq_id at positions without running a forward pass
+    bool reserve_cells_import(llama_seq_id seq_id,
+                              const std::vector<llama_pos> & positions,
+                              const std::vector<llama_token> & tokens,
+                              std::string & err);
+
     bool get_has_shift() const;
 
     ggml_type type_k() const;
@@ -216,6 +222,7 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

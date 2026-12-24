@@ -1,0 +1,6 @@
+set(TARGET mt-kv)
+add_executable(${TARGET} mt-kv.cpp)
+install(TARGETS ${TARGET} RUNTIME)
+target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -3058,6 +3058,61 @@ std::vector<uint32_t> llama_kv_cache::cells_at(llama_seq_id seq_id, llama_pos p)
     return cells.cells_at(seq_id, p);
 }
 
+bool llama_kv_cache::reserve_cells_import(llama_seq_id seq_id,
+                                          const std::vector<llama_pos> & positions,
+                                          const std::vector<llama_token> & tokens,
+                                          std::string & err) {
+    if (other) {
+        err = "shared KV cache does not own cells";
+        return false;
+    }
+    if (tail) {
+        err = "KV tail is active";
+        return false;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        err = "invalid sequence id";
+        return false;
+    }
+    if (positions.size() != tokens.size()) {
+        err = "position/token count mismatch";
+        return false;
+    }
+
+    materialize_pending_copies();
+    seq_rm_unchecked(seq_id, -1, -1);
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    auto & head  = v_heads[strm];
+    uint32_t cur = head;
+    for (size_t i = 0; i < positions.size(); ++i) {
+        bool found = false;
+        for (uint32_t tested = 0; tested < cells.size(); ++tested) {
+            if (cur >= cells.size()) {
+                cur = 0;
+            }
+            const uint32_t idx = cur++;
+            if (!cells.is_empty(idx)) {
+                continue;
+            }
+            cells.pos_set(idx, positions[i]);
+            llama_kv_cell_ext ext;
+            ext.tok = tokens[i];
+            cells.ext_set(idx, ext);
+            cells.seq_add(idx, seq_id);
+            found = true;
+            break;
+        }
+        if (!found) {
+            err = "no free KV cells for imported prefix";
+            return false;
+        }
+    }
+    head = cur;
+    return true;
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }
@@ -3104,6 +3159,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

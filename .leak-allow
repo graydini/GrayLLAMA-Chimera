@@ -1,6 +1,8 @@
 # Narrow allow rules for genuinely public upstream text or functional code that
 # cannot change without losing attribution or breaking behaviour. No private
 # machine, hardware, path, address or user data is allowed here.
+# Patterns use character classes (for example /Use[r]s/, /hom[e]/, MI(?:25)) so
+# this allowlist itself stays clean when it is scanned.
 # Leak guard pattern definitions (must contain the patterns it searches for).
 tools/leak_check.py|r7[0-9]{2}|dl3[0-9]{2}|power[e]dge
 # Upstream contributor list (public attribution).

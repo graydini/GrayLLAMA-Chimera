@@ -12,6 +12,7 @@
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
+	GENERATE_IMAGE_COUNT_MAX,
 	generatedImageName,
 	NEWLINE,
 	REASONING_EFFORT_TOKENS,
@@ -29,7 +30,9 @@ import {
 	import {
 		ChatService,
 		isGenerateImageRequestValid,
-		type GenerateImageOptions
+		type GenerateImageOptions,
+		type GenerateSvgOptions,
+		type GenerateThreejsOptions
 	} from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
@@ -67,7 +70,8 @@ import {
 	getConversationModel,
 	isAbortError,
 	normalizeModelName,
-	sliceAtLastCompaction
+	sliceAtLastCompaction,
+	threejsSceneMessage
 } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -940,6 +944,250 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			return true;
 		} catch (error) {
 			console.error('Failed to generate image:', error);
+			this.showErrorDialog({
+				message: error instanceof Error ? error.message : 'Unknown error',
+				type: ErrorDialogType.SERVER
+			});
+
+			return false;
+		} finally {
+			this.setChatLoading(currentConv.id, false);
+		}
+	}
+
+	async generateThreejsScene(prompt: string, options?: GenerateThreejsOptions): Promise<boolean> {
+		const text = prompt.trim();
+		const imageB64 = options?.imageB64?.trim();
+
+		if (!text && !imageB64) {
+			this.showErrorDialog({
+				message: 'Write or paste a prompt, attach an image, or open a conversation first.',
+				type: ErrorDialogType.SERVER
+			});
+
+			return false;
+		}
+
+		const activeConv = conversationsStore.activeConversation;
+
+		if (activeConv && (agenticStore.isRunning(activeConv.id) || this.isChatLoadingInternal(activeConv.id))) {
+			return false;
+		}
+
+		const model = modelsStore.activeModelId ?? modelsStore.selectedModelName ?? undefined;
+
+		if (!model) {
+			this.showErrorDialog({ message: 'Please select a model first', type: ErrorDialogType.SERVER });
+
+			return false;
+		}
+
+		let isNewConversation = false;
+
+		if (!activeConv) {
+			await conversationsStore.createConversation();
+			isNewConversation = true;
+		}
+
+		const currentConv = conversationsStore.activeConversation;
+
+		if (!currentConv) return false;
+
+		this.showErrorDialog(null);
+		this.setChatLoading(currentConv.id, true);
+		this.clearChatStreaming(currentConv.id);
+
+		try {
+			const parentIdForUserMessage = await this.prepareConversationRoot(
+				currentConv,
+				isNewConversation
+			);
+			let assistantParentId = parentIdForUserMessage;
+
+			if (options?.promptFromConversation) {
+				const active = conversationsStore.activeMessages;
+
+				assistantParentId ??= active[active.length - 1]?.id;
+			} else {
+				const userExtras: DatabaseMessageExtra[] | undefined = imageB64
+					? [
+							{
+								base64Url: imageB64,
+								name: 'scene-input.jpg',
+								type: AttachmentType.IMAGE
+							}
+						]
+					: undefined;
+				const userMessage = await this.addMessage(
+					MessageRole.USER,
+					text,
+					MessageType.TEXT,
+					parentIdForUserMessage ?? '-1',
+					userExtras
+				);
+
+				if (isNewConversation && text)
+					await conversationsStore.applyTitleFromContent(currentConv.id, text);
+
+				assistantParentId = userMessage.id;
+			}
+
+			const requested = Math.trunc(options?.count ?? 1);
+			const count = Math.min(
+				GENERATE_IMAGE_COUNT_MAX,
+				Math.max(1, Number.isFinite(requested) ? requested : 1)
+			);
+
+			for (let i = 0; i < count; i++) {
+				const assistantMessage = await this.createAssistantMessage(assistantParentId);
+
+				conversationsStore.addMessageToActive(assistantMessage);
+
+				const result = await ChatService.generateThreejsScene(
+					text,
+					model,
+					imageB64 ? { imageB64 } : undefined
+				);
+
+				if (!result.fields) throw new Error('Three.js scene head returned no fields');
+
+				const content = threejsSceneMessage(result.fields);
+				const updates: Partial<DatabaseMessage> = { content, model };
+
+				await DatabaseService.updateMessage(assistantMessage.id, updates);
+
+				const idx = conversationsStore.findMessageIndex(assistantMessage.id);
+
+				if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, updates);
+			}
+
+			conversationsStore.updateConversationTimestamp();
+
+			return true;
+		} catch (error) {
+			console.error('Failed to generate three.js scene:', error);
+			this.showErrorDialog({
+				message: error instanceof Error ? error.message : 'Unknown error',
+				type: ErrorDialogType.SERVER
+			});
+
+			return false;
+		} finally {
+			this.setChatLoading(currentConv.id, false);
+		}
+	}
+
+	async generateSvg(prompt: string, options?: GenerateSvgOptions): Promise<boolean> {
+		const text = prompt.trim();
+		const imageB64 = options?.imageB64?.trim();
+
+		if (!text && !imageB64) {
+			this.showErrorDialog({
+				message: 'Write or paste a prompt, attach an image, or open a conversation first.',
+				type: ErrorDialogType.SERVER
+			});
+
+			return false;
+		}
+
+		const activeConv = conversationsStore.activeConversation;
+
+		if (activeConv && (agenticStore.isRunning(activeConv.id) || this.isChatLoadingInternal(activeConv.id))) {
+			return false;
+		}
+
+		const model = modelsStore.activeModelId ?? modelsStore.selectedModelName ?? undefined;
+
+		if (!model) {
+			this.showErrorDialog({ message: 'Please select a model first', type: ErrorDialogType.SERVER });
+
+			return false;
+		}
+
+		let isNewConversation = false;
+
+		if (!activeConv) {
+			await conversationsStore.createConversation();
+			isNewConversation = true;
+		}
+
+		const currentConv = conversationsStore.activeConversation;
+
+		if (!currentConv) return false;
+
+		this.showErrorDialog(null);
+		this.setChatLoading(currentConv.id, true);
+		this.clearChatStreaming(currentConv.id);
+
+		try {
+			const parentIdForUserMessage = await this.prepareConversationRoot(
+				currentConv,
+				isNewConversation
+			);
+			let assistantParentId = parentIdForUserMessage;
+
+			if (options?.promptFromConversation) {
+				const active = conversationsStore.activeMessages;
+
+				assistantParentId ??= active[active.length - 1]?.id;
+			} else {
+				const userExtras: DatabaseMessageExtra[] | undefined = imageB64
+					? [
+							{
+								base64Url: imageB64,
+								name: 'svg-input.jpg',
+								type: AttachmentType.IMAGE
+							}
+						]
+					: undefined;
+				const userMessage = await this.addMessage(
+					MessageRole.USER,
+					text,
+					MessageType.TEXT,
+					parentIdForUserMessage ?? '-1',
+					userExtras
+				);
+
+				if (isNewConversation && text)
+					await conversationsStore.applyTitleFromContent(currentConv.id, text);
+
+				assistantParentId = userMessage.id;
+			}
+
+			const requested = Math.trunc(options?.count ?? 1);
+			const count = Math.min(
+				GENERATE_IMAGE_COUNT_MAX,
+				Math.max(1, Number.isFinite(requested) ? requested : 1)
+			);
+
+			for (let i = 0; i < count; i++) {
+				const assistantMessage = await this.createAssistantMessage(assistantParentId);
+
+				conversationsStore.addMessageToActive(assistantMessage);
+
+				const result = await ChatService.generateSvg(
+					text,
+					model,
+					imageB64 ? { imageB64 } : undefined
+				);
+
+				if (!result.svg) throw new Error('SVG generator head returned no svg');
+
+				const content = '```svg\n' + result.svg.trim() + '\n```';
+				const updates: Partial<DatabaseMessage> = { content, model };
+
+				await DatabaseService.updateMessage(assistantMessage.id, updates);
+
+				const idx = conversationsStore.findMessageIndex(assistantMessage.id);
+
+				if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, updates);
+			}
+
+			conversationsStore.updateConversationTimestamp();
+
+			return true;
+		} catch (error) {
+			console.error('Failed to generate SVG:', error);
 			this.showErrorDialog({
 				message: error instanceof Error ? error.message : 'Unknown error',
 				type: ErrorDialogType.SERVER

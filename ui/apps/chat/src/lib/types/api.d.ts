@@ -218,6 +218,57 @@ export interface ApiModelDetails {
 	};
 }
 
+export interface ApiThreejsSceneFields {
+	objects: {
+		type: string;
+		position: [number, number, number];
+		size: [number, number, number];
+		rotation: [number, number, number];
+		color: [number, number, number];
+		metalness: number;
+		roughness: number;
+	}[];
+	background: [number, number, number];
+	camera: {
+		azimuth: number;
+		elevation: number;
+		distance: number;
+		fov: number;
+		target: [number, number, number];
+	};
+	lights: {
+		directional: {
+			direction: [number, number, number];
+			color: [number, number, number];
+			intensity: number;
+		};
+		ambient: {
+			color: [number, number, number];
+			intensity: number;
+		};
+	};
+}
+
+export interface ApiThreejsSceneResponse {
+	backbone?: string;
+	engine?: string;
+	task?: string;
+	prompt?: string;
+	fields?: ApiThreejsSceneFields;
+	seconds?: number;
+	total_seconds?: number;
+}
+
+export interface ApiSvgGeneratorResponse {
+	backbone?: string;
+	engine?: string;
+	task?: string;
+	prompt?: string;
+	svg?: string;
+	seconds?: number;
+	total_seconds?: number;
+}
+
 export interface ApiGenerateImageResponse {
 	backbone?: string;
 	images?: { b64: string; label?: string }[];

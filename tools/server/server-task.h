@@ -3,7 +3,7 @@
 #include "common.h"
 #include "llama.h"
 #include "server-loop-guard.h"
-
+#include <algorithm>
 #include <string>
 #include <functional>
 #include <unordered_set>
@@ -89,6 +89,9 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_SET_DECENSOR,
+    SERVER_TASK_TYPE_SET_BEHAVIOR,
+    SERVER_TASK_TYPE_GET_STEERING,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -314,6 +317,16 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_SET_DECENSOR
+    bool        decensor_enabled  = false;
+    float       decensor_strength = 1.0f;
+    std::string decensor_spec;
+
+    // used by SERVER_TASK_TYPE_SET_BEHAVIOR: enabled kinds in fixed order
+    std::vector<std::string> behavior_kinds;
+    float                    behavior_strength = 0.0f; // <= 0 keeps the current strength
+    std::map<std::string, float> behavior_strengths;   // per-kind strength override in [0, 2]
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -763,6 +776,59 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_task_result_set_decensor : server_task_result {
+    bool enabled = false;
+    virtual json to_json() override {
+        return json { { "success", true }, { "enabled", enabled } };
+    }
+};
+
+struct server_task_result_set_behavior : server_task_result {
+    std::vector<std::string> kinds;
+    float strength = 0.35f;
+    std::map<std::string, float> strengths;
+    virtual json to_json() override {
+        json en = json::object();
+        json st = json::object();
+        for (const char * kind : { "loop", "boilerplate", "emoji" }) {
+            en[kind] = std::find(kinds.begin(), kinds.end(), kind) != kinds.end();
+            auto it = strengths.find(kind);
+            st[kind] = it != strengths.end() ? it->second : strength;
+        }
+        return json { { "success", true }, { "enabled", en }, { "strength", strength }, { "strengths", st } };
+    }
+};
+
+struct server_task_result_get_steering : server_task_result {
+    bool decensor_enabled = false;
+    float decensor_strength = 1.0f;
+    std::string decensor_spec;
+    std::vector<std::string> behavior_kinds;
+    float behavior_strength = 0.35f;
+    std::map<std::string, float> behavior_strengths;
+    virtual json to_json() override {
+        json en = json::object();
+        json st = json::object();
+        for (const char * kind : { "loop", "boilerplate", "emoji" }) {
+            en[kind] = std::find(behavior_kinds.begin(), behavior_kinds.end(), kind) != behavior_kinds.end();
+            auto it = behavior_strengths.find(kind);
+            st[kind] = it != behavior_strengths.end() ? it->second : behavior_strength;
+        }
+        return json {
+            { "decensor", json {
+                { "enabled", decensor_enabled },
+                { "spec", decensor_spec },
+                { "strength", decensor_strength },
+            } },
+            { "behavior", json {
+                { "enabled", en },
+                { "strength", behavior_strength },
+                { "strengths", st },
+            } },
+        };
+    }
 };
 
 // used exclusively by router mode

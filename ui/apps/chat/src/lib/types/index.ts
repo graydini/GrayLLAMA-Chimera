@@ -33,7 +33,10 @@ export type {
 	ApiModelsListResponse,
 	ApiModelsUnloadResponse,
 	AudioInputFormat,
-	ApiStreamSession
+	ApiStreamSession,
+	ApiThreejsSceneFields,
+	ApiThreejsSceneResponse,
+	ApiSvgGeneratorResponse
 } from './api';
 
 // HuggingFace types

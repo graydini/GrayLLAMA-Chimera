@@ -191,6 +191,9 @@ export { extractSseDataPayload, parseSseJsonStream, splitSseRecords } from './ss
 // Stream session identity (conversation-id based)
 export { streamIdentity } from './stream-identity';
 
+// Three.js scene reaction (scene fields -> HTML preview)
+export { threejsSceneHtml, threejsSceneMessage } from './threejs-scene';
+
 // MCP utilities
 export {
 	detectMcpTransportFromUrl,

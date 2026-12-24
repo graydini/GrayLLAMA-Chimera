@@ -13,6 +13,8 @@
 #include "ggml-backend.h"
 #include "jeveration/engine.h"
 #include "jeveration/teveration.h"
+#include "threejs/scene_head.h"
+#include "svg/svg_head.h"
 #include "json.h"
 #include "stb/stb_image.h"
 #include "llama.h"
@@ -657,6 +659,8 @@ void server_jeveration_shutdown() {
     rt.mctx = nullptr;
     rt.model_name.clear();
     rt.mode.clear();
+    threejs_scene_shutdown();
+    svg_generator_shutdown();
 }
 
 std::unique_ptr<server_http_res> server_jeveration_backends(
@@ -721,6 +725,63 @@ std::unique_ptr<server_http_res> server_jeveration_generate(
     if (task.empty()) {
         const std::string image_b64 = json_value(req, "image_b64", std::string());
         task = image_b64.empty() ? "text_to_image" : "image_to_image";
+    }
+    if (task == "threejs_scene") {
+        const std::string prompt = json_value(req, "prompt", std::string());
+        const std::string image_b64 = json_value(req, "image_b64", std::string());
+        if (prompt.empty() && image_b64.empty()) {
+            return make_error(ERROR_TYPE_INVALID_REQUEST,
+                    "Write or paste a prompt, attach an image, or open a conversation first.");
+        }
+        double seconds = 0.0;
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string fields_str = image_b64.empty()
+            ? threejs_scene_generate(params, model, model_name, prompt, seconds, err)
+            : threejs_scene_generate_image(params, model, model_name, mctx, get_media_marker(), image_b64, seconds, err);
+        if (fields_str.empty()) {
+            return make_error(ERROR_TYPE_SERVER, err);
+        }
+        const json fields = json::parse(fields_str);
+        const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        json result = {
+            {"backbone", model_name},
+            {"engine", "threejs_scene"},
+            {"task", task},
+            {"prompt", prompt},
+            {"fields", fields},
+            {"seconds", seconds},
+            {"total_seconds", total},
+        };
+        return make_json(200, result);
+    }
+    if (task == "svg_generator") {
+        const std::string prompt = json_value(req, "prompt", std::string());
+        const std::string image_b64 = json_value(req, "image_b64", std::string());
+        if (prompt.empty() && image_b64.empty()) {
+            return make_error(ERROR_TYPE_INVALID_REQUEST,
+                    "Write or paste a prompt, attach an image, or open a conversation first.");
+        }
+        double seconds = 0.0;
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string svg = image_b64.empty()
+            ? svg_generator_generate(params, model, model_name, prompt, seconds, err)
+            : svg_generator_generate_image(params, model, model_name, mctx, get_media_marker(), image_b64, seconds, err);
+        if (svg.empty()) {
+            return make_error(ERROR_TYPE_SERVER, err);
+        }
+        const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        json result = {
+            {"backbone", model_name},
+            {"engine", "svg_generator"},
+            {"task", task},
+            {"prompt", prompt},
+            {"svg", svg},
+            {"seconds", seconds},
+            {"total_seconds", total},
+        };
+        return make_json(200, result);
     }
     if (task != "text_to_image" && task != "image_to_image" && task != "dense") {
         return make_error(ERROR_TYPE_INVALID_REQUEST, "Unknown task: " + task);

@@ -95,6 +95,61 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				defaultValue: false,
+				help: 'Runtime refusal-direction projection (freeweights decensor) on the loaded model.',
+				key: SETTINGS_KEYS.DECENSOR,
+				label: 'Decensor',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Chat composer flyout: project self-correction loops ("Wait, actually, let me reconsider...") out of the loaded model.',
+				key: SETTINGS_KEYS.BEHAVIOR_LOOP,
+				label: 'No reasoning loops',
+				standaloneField: false,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Chat composer flyout: project assistant filler ("Certainly! I would be happy to help...") out of the loaded model.',
+				key: SETTINGS_KEYS.BEHAVIOR_BOILERPLATE,
+				label: 'No boilerplate',
+				standaloneField: false,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
+				help: 'Chat composer flyout: project emoji out of the loaded model.',
+				key: SETTINGS_KEYS.BEHAVIOR_EMOJI,
+				label: 'No emoji',
+				standaloneField: false,
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: 0.35,
+				help: 'Chat composer flyout: projection strength of the no-reasoning-loops map (0 to 1).',
+				key: SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH,
+				label: 'No reasoning loops strength',
+				standaloneField: false,
+				type: SettingsFieldType.INPUT
+			},
+			{
+				defaultValue: 0.35,
+				help: 'Chat composer flyout: projection strength of the no-boilerplate map (0 to 1).',
+				key: SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH,
+				label: 'No boilerplate strength',
+				standaloneField: false,
+				type: SettingsFieldType.INPUT
+			},
+			{
+				defaultValue: 0.35,
+				help: 'Chat composer flyout: projection strength of the no-emoji map (0 to 1).',
+				key: SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH,
+				label: 'No emoji strength',
+				standaloneField: false,
+				type: SettingsFieldType.INPUT
+			},
+			{
 				defaultValue: '',
 				help: 'The starting message that defines how model should behave.',
 				key: SETTINGS_KEYS.SYSTEM_MESSAGE,

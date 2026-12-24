@@ -3,7 +3,12 @@
 	import { SETTINGS_KEYS, SYSTEM_MESSAGE_PLACEHOLDER } from '#lib/constants/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useDraftMessages } from '#lib/hooks/use-draft-messages.svelte.ts';
-	import { isGenerateImageRequestValid, type GenerateImageOptions } from '#lib/services/index.ts';
+	import {
+		isGenerateImageRequestValid,
+		type GenerateImageOptions,
+		type GenerateSvgOptions,
+		type GenerateThreejsOptions
+	} from '#lib/services/index.ts';
 	import { chatStore, conversationsStore, deviceStore, settingsStore } from '#lib/stores/index.ts';
 	import { hapticTap, shouldTypeToFocus } from '#lib/utils/index.ts';
 	import { afterNavigate } from '$app/navigation';
@@ -17,6 +22,8 @@
 		onFileRemove?: (fileId: string) => void;
 		onFileUpload?: (files: File[]) => void;
 		onGenerateImage?: (prompt: string, options?: GenerateImageOptions) => Promise<boolean>;
+		onGenerateThreejs?: (prompt: string, options?: GenerateThreejsOptions) => Promise<boolean>;
+		onGenerateSvg?: (prompt: string, options?: GenerateSvgOptions) => Promise<boolean>;
 		onSend?: (message: string, files?: ChatUploadedFile[]) => Promise<boolean>;
 		onStop?: () => void;
 		uploadedFiles?: ChatUploadedFile[];
@@ -29,6 +36,8 @@
 		onFileRemove,
 		onFileUpload,
 		onGenerateImage,
+		onGenerateThreejs,
+		onGenerateSvg,
 		onSend,
 		onStop,
 		uploadedFiles = $bindable([])
@@ -100,6 +109,175 @@
 		if (!success) {
 			message = prompt;
 			uploadedFiles = files;
+			await tick();
+		}
+
+		return success;
+	}
+
+	async function uploadedTextPrompt(): Promise<string> {
+		const parts: string[] = [];
+
+		for (const file of uploadedFiles) {
+			if (file.isLoading) continue;
+
+			let text = file.textContent?.trim();
+
+			if (file.file && (file.type.startsWith('text/') || /^application\/(json|xml)$/i.test(file.type))) {
+				try {
+					text = (await file.file.text()).trim();
+				} catch {
+					// use textContent when the file cannot be read again
+				}
+			}
+
+			if (text) parts.push(text);
+		}
+
+		return parts.join('\n\n').trim();
+	}
+
+	function conversationPrompt(): string {
+		const lines: string[] = [];
+
+		for (const msg of conversationsStore.activeMessages) {
+			if (msg.role === MessageRole.SYSTEM) continue;
+
+			let content = (msg.content ?? '').trim().replace(/```[\s\S]*?```/g, ' ').replace(/\s+/g, ' ').trim();
+
+			if (content) lines.push(`${msg.role}: ${content.slice(0, 800)}`);
+		}
+
+		const prompt = lines.join('\n').trim();
+
+		return prompt.length > 4000 ? prompt.slice(-4000) : prompt;
+	}
+
+	function readFileDataUrl(file: File): Promise<string> {
+		return new Promise((resolve, reject) => {
+			const reader = new FileReader();
+
+			reader.onload = () => resolve(String(reader.result));
+			reader.onerror = () => reject(reader.error ?? new Error('Failed to read the image'));
+			reader.readAsDataURL(file);
+		});
+	}
+
+	function downscaleImageDataUrl(dataUrl: string, maxSide = 448): Promise<string> {
+		return new Promise((resolve) => {
+			const img = new Image();
+
+			img.onload = () => {
+				const w0 = img.naturalWidth || img.width;
+				const h0 = img.naturalHeight || img.height;
+				const scale = Math.min(1, maxSide / Math.max(w0, h0, 1));
+				const w = Math.max(1, Math.round(w0 * scale));
+				const h = Math.max(1, Math.round(h0 * scale));
+				const canvas = document.createElement('canvas');
+
+				canvas.width = w;
+				canvas.height = h;
+
+				const ctx = canvas.getContext('2d');
+
+				if (!ctx) {
+					resolve(dataUrl);
+
+					return;
+				}
+
+				ctx.drawImage(img, 0, 0, w, h);
+				resolve(canvas.toDataURL('image/jpeg', 0.9));
+			};
+			img.onerror = () => resolve(dataUrl);
+			img.src = dataUrl;
+		});
+	}
+
+	async function findImagePrompt(): Promise<string | undefined> {
+		for (const file of uploadedFiles) {
+			if (file.isLoading || !file.type.startsWith('image/')) continue;
+
+			try {
+				const dataUrl = file.preview ?? (await readFileDataUrl(file.file));
+
+				return await downscaleImageDataUrl(dataUrl);
+			} catch {
+				// try the next source
+			}
+		}
+
+		return undefined;
+	}
+
+	async function prepareGeneratorInput(): Promise<{
+		prompt: string;
+		options: GenerateThreejsOptions;
+		originalMessage: string;
+		originalFiles: ChatUploadedFile[];
+	} | null> {
+		const originalMessage = message;
+		const originalFiles = [...uploadedFiles];
+		const typed = message.trim();
+		const pasted = await uploadedTextPrompt();
+		const imageB64 = await findImagePrompt();
+		let prompt = [typed, pasted].filter(Boolean).join('\n\n');
+		let promptFromConversation = false;
+
+		if (!prompt && !imageB64) {
+			prompt = conversationPrompt();
+			promptFromConversation = prompt.length > 0;
+		}
+
+		if (!prompt && !imageB64) return null;
+
+		message = '';
+		uploadedFiles = [];
+		clearDraft();
+
+		const options: GenerateThreejsOptions = {};
+
+		if (imageB64) options.imageB64 = imageB64;
+
+		if (promptFromConversation) options.promptFromConversation = true;
+
+		return { prompt, options, originalMessage, originalFiles };
+	}
+
+	async function handleGenerateThreejs(count?: number) {
+		if (disabled || hasLoadingAttachments || isLoading) return false;
+
+		if (!chatFormRef?.checkModelSelected()) return false;
+
+		const input = await prepareGeneratorInput();
+
+		if (!input) return false;
+
+		const success = await onGenerateThreejs?.(input.prompt, { ...input.options, count });
+
+		if (!success) {
+			message = input.originalMessage;
+			uploadedFiles = input.originalFiles;
+			await tick();
+		}
+
+		return success;
+	}
+
+	async function handleGenerateSvg(count?: number) {
+		if (disabled || hasLoadingAttachments || isLoading) return false;
+
+		if (!chatFormRef?.checkModelSelected()) return false;
+
+		const input = await prepareGeneratorInput();
+
+		if (!input) return false;
+
+		const success = await onGenerateSvg?.(input.prompt, { ...input.options, count });
+
+		if (!success) {
+			message = input.originalMessage;
+			uploadedFiles = input.originalFiles;
 			await tick();
 		}
 
@@ -246,6 +424,8 @@
 		{isLoading}
 		onFilesAdd={handleFilesAdd}
 		onGenerateImage={onGenerateImage ? handleGenerateImage : undefined}
+		onGenerateThreejs={onGenerateThreejs ? handleGenerateThreejs : undefined}
+		onGenerateSvg={onGenerateSvg ? handleGenerateSvg : undefined}
 		{onStop}
 		onSubmit={handleSubmit}
 		onSystemPromptClick={handleSystemPromptClick}

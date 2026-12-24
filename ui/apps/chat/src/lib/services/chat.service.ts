@@ -13,6 +13,7 @@ import {
 	API_SLOTS,
 	API_STREAM,
 	CONTROL_ACTION,
+	GENERATE_IMAGE_COUNT_MAX,
 	HEADERS,
 	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS,
@@ -41,7 +42,9 @@ import type {
 	ApiChatMessageContentPart,
 	ApiChatMessageData,
 	ApiGenerateImageResponse,
-	ApiStreamSession
+	ApiStreamSession,
+	ApiThreejsSceneResponse,
+	ApiSvgGeneratorResponse
 } from '#lib/types/api.js';
 import type {
 	DatabaseMessageExtraMcpPrompt,
@@ -80,9 +83,24 @@ function streamStorageKey(conversationId: string): string {
 	return STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX + conversationId;
 }
 
+/** Options for the native three.js scene head. */
+export interface GenerateThreejsOptions {
+	count?: number;
+	imageB64?: string;
+	promptFromConversation?: boolean;
+}
+
+/** Options for the native SVG generator head. */
+export interface GenerateSvgOptions {
+	count?: number;
+	imageB64?: string;
+	promptFromConversation?: boolean;
+}
+
 /** Options for image generation (text-to-image, Jeveration image-to-image, dense prediction). */
 export interface GenerateImageOptions {
 	task?: 'text_to_image' | 'image_to_image' | 'dense';
+	count?: number;
 	imageB64?: string;
 	sourceName?: string;
 	i2iTask?: string;
@@ -98,6 +116,56 @@ export function isGenerateImageRequestValid(prompt: string, options?: GenerateIm
 	const task = options?.task ?? 'text_to_image';
 
 	return task === 'text_to_image' ? prompt.trim().length > 0 : Boolean(options?.imageB64?.trim());
+}
+
+/** Sends one image generation request to the server. */
+function generateImageOnce(
+	prompt: string,
+	model?: string | null,
+	signal?: AbortSignal,
+	options?: GenerateImageOptions
+): Promise<ApiGenerateImageResponse> {
+	const task = options?.task ?? 'text_to_image';
+	const body: {
+		model?: string;
+		prompt?: string;
+		seed: number;
+		task: string;
+		image_b64?: string;
+		i2i_task?: string;
+		caption?: string;
+		from_photo?: boolean;
+		keep_tokens?: boolean;
+		width?: number;
+		height?: number;
+	} = {
+		seed: options?.seed ?? Math.floor(Math.random() * 2147483647),
+		task
+	};
+
+	if (task === 'text_to_image') {
+		body.prompt = prompt;
+	}
+
+	if (options?.imageB64) body.image_b64 = options.imageB64;
+
+	if (task === 'image_to_image') {
+		body.i2i_task = options?.i2iTask ?? 'hed';
+		body.caption = options?.caption ?? prompt;
+
+		if (options?.fromPhoto) body.from_photo = true;
+	}
+
+	if (task !== 'dense') body.keep_tokens = options?.keepTokens === true;
+
+	if (options?.width !== undefined || options?.height !== undefined) {
+		body.width = options?.width ?? 512;
+		body.height = options?.height ?? 512;
+	}
+
+	if (model) body.model = model;
+
+	return apiPost<ApiGenerateImageResponse>(API_GENERATE.GENERATE, body, { signal });
 }
 
 export class ChatService {
@@ -125,54 +193,6 @@ export class ChatService {
 	 * @param model - Optional model name to check slots for (required in ROUTER mode)
 	 * @returns {Promise<boolean>} Promise that resolves to true if all slots are idle, false if any is processing
 	 */
-	static async generateImage(
-		prompt: string,
-		model?: string | null,
-		signal?: AbortSignal,
-		options?: GenerateImageOptions
-	): Promise<ApiGenerateImageResponse> {
-		const task = options?.task ?? 'text_to_image';
-		const body: {
-			model?: string;
-			prompt?: string;
-			seed: number;
-			task: string;
-			image_b64?: string;
-			i2i_task?: string;
-			caption?: string;
-			from_photo?: boolean;
-			keep_tokens?: boolean;
-			width?: number;
-			height?: number;
-		} = {
-			seed: options?.seed ?? Math.floor(Math.random() * 2147483647),
-			task
-		};
-
-		if (task === 'text_to_image') {
-			body.prompt = prompt;
-		}
-
-		if (options?.imageB64) body.image_b64 = options.imageB64;
-
-		if (task === 'image_to_image') {
-			body.i2i_task = options?.i2iTask ?? 'hed';
-			body.caption = options?.caption ?? prompt;
-			if (options?.fromPhoto) body.from_photo = true;
-		}
-
-		if (task !== 'dense') body.keep_tokens = options?.keepTokens === true;
-
-		if (options?.width !== undefined || options?.height !== undefined) {
-			body.width = options?.width ?? 512;
-			body.height = options?.height ?? 512;
-		}
-
-		if (model) body.model = model;
-
-		return apiPost<ApiGenerateImageResponse>(API_GENERATE.GENERATE, body, { signal });
-	}
-
 	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
 		try {
 			const url = model ? `${API_SLOTS.LIST}?model=${encodeURIComponent(model)}` : API_SLOTS.LIST;
@@ -186,6 +206,114 @@ export class ChatService {
 		} catch {
 			return true;
 		}
+	}
+
+	/**
+	 * Generates an image for the selected task. When `count` is greater than 1, requests
+	 * run one after another with incremented seeds and their images are combined.
+	 */
+	/** Runs the native three.js scene head (system-one reaction) for a prompt. */
+	static async generateThreejsScene(
+		prompt: string,
+		model?: string | null,
+		options?: GenerateThreejsOptions,
+		signal?: AbortSignal
+	): Promise<ApiThreejsSceneResponse> {
+		const body: { model?: string; prompt: string; task: string; image_b64?: string } = {
+			prompt,
+			task: 'threejs_scene'
+		};
+
+		if (model) body.model = model;
+
+		const imageB64 = options?.imageB64?.trim();
+
+		if (imageB64) body.image_b64 = imageB64;
+
+		return apiPost<ApiThreejsSceneResponse>(API_GENERATE.GENERATE, body, { signal });
+	}
+
+	/** Runs the native SVG generator head for a prompt or image. */
+	static async generateSvg(
+		prompt: string,
+		model?: string | null,
+		options?: GenerateSvgOptions,
+		signal?: AbortSignal
+	): Promise<ApiSvgGeneratorResponse> {
+		const body: { model?: string; prompt: string; task: string; image_b64?: string } = {
+			prompt,
+			task: 'svg_generator'
+		};
+
+		if (model) body.model = model;
+
+		const imageB64 = options?.imageB64?.trim();
+
+		if (imageB64) body.image_b64 = imageB64;
+
+		return apiPost<ApiSvgGeneratorResponse>(API_GENERATE.GENERATE, body, { signal });
+	}
+
+	/**
+	 * Generates an image for the selected task. When `count` is greater than 1, requests
+	 * run one after another with incremented seeds and their images are combined.
+	 */
+	static async generateImage(
+		prompt: string,
+		model?: string | null,
+		signal?: AbortSignal,
+		options?: GenerateImageOptions
+	): Promise<ApiGenerateImageResponse> {
+		const task = options?.task ?? 'text_to_image';
+		const requested = Math.trunc(options?.count ?? 1);
+		const count =
+			task === 'dense'
+				? 1
+				: Math.min(
+						GENERATE_IMAGE_COUNT_MAX,
+						Math.max(1, Number.isFinite(requested) ? requested : 1)
+					);
+
+		if (count === 1) {
+			return generateImageOnce(prompt, model, signal, options);
+		}
+
+		const images: { b64: string; label?: string }[] = [];
+
+		let last: ApiGenerateImageResponse | null = null;
+		let seconds = 0;
+		let keepTokens = false;
+		let keptTokens = 0;
+
+		const baseSeed = options?.seed;
+
+		for (let i = 0; i < count; i++) {
+			const result = await generateImageOnce(prompt, model, signal, {
+				...options,
+				count: 1,
+				seed: baseSeed !== undefined ? baseSeed + i : undefined
+			});
+
+			last = result;
+			seconds += result.seconds ?? 0;
+			keepTokens = keepTokens || result.keep_tokens === true;
+			keptTokens += result.kept_tokens ?? 0;
+
+			for (const image of result.images ?? []) {
+				if (!image.b64) continue;
+
+				images.push({ ...image, label: `${image.label ?? 'Result'} ${i + 1}` });
+			}
+		}
+
+		return {
+			...(last ?? {}),
+			images,
+			keep_tokens: keepTokens,
+			kept_tokens: keptTokens,
+			seconds,
+			seed: baseSeed ?? last?.seed
+		};
 	}
 
 	/**

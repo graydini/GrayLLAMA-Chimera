@@ -6,6 +6,7 @@ export const GENERATE_IMAGE_TOOL_NAME = BuiltInTool.BROWSER_GENERATE_IMAGE;
 export const GENERATED_IMAGE_NAME_REGEX = /^generated-image-\d+\.png$/i;
 export const GENERATED_IMAGE_SOURCE_REGEX = /^(?:https?:\/\/)?generated-image-(\d+)\.png$/i;
 
+export const GENERATE_IMAGE_COUNT_MAX = 16;
 export const GENERATE_IMAGE_TASKS = ['text_to_image', 'image_to_image', 'dense'] as const;
 export const GENERATE_IMAGE_I2I_TASKS = [
 	'hed',

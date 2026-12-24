@@ -19,6 +19,16 @@ export const API_GENERATE = {
 	GENERATE: '/generate'
 };
 
+// runtime decensor toggle (freeweights refusal-direction projection)
+export const API_DECENSOR = {
+	SET: '/decensor'
+};
+
+// runtime reply-habit projection maps (loops, boilerplate, emoji)
+export const API_BEHAVIOR = {
+	SET: '/behavior'
+};
+
 // slot introspection, requires the --slots flag on the server
 export const API_SLOTS = {
 	LIST: './slots'

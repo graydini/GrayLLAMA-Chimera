@@ -61,6 +61,10 @@ add_library(${TARGET}
     ../jeveration/engine.h
     ../jeveration/codec.cpp
     ../jeveration/codec.h
+    ../jeveration/openmagvit2.cpp
+    ../jeveration/openmagvit2.h
+    ../jeveration/openmagvit2_head.cpp
+    ../jeveration/openmagvit2_head.h
     ../jeveration/teveration.cpp
     ../jeveration/teveration.h
     ../jeveration/teveration_image.cpp
@@ -68,6 +72,10 @@ add_library(${TARGET}
     ../jeveration/teveration_clip_bpe.cpp
     ../jeveration/teveration_clip_bpe.h
     ../jeveration/teveration_util.h
+    ../threejs/scene_head.cpp
+    ../threejs/scene_head.h
+    ../svg/svg_head.cpp
+    ../svg/svg_head.h
     server-connect.cpp
     server-connect.h
     server-http.cpp

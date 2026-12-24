@@ -44,87 +44,113 @@ vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, 
 
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter)
 {
+#if K_PER_ITER == 8
+    const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
+    const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+    const uint iybs = col - col%QUANT_K; // y block start index
+
+    // Load activations once per batch column, then dequantize each weight block once for all columns.
+    vec4 bv0[NUM_COLS];
+    vec4 bv1[NUM_COLS];
+#if QUANT_R == 2
+    // Note that we end up fetching bogus elements here, but its fine as they will be
+    // within an accessible block.
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
+        bv0[j] = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
+        bv1[j] = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        bv0[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        bv1[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
+    }
+#endif
+
+#if defined(DATA_A_PQ2_0) || defined(DATA_A_PTQ1_0)
+    // The 2-bit codes are 0..3 and the dequantizer turns them into c-1.
+    // dot(b, c-1) == dot(b, c) - sum(b), and sum(b) does not depend on the row,
+    // so it is cheaper to fold the -1 into one correction per (j, i) instead of
+    // subtracting 1.0 from every dequantized weight of every row.
+    FLOAT_TYPE bsum[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        bsum[j] = (bv0[j].x + bv0[j].y + bv0[j].z + bv0[j].w) + (bv1[j].x + bv1[j].y + bv1[j].z + bv1[j].w);
+    }
+#endif
+
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K; // block index
+        ibi += p.ncols;
+
+#if defined(DATA_A_PTQ1_0)
+        // Same -1 folding as PQ2_0: digits are 0..2 and dequant is (digit-1)*d.
+        const vec4 f0 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 1u)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 2u)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 3u)));
+        const vec4 f1 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 4u)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 5u)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 6u)),
+                             float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 7u)));
+        const FLOAT_TYPE d = float(data_a[a_offset + ib].d);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const FLOAT_TYPE rowtmp = dot(f0, bv0[j]) + dot(f1, bv1[j]) - bsum[j];
+            temp[j][n] += rowtmp * d;
+        }
+#elif defined(DATA_A_PQ2_0)
+        const uint bits0 = uint(data_a[a_offset + ib].qs[iqs / 4u]);
+        const uint bits1 = uint(data_a[a_offset + ib].qs[iqs / 4u + 1u]);
+        const vec4 c0 = vec4(bits0 & 3u, (bits0 >> 2u) & 3u, (bits0 >> 4u) & 3u, bits0 >> 6u);
+        const vec4 c1 = vec4(bits1 & 3u, (bits1 >> 2u) & 3u, (bits1 >> 4u) & 3u, bits1 >> 6u);
+        const FLOAT_TYPE d = float(data_a[a_offset + ib].d);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const FLOAT_TYPE rowtmp = dot(c0, bv0[j]) + dot(c1, bv1[j]) - bsum[j];
+            temp[j][n] += rowtmp * d;
+        }
+#else
+        vec4 v = dequantize4(ib, iqs, a_offset);
+        vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+
+        const vec2 dm = get_dm(ib, a_offset);
+        if (dm.y != 0) { // quant has min component
+            v = v * dm.x + dm.y;
+            v2 = v2 * dm.x + dm.y;
+        } else {
+            v *= dm.x;
+            v2 *= dm.x;
+        }
+
+        // matrix multiplication, one weight block reused for every column
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            FLOAT_TYPE rowtmp = temp[j][n];
+            rowtmp = fma(bv0[j].x, v.x, rowtmp);
+            rowtmp = fma(bv0[j].y, v.y, rowtmp);
+            rowtmp = fma(bv0[j].z, v.z, rowtmp);
+            rowtmp = fma(bv0[j].w, v.w, rowtmp);
+            rowtmp = fma(bv1[j].x, v2.x, rowtmp);
+            rowtmp = fma(bv1[j].y, v2.y, rowtmp);
+            rowtmp = fma(bv1[j].z, v2.z, rowtmp);
+            rowtmp = fma(bv1[j].w, v2.w, rowtmp);
+            temp[j][n] = rowtmp;
+        }
+#endif
+    }
+#else
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         const uint col = i*BLOCK_SIZE + K_PER_ITER*tid;
         const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
         const uint iybs = col - col%QUANT_K; // y block start index
-
-#if K_PER_ITER == 8
-#if QUANT_R == 2
-        // Note that we end up fetching bogus elements here, but its fine as they'll be
-        // within an accessible block.
-        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
-        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
-        const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
-        const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
-#else
-        const vec4 bv0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
-        const vec4 bv1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
-#endif
-#else
         bool OOB_y;
         bool OOB_z;
         bool OOB_w;
 
         const vec4 b = load_b(j, iybs, iqs, lastiter, OOB_y, OOB_z, OOB_w);
-#endif
-
-#if defined(DATA_A_PQ2_0) || defined(DATA_A_PTQ1_0)
-        // The 2-bit codes are 0..3 and the dequantizer turns them into c-1.
-        // dot(b, c-1) == dot(b, c) - sum(b), and sum(b) does not depend on the row,
-        // so it is cheaper to fold the -1 into one correction per (j, i) instead of
-        // subtracting 1.0 from every dequantized weight of every row.
-        const float bsum = (bv0.x + bv0.y + bv0.z + bv0.w) + (bv1.x + bv1.y + bv1.z + bv1.w);
-#endif
         uint ibi = first_row*p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
             ibi += p.ncols;
-
-#if K_PER_ITER == 8
-#if defined(DATA_A_PTQ1_0)
-            // Same -1 folding as PQ2_0: digits are 0..2 and dequant is (digit-1)*d.
-            const vec4 f0 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 1u)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 2u)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 3u)));
-            const vec4 f1 = vec4(float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 4u)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 5u)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 6u)),
-                                 float(PTQ1_0_DIGIT(data_a[a_offset + ib], iqs + 7u)));
-
-            const FLOAT_TYPE rowtmp = dot(f0, bv0) + dot(f1, bv1) - bsum;
-
-            temp[j][n] += rowtmp * float(data_a[a_offset + ib].d);
-#elif defined(DATA_A_PQ2_0)
-            const uint bits0 = uint(data_a[a_offset + ib].qs[iqs / 4u]);
-            const uint bits1 = uint(data_a[a_offset + ib].qs[iqs / 4u + 1u]);
-            const vec4 c0 = vec4(bits0 & 3u, (bits0 >> 2u) & 3u, (bits0 >> 4u) & 3u, bits0 >> 6u);
-            const vec4 c1 = vec4(bits1 & 3u, (bits1 >> 2u) & 3u, (bits1 >> 4u) & 3u, bits1 >> 6u);
-
-            const FLOAT_TYPE rowtmp = dot(c0, bv0) + dot(c1, bv1) - bsum;
-
-            temp[j][n] += rowtmp * float(data_a[a_offset + ib].d);
-#else
-            vec4 v = dequantize4(ib, iqs, a_offset);
-            vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
-
-            const vec2 dm = get_dm(ib, a_offset);
-            if (dm.y != 0) { // quant has min component
-                v = v * dm.x + dm.y;
-                v2 = v2 * dm.x + dm.y;
-            }
-
-            // matrix multiplication
-            FLOAT_TYPE rowtmp = dot(bv0, v);
-            rowtmp += dot(bv1, v2);
-
-            if (dm.y == 0)
-                rowtmp *= dm.x;
-
-            temp[j][n] += rowtmp;
-#endif
-#else
             if (!OOB_w) {
                 const vec4 v = dequantize4(ib, iqs, a_offset);
                 temp[j][n] += dot(v, b);
@@ -142,9 +168,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
                 const FLOAT_TYPE v = dequantize1(ib, iqs, a_offset);
                 temp[j][n] = fma(v, b.x, temp[j][n]);
             }
-#endif
         }
     }
+#endif
 }
 
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)

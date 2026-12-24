@@ -21,6 +21,7 @@
 	import {
 		CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES,
 		CLIPBOARD_CONTENT_QUOTE_PREFIX,
+		GENERATE_IMAGE_COUNT_MAX,
 		ICON_CLASS_DEFAULT,
 		INITIAL_FILE_SIZE,
 		OPEN_OVERLAY_SELECTOR,
@@ -103,6 +104,8 @@
 		onAttachmentRemove?: (index: number) => void;
 		onFilesAdd?: (files: File[]) => void;
 		onGenerateImage?: (options?: GenerateImageOptions) => unknown;
+		onGenerateThreejs?: (count?: number) => unknown;
+		onGenerateSvg?: (count?: number) => unknown;
 		onStop?: () => void;
 		onSubmit?: () => void;
 		onSystemPromptClick?: (draft: { message: string; files: ChatUploadedFile[] }) => void;
@@ -123,6 +126,8 @@
 		onAttachmentRemove,
 		onFilesAdd,
 		onGenerateImage,
+		onGenerateThreejs,
+		onGenerateSvg,
 		onStop,
 		onSubmit,
 		onSystemPromptClick,
@@ -306,14 +311,30 @@
 				)
 			)
 	);
-	let canGenerateImage = $derived(
+	let canOpenImageOptions = $derived(
 		!!onGenerateImage &&
-			(value.trim().length > 0 || hasImageSource) &&
 			!disabled &&
 			!isLoading &&
 			!hasLoadingAttachments &&
 			!systemMode &&
 			hasModelSelected
+	);
+	let canGenerateImage = $derived(
+		canOpenImageOptions && (value.trim().length > 0 || hasImageSource)
+	);
+	let canGenerateThreejs = $derived(
+		!!onGenerateThreejs &&
+			!disabled &&
+			!isLoading &&
+			!hasLoadingAttachments &&
+			!systemMode
+	);
+	let canGenerateSvg = $derived(
+		!!onGenerateSvg &&
+			!disabled &&
+			!isLoading &&
+			!hasLoadingAttachments &&
+			!systemMode
 	);
 	// while a voice message records, what is being said shows in the empty message box; once
 	// it stops, the text goes with the clip, as its transcript
@@ -727,12 +748,39 @@
 	// a send asked for while the dictated text is still being refined waits for it
 	let isSendWaiting = $state(false);
 
+	// shared count box: images, three.js scenes and SVGs use the same 1..max count
+	let generatorCount = $state('1');
+
+	function generatorCountValue(): number {
+		const parsed = Math.trunc(Number(generatorCount.trim()));
+
+		if (!Number.isFinite(parsed)) return 1;
+
+		return Math.min(GENERATE_IMAGE_COUNT_MAX, Math.max(1, parsed));
+	}
+
 	function generateImage(options?: GenerateImageOptions) {
 		if (!canGenerateImage) return;
 
 		if (pickers.isWorkingDirectoryPickerOpen) pickers.handleWorkingDirectoryClose();
 
 		void onGenerateImage?.(options);
+	}
+
+	function generateThreejs() {
+		if (!canGenerateThreejs) return;
+
+		if (pickers.isWorkingDirectoryPickerOpen) pickers.handleWorkingDirectoryClose();
+
+		void onGenerateThreejs?.(generatorCountValue());
+	}
+
+	function generateSvg() {
+		if (!canGenerateSvg) return;
+
+		if (pickers.isWorkingDirectoryPickerOpen) pickers.handleWorkingDirectoryClose();
+
+		void onGenerateSvg?.(generatorCountValue());
 	}
 
 	/** Sends the message; dictated text that is still being refined is sent refined. */
@@ -981,10 +1029,16 @@
 						isVoiceRefining={voice.isRefining}
 						micWarning={micUnavailableReason ?? micError}
 						canGenerateImage={canGenerateImage}
+						canOpenImageOptions={canOpenImageOptions}
+						bind:count={generatorCount}
 						hasPrompt={value.trim().length > 0}
 						onFileUpload={handleFileUpload}
 						onFilesSelect={handleFileSelect}
 						onGenerateImage={onGenerateImage ? generateImage : undefined}
+						onGenerateThreejs={onGenerateThreejs ? generateThreejs : undefined}
+						canGenerateThreejs={canGenerateThreejs}
+						onGenerateSvg={onGenerateSvg ? generateSvg : undefined}
+						canGenerateSvg={canGenerateSvg}
 						{uploadedFiles}
 						onMicClick={handleMicClick}
 						{onStop}

@@ -1,7 +1,8 @@
 <script lang="ts">
+	import ChatFormBehaviorMenu from './ChatFormBehaviorMenu.svelte';
 	import ChatFormGenerateImageMenu from './ChatFormGenerateImageMenu.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { LoaderCircle, SkipForward, Square } from '@lucide/svelte';
+	import { Box, Code, LoaderCircle, SkipForward, Square } from '@lucide/svelte';
 	import {
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
@@ -24,7 +25,11 @@
 
 	interface Props {
 		canGenerateImage?: boolean;
+		canGenerateThreejs?: boolean;
+		canGenerateSvg?: boolean;
+		canOpenImageOptions?: boolean;
 		canSend?: boolean;
+		count?: string;
 		hasPrompt?: boolean;
 		class?: string;
 		disabled?: boolean;
@@ -58,6 +63,8 @@
 		onFileUpload?: () => void;
 		onFilesSelect?: (files: File[]) => void;
 		onGenerateImage?: (options?: GenerateImageOptions) => void;
+		onGenerateThreejs?: (count?: string) => void;
+		onGenerateSvg?: (count?: string) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
 		onSystemPromptClick?: () => void;
@@ -66,7 +73,11 @@
 
 	let {
 		canGenerateImage = false,
+		canGenerateThreejs = false,
+		canGenerateSvg = false,
+		canOpenImageOptions = false,
 		canSend = false,
+		count = $bindable('1'),
 		hasPrompt = true,
 		class: className = '',
 		disabled = false,
@@ -79,6 +90,8 @@
 		onFilesSelect,
 		onFileUpload,
 		onGenerateImage,
+		onGenerateThreejs,
+		onGenerateSvg,
 		onMicClick,
 		onStop,
 		onSystemPromptClick,
@@ -198,6 +211,49 @@
 				useGlobalSelection
 			/>
 		{/if}
+
+		<ChatFormBehaviorMenu {disabled} />
+
+		{#if onGenerateImage}
+			<ChatFormGenerateImageMenu
+				{canGenerateImage}
+				{canOpenImageOptions}
+				bind:count
+				{disabled}
+				{hasPrompt}
+				isGenerating={isLoading}
+				{onGenerateImage}
+				{uploadedFiles}
+			/>
+		{/if}
+
+		{#if onGenerateThreejs}
+			<Button
+				aria-label="Generate three.js scene"
+				class="size-8 rounded-full p-0 max-md:size-9"
+				disabled={!canGenerateThreejs}
+				onclick={() => onGenerateThreejs?.(count)}
+				title="Generate three.js scene"
+				type="button"
+				variant="secondary"
+			>
+				<Box class={ICON_CLASS_DEFAULT} />
+			</Button>
+		{/if}
+
+		{#if onGenerateSvg}
+			<Button
+				aria-label="Generate SVG"
+				class="size-8 rounded-full p-0 max-md:size-9"
+				disabled={!canGenerateSvg}
+				onclick={() => onGenerateSvg?.(count)}
+				title="Generate SVG"
+				type="button"
+				variant="secondary"
+			>
+				<Code class={ICON_CLASS_DEFAULT} />
+			</Button>
+		{/if}
 	</div>
 
 	{#if isVoiceRefining}
@@ -212,17 +268,7 @@
 		</span>
 	{/if}
 
-		{#if onGenerateImage}
-			<ChatFormGenerateImageMenu
-				{canGenerateImage}
-				{disabled}
-				{hasPrompt}
-				{onGenerateImage}
-				{uploadedFiles}
-			/>
-		{/if}
-
-		{#if isReasoning && !canSend}
+	{#if isReasoning && !canSend}
 		<Button
 			class="group size-8 rounded-full p-0 max-md:size-9"
 			onclick={() =>

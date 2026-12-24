@@ -156,6 +156,10 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t post_decensor;
+    server_http_context::handler_t post_behavior;
+    server_http_context::handler_t get_decensor;
+    server_http_context::handler_t get_behavior;
     server_http_context::handler_t get_backends;
     server_http_context::handler_t post_load;
     server_http_context::handler_t post_generate;

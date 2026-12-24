@@ -147,6 +147,115 @@ architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
   `parallel = 2`, q4_0 K/V, flash attention and `--decision-seqs 12`. It fits the 8 GiB
   card with about 1.7 GiB free.
 
+## Muse-Glimmer 1.5 and DFlash2 speculative decoding
+
+**Muse-Glimmer 1.5 runs natively, including the vision and video projector.** The GGUF
+architecture is `muse-glimmer`; the converter is `conversion/muse_glimmer.py` and the
+vision projector loads through `mtmd`. Glimmer 1.5 mmproj files use the
+`muse-glimmer-1.5` projector type: row-major `ij` position encoding for images, the
+exact `pt=2` temporal patch embedding (`v.patch_embd.weight` and `.1`), and
+pre-shuffle average pooling for `video_compression_ratio = 4`. For video input the
+server uses the Glimmer video frame tokens (`<|vid_start|>`,
+`<|vid_frame_separator|>`, `<|vid_end|>`) and source frame timestamps.
+
+DFlash2 drafting works with the Muse-Glimmer target through
+`--spec-type draft-dflash2 --spec-draft-model <draft.gguf>`:
+
+```sh
+llama-server -m Muse-Glimmer-1.5-30B-IQ3_XXS.gguf \
+  --mmproj mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --no-mmproj-offload \
+  --spec-type draft-dflash2 \
+  --spec-draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --spec-draft-n-max 7 --device Vulkan0 --ctx-size 32768 \
+  --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
+```
+
+On AMD GCN (MI25, gfx900) over Vulkan, the multi-column DFlash draft/verify path
+(batch 8) reads F16 activations through `pipeline_contig_cpy_f32_f16` and the
+`f16/f32` dequant mul-mat-vec pipelines. The quant shaders keep one row tile per
+workgroup: 4 rows for standard quants, 8 rows for the refactored IQ types
+(IQ3_XXS, IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS, IQ4_XS, Q4_K) and 2 rows for IQ1_M. The
+refactored shaders load the activations once per column and each weight block once
+for all columns, which removes the GCN VGPR spills. Single-column decode keeps the
+previous tuned row counts.
+
+Measured on the MI25 (16 GiB, Vulkan, gfx900): Muse-Glimmer-1.5-30B IQ3_XXS with the
+Q4_K_M DFlash2 draft at `--spec-draft-n-max 7`, ctx 32768, q8_0 K/V and flash
+attention runs at **20.4-20.8 t/s** versus **17.1 t/s** plain generation (about
++21%), coherence-checked, not diffed.
+
+## Runtime decensor (freeweights)
+
+**Runtime refusal-direction projection, ported from
+[JakeATX/freeweights](https://github.com/JakeATX/freeweights) by JakeATX.** It runs inside
+GrayLLAMA's own `llama-server` and `llama-cli`: a linear projection (control vector) is
+applied at each layer of a model that is already loaded, and removed again without a
+reload. No second runner and no model file is changed.
+
+- The map is a small GGUF of refusal directions, one per layer (3 directions per layer
+  in the generated maps). `--decensor` (or `--decensor auto`) extracts the map from the
+  loaded model with a local prompt set and caches it under `~/.cache/llama-decensor/`
+  (or `--decensor-dir`). The first enable takes about 10 s on a 1.7B model; later
+  enables load the cached map in a few milliseconds.
+- `--decensor <path.gguf>` loads a map file directly. `--decensor hf:REPO:FILE` and
+  `--decensor pull[:FAMILY]` (`--decensor-repo`) pull a map from Hugging Face.
+  `--decensor-strength` sets the projection scale (default 1.0), and `--cvec-mode`
+  selects `add`, `project` or `project-pos`; `--decensor` uses `project`.
+- On a server, `POST /decensor` with `{"enabled": true}` or `{"enabled": false}` turns
+  it on or off for the loaded model. In router mode the body also needs `model`.
+  The toggle clears the KV cache and the slot prompts, because earlier activations are
+  stale. While a slot is busy the toggle waits for it to go idle.
+- The enabled state is stored per model next to the cached map (`<hash>.enabled` in the
+  decensor cache dir). A reloaded model, a new router child, or a restarted server comes
+  back with the projection applied before it serves requests. `{"enabled": false}` removes
+  the state file.
+- `GET /decensor` (router: `GET /decensor?model=<name>`) returns the loaded model's live
+  state: `{"enabled": bool, "spec": "...", "strength": n}`.
+- Web UI: Settings -> General -> **Decensor**. The checkbox calls `POST /decensor`, sends
+  the selected model in router mode. On page load and whenever a model becomes loaded, the
+  UI reads `GET /decensor` and shows the server's actual state: an "on" the server reports
+  shows as checked (and can be turned off), and a UI "on" the server does not have is sent
+  to the server.
+- With `--control-vector` the decensor map is skipped and a warning is printed.
+
+## Runtime reply-habit maps (loops, boilerplate, emoji)
+
+The same projection path drives three reply-habit maps. Each map is a contrastive per-layer
+direction extracted from the loaded model itself (phrase states in synthetic habit examples
+versus control answers), then projected out of the residual stream while the model serves.
+
+- `POST /behavior` with `{"loop": true, "boilerplate": true, "emoji": true}` (any subset;
+  `false` or missing keys are off) sets the active maps on the loaded model. In router mode
+  the body also needs `model`. Each map has its own projection strength in `strengths`
+  (`{"loop": n, "boilerplate": n, "emoji": n}`, each 0..2, default 0.35), so each direction
+  keeps its own scale and a strength can change without re-extracting. The older top-level
+  `strength` (0..2) still works and sets the scale of every enabled map. The body
+  `{"enabled": false}` is not used.
+  The toggle clears the KV cache and the slot prompts, and waits for a busy slot to go idle.
+- `GET /behavior` (router: `GET /behavior?model=<name>`) returns the live state:
+  `{"loop": bool, "boilerplate": bool, "emoji": bool, "strength": n, "strengths": {"loop": n,
+  "boilerplate": n, "emoji": n}}` (`strength` is the first enabled map's value, kept for
+  older clients).
+- `loop` projects out self-correction traces ("Wait, actually, let me reconsider...");
+  `boilerplate` projects out stock assistant filler ("Certainly! I'd be happy to help...",
+  "I hope this helps!"); `emoji` projects out emoji from replies.
+- Maps are extracted on first enable for a model (about 1-5 s on a 4B) and cached under
+  `~/.cache/llama-decensor/` as `<hash>-beh2-<kind>.gguf` (or `--decensor-dir`). The active
+  kinds and per-kind strengths are stored in `<hash>-beh.state` next to the map (one
+  strength line per kind; an older single-strength file is read for all three) and restored when the
+  model is loaded again (reload, new router child, server restart).
+- The decensor map and the behaviour maps combine into the one control-vector slot; each
+  direction keeps its own scale, so the decensor stays at full strength while the behaviour
+  maps use their strength. `LLAMA_BEHAVIOR_PCS` (control principal components projected out
+  of the difference, default 8), `LLAMA_BEHAVIOR_TAG` (cache filename suffix) and
+  `LLAMA_BEHAVIOR_DEBUG` (per-sample state logs) tune extraction.
+- Web UI: the sliders button in the chat composer (**Reply behaviour**) has the three
+  switches **No reasoning loops**, **No boilerplate**, **No emoji**, each with its own
+  strength slider (0 to 1, step 0.05, default 0.35; the slider is off while its switch is
+  off). On page load and whenever a model becomes loaded, the UI reads `GET /behavior` and aligns the switches and strengths
+  with the server's actual state: an "on" the server reports shows as checked (and can be
+  turned off), and a UI "on" the server does not have is sent to the server.
+
 ## What is in here
 
 ### Metal
@@ -177,6 +286,8 @@ architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
 - Device-local allocation on GCN instead of the host-visible BAR window.
 - `MUL_MAT_ID` row tiles sized for skewed routing, and the large FWHT layers on their own
   kernels.
+- Multi-column decode casts activations to F16 on GCN and sets GCN row tiles per quant
+  family (8 rows for the IQ types, 2 for IQ1_M, 4 for standard quants).
 - Tuning knobs: `GGML_VK_GCN_WARPTILE_{L,M,S}`, `GGML_VK_GCN_RM`, `GGML_VK_GCN_GDN`.
 
 ### CUDA
@@ -193,6 +304,8 @@ architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
   the two-stream hyper-connection mix.
 - Inkling 2 and Inkling 2 Loop.
 - Millie 2 types: `q1_sym32k` and `q4_sym16k`, with the Vulkan kernels.
+- Muse-Glimmer 1.5: native text and vision/video projector support (`muse-glimmer` and
+  `muse-glimmer-1.5`), with DFlash2 speculative drafting.
 - NVIDIA Nemotron-Labs Dory 2.0: a looped hybrid GDN model with its own `dory2` loader.
 - MiniCPM5-MoE.
 - A runtime loop window: a plain Qwen3.5/3.6 GGUF can run a loop without a conversion step,
@@ -211,6 +324,7 @@ architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
   resident on the GPU. `llama-moe-trace` records the profile.
 - `--prefill-experts`, plus the Qwen late-layer prefill and KV-projector hooks.
 - voxcpm audio: text to speech through the server, alongside chat.
+- Runtime decensor (`--decensor`, `POST /decensor`, UI toggle), from JakeATX/freeweights.
 - MCP agent, reasoning budget, checkpoints, and requests that run together.
 
 ## Where it came from
@@ -219,6 +333,9 @@ architecture is `dory2`, loaded by `src/models/dory2.cpp`, and the converter is
 - [BeeLlama.cpp](https://github.com/Anbeeld/beellama.cpp) — the common ancestor: KVarN KV
   cache, the precision tail, the low-bit cache types, adaptive draft control, loop protection.
   Its feature docs are still accurate for those parts.
+- [JakeATX/freeweights](https://github.com/JakeATX/freeweights) by JakeATX — the runtime
+  decensor: the projection control-vector modes, the decensor map extraction and cache,
+  and the command-line flags. Ported into this fork with a server route and UI toggle.
 - The AMD Metal backend started in [ToshLLM](https://github.com/engeldlgado/toshllm) by
   Engelbert Delgado: the initial AMD-first Metal work (ToshGEMM, FA-AMD, the wave64 port).
   This fork adds kernel improvements on top of it. The MoE expert cache came from

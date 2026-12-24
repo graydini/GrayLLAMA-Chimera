@@ -17,6 +17,60 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     const uint l0   = (itid % (TPB / 8)) * NL;
     const uint y_idx = i * QUANT_K + 32 * ib32;
 
+    if (NUM_COLS > 1) {
+        FLOAT_TYPE dscale[NUM_ROWS];
+        uint qh[NUM_ROWS];
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint rr = min(n, num_rows - 1);
+            const uint ibin = a_offset + (first_row + rr) * num_blocks_per_row + i;
+            const float d = float(data_a[ibin].d);
+            const uint scale = (data_a[ibin].scales[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+            dscale[n] = FLOAT_TYPE(d * (1 + 2 * scale));
+            qh[n] = data_a[ibin].qh[ib32];
+        }
+        for (uint ll = 0; ll < NL; ++ll) {
+            const uint l = l0 + ll;
+            vec4 g0[NUM_ROWS];
+            vec4 g1[NUM_ROWS];
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                const uint rr = min(n, num_rows - 1);
+                const uint ibin = a_offset + (first_row + rr) * num_blocks_per_row + i;
+                const u8vec2 qs = unpack8(uint32_t(data_a_packed16[ibin].qs[4 * ib32 + l])).xy;
+                const uint sign = data_a[ibin].signs[4 * ib32 + l];
+                const vec4 grid0 = vec4(unpack8(iq3s_grid[qs.x | ((qh[n] << (8 - 2*l)) & 0x100)]));
+                const vec4 grid1 = vec4(unpack8(iq3s_grid[qs.y | ((qh[n] << (7 - 2*l)) & 0x100)]));
+                g0[n] = vec4(
+                    (sign &   1) != 0 ? -grid0.x : grid0.x,
+                    (sign &   2) != 0 ? -grid0.y : grid0.y,
+                    (sign &   4) != 0 ? -grid0.z : grid0.z,
+                    (sign &   8) != 0 ? -grid0.w : grid0.w);
+                g1[n] = vec4(
+                    (sign &  16) != 0 ? -grid1.x : grid1.x,
+                    (sign &  32) != 0 ? -grid1.y : grid1.y,
+                    (sign &  64) != 0 ? -grid1.z : grid1.z,
+                    (sign & 128) != 0 ? -grid1.w : grid1.w);
+            }
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0]);
+                const vec4 b4 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1]);
+                [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                    const FLOAT_TYPE sum =
+                          fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(g0[n].x),
+                          fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(g0[n].y),
+                          fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(g0[n].z),
+                          fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(g0[n].w),
+                          fma(FLOAT_TYPE(b4.x), FLOAT_TYPE(g1[n].x),
+                          fma(FLOAT_TYPE(b4.y), FLOAT_TYPE(g1[n].y),
+                          fma(FLOAT_TYPE(b4.z), FLOAT_TYPE(g1[n].z),
+                          fma(FLOAT_TYPE(b4.w), FLOAT_TYPE(g1[n].w),
+                          FLOAT_TYPE(0.0)))))))));
+                    temp[j][n] = fma(dscale[n], sum, temp[j][n]);
+                }
+            }
+        }
+        return;
+    }
+
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const float d = float(data_a[ibi].d);
@@ -25,7 +79,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const uint qh = data_a[ibi].qh[ib32];
         [[unroll]] for (uint ll = 0; ll < NL; ++ll) {
             const uint l = l0 + ll;
-            const u8vec2 qs = unpack8(uint32_t(data_a_packed16[ibi].qs[4 * ib32 + l])).xy; // vec4 used due to #12147
+            const u8vec2 qs = unpack8(uint32_t(data_a_packed16[ibi].qs[4 * ib32 + l])).xy;
             const uint sign = data_a[ibi].signs[4 * ib32 + l];
             const vec4 grid0 = vec4(unpack8(iq3s_grid[qs.x | ((qh << (8 - 2*l)) & 0x100)]));
             const vec4 grid1 = vec4(unpack8(iq3s_grid[qs.y | ((qh << (7 - 2*l)) & 0x100)]));

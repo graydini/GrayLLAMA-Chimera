@@ -907,6 +907,12 @@ extern "C" {
     // to an n_embd x n_layers buffer starting from layer 1.
     // il_start and il_end are the layer range the vector should apply to (both inclusive)
     // See llama_control_vector_load in common to load a control vector.
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD = 0,
+        LLAMA_CVEC_MODE_PROJECT,
+        LLAMA_CVEC_MODE_PROJECT_POS,
+    };
+
     LLAMA_API int32_t llama_set_adapter_cvec(
             struct llama_context * ctx,
                      const float * data,
@@ -914,6 +920,39 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Extended control vector setter: n_dir orthonormal directions per layer.
+    // LLAMA_CVEC_MODE_PROJECT subtracts x - s * sum_j (x . d_j) d_j, PROJECT_POS
+    // uses max(0, x . d_j). Pass data == NULL to clear the control vector.
+    LLAMA_API int32_t llama_set_adapter_cvec_ex(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   n_dir,
+                         int32_t   il_start,
+                         int32_t   il_end,
+              enum llama_cvec_mode mode,
+                         float   scale);
+
+    // Same as llama_set_adapter_cvec_ex, with one scale per direction (dir_scales[0..n_dir-1]).
+    // The projection subtracts dir_scales[j] * (x . d_j) d_j for each direction j.
+    LLAMA_API int32_t llama_set_adapter_cvec_scaled(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   n_dir,
+                         int32_t   il_start,
+                         int32_t   il_end,
+              enum llama_cvec_mode mode,
+                     const float * dir_scales);
+
+    // Dynamically set or clear the graph evaluation callback on an existing context.
+    LLAMA_API void llama_set_eval_callback(
+            struct llama_context * ctx,
+            ggml_backend_sched_eval_callback cb_eval,
+            void * user_data);
 
     //
     // Memory

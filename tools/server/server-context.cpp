@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -18,6 +19,8 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "decensor.h"
+#include "behavior.h"
 #include "base64.hpp"
 #include "fit.h"
 #include "llama.h"
@@ -1359,6 +1362,17 @@ private:
 
     common_params params_base;
 
+    // runtime steering state of the loaded model: decensor toggle + behaviour map kinds
+    bool                     decensor_active   = false;
+    std::string              decensor_spec     = "auto";
+    float                    decensor_strength = 1.0f;
+    std::vector<std::string> behavior_kinds;
+    float                    behavior_strength = 0.35f; // reported overall strength (first enabled kind)
+    // per-kind map strength; each keeps its value while the kind is off
+    std::map<std::string, float> behavior_strengths = {
+        { "loop", 0.35f }, { "boilerplate", 0.35f }, { "emoji", 0.35f },
+    };
+
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
 
@@ -1418,6 +1432,169 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    // The decensor toggle outlives the process that served the model: the enabled state is
+    // kept next to the cached map and restored when the model is loaded again (router child
+    // restart, reload, server restart).
+    static std::string decensor_state_file(const llama_model * model, const std::string & model_path, const std::string & cache_dir_override) {
+        const std::string cache_dir = common_decensor_cache_dir(cache_dir_override);
+        const std::string fp = common_decensor_model_hash(model, model_path);
+        return (std::filesystem::path(cache_dir) / (fp + ".enabled")).string();
+    }
+
+    static void save_decensor_state(const llama_model * model, const std::string & model_path, const std::string & cache_dir_override, const std::string & spec, float strength) {
+        const std::string path = decensor_state_file(model, model_path, cache_dir_override);
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        std::ofstream fout(path, std::ios::binary | std::ios::trunc);
+        if (fout) {
+            fout << spec << "\n" << strength << "\n";
+        }
+    }
+
+    static void clear_decensor_state(const llama_model * model, const std::string & model_path, const std::string & cache_dir_override) {
+        std::error_code ec;
+        std::filesystem::remove(decensor_state_file(model, model_path, cache_dir_override), ec);
+    }
+
+    static std::string behavior_state_file(const llama_model * model, const std::string & model_path, const std::string & cache_dir_override) {
+        const std::string cache_dir = common_decensor_cache_dir(cache_dir_override);
+        const std::string fp = common_decensor_model_hash(model, model_path);
+        return (std::filesystem::path(cache_dir) / (fp + "-beh.state")).string();
+    }
+
+    static void save_behavior_state(const llama_model * model, const std::string & model_path, const std::string & cache_dir_override, const std::vector<std::string> & kinds, const std::map<std::string, float> & strengths) {
+        std::error_code ec;
+        const std::string path = behavior_state_file(model, model_path, cache_dir_override);
+        // the file is kept with an empty kinds line when all maps are off, so the per-kind
+        // strengths are still there after a restart
+        std::string csv;
+        for (const auto & k : kinds) {
+            if (!csv.empty()) {
+                csv += ",";
+            }
+            csv += k;
+        }
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        std::ofstream fout(path, std::ios::binary | std::ios::trunc);
+        if (fout) {
+            fout << csv << "\n";
+            // one strength per kind in fixed order; a legacy file has a single line here
+            for (const char * kind : { "loop", "boilerplate", "emoji" }) {
+                auto it = strengths.find(kind);
+                fout << (it != strengths.end() ? it->second : 0.35f) << "\n";
+            }
+        }
+    }
+
+    void restore_behavior_state() {
+        const std::string path = behavior_state_file(model_tgt, params_base.model.path, params_base.decensor_dir);
+        std::ifstream fin(path, std::ios::binary);
+        if (!fin) {
+            return;
+        }
+        std::string csv;
+        std::getline(fin, csv);
+        while (!csv.empty() && (csv.back() == '\r' || csv.back() == '\n')) {
+            csv.pop_back();
+        }
+        std::vector<std::string> kinds;
+        size_t pos = 0;
+        while (pos <= csv.size()) {
+            const size_t comma = csv.find(',', pos);
+            const std::string kind = csv.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (common_behavior_valid_kind(kind)) {
+                kinds.push_back(kind);
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+        // lines 2..4 hold loop, boilerplate, emoji strength; a legacy file holds one line for all
+        const std::vector<std::string> order = { "loop", "boilerplate", "emoji" };
+        std::map<std::string, float> strengths = behavior_strengths;
+        std::string line;
+        size_t idx = 0;
+        while (std::getline(fin, line)) {
+            float v = 0.0f;
+            try {
+                v = std::stof(line);
+            } catch (...) {
+                continue;
+            }
+            if (!(v >= 0.0f) || v > 2.0f) {
+                continue;
+            }
+            if (idx == 0) {
+                for (const auto & k : order) {
+                    strengths[k] = v;
+                }
+            }
+            if (idx < order.size()) {
+                strengths[order[idx]] = v;
+            }
+            ++idx;
+        }
+        behavior_strengths = strengths;
+        if (kinds.empty()) {
+            return;
+        }
+        if (steering_apply(decensor_active, decensor_spec, decensor_strength, kinds, strengths)) {
+            behavior_kinds     = kinds;
+            behavior_strengths = strengths;
+            behavior_strength  = strengths[kinds.front()];
+            std::string kinds_log;
+            for (const auto & k : behavior_kinds) {
+                if (!kinds_log.empty()) kinds_log += ",";
+                char item[64];
+                snprintf(item, sizeof(item), "%s=%.2f", k.c_str(), behavior_strengths[k]);
+                kinds_log += item;
+            }
+            SRV_INF("behavior maps restored for this model: %s\n", kinds_log.c_str());
+        } else {
+            SRV_WRN("behavior restore failed for this model (state=%s)\n", path.c_str());
+        }
+    }
+
+    void restore_decensor_state() {
+        const std::string path = decensor_state_file(model_tgt, params_base.model.path, params_base.decensor_dir);
+        std::ifstream fin(path, std::ios::binary);
+        if (!fin) {
+            return;
+        }
+        std::string spec;
+        float strength = 1.0f;
+        std::getline(fin, spec);
+        if (!(fin >> strength)) {
+            strength = 1.0f;
+        }
+        while (!spec.empty() && (spec.back() == '\r' || spec.back() == '\n')) {
+            spec.pop_back();
+        }
+        if (spec.empty()) {
+            return;
+        }
+        common_decensor_params dp;
+        dp.spec          = spec;
+        dp.cache_dir     = params_base.decensor_dir;
+        dp.hf_repo       = params_base.decensor_repo;
+        dp.hf_token      = params_base.hf_token;
+        dp.chat_template = params_base.chat_template;
+        dp.strength      = strength;
+        dp.layer_start   = params_base.control_vector_layer_start;
+        dp.layer_end     = params_base.control_vector_layer_end;
+        dp.offline       = params_base.offline;
+        dp.is_embedding  = false;
+        if (common_decensor_apply(model_tgt, ctx_tgt, params_base.model.path, dp)) {
+            decensor_active   = true;
+            decensor_spec     = spec;
+            decensor_strength = strength;
+            SRV_INF("decensor restored for this model (spec=%s, strength=%.2f)\n", spec.c_str(), strength);
+        } else {
+            SRV_WRN("decensor restore failed for this model (spec=%s)\n", spec.c_str());
+        }
+    }
 
     void destroy() {
         prompt_cache.reset();
@@ -1615,6 +1792,9 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        restore_decensor_state();
+        restore_behavior_state();
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2778,6 +2958,94 @@ private:
                 });
             }
         }
+    }
+
+    // Compose the decensor projection and/or the behaviour maps into the single cvec slot.
+    bool steering_apply(bool decensor_on, const std::string & spec, float strength, const std::vector<std::string> & kinds, const std::map<std::string, float> & beh_strengths) {
+        const int32_t n_layer  = llama_model_n_layer(model_tgt);
+        const int32_t n_embd   = llama_model_n_embd(model_tgt);
+        const int32_t il_start = params_base.control_vector_layer_start > 0 ? params_base.control_vector_layer_start : 1;
+        const int32_t il_end   = params_base.control_vector_layer_end   > 0 ? params_base.control_vector_layer_end   : n_layer;
+
+        std::vector<float> beh_scales;
+        beh_scales.reserve(kinds.size());
+        for (const auto & k : kinds) {
+            auto it = beh_strengths.find(k);
+            beh_scales.push_back(it != beh_strengths.end() ? it->second : 0.35f);
+        }
+
+        common_behavior_params bp;
+        bp.cache_dir     = params_base.decensor_dir;
+        bp.chat_template = params_base.chat_template;
+        bp.layer_start   = params_base.control_vector_layer_start;
+        bp.layer_end     = params_base.control_vector_layer_end;
+        std::vector<float> beh;
+        int32_t n_beh = 0;
+        if (!kinds.empty()) {
+            n_beh = common_behavior_collect(model_tgt, ctx_tgt, params_base.model.path, kinds, bp, beh);
+            if (n_beh <= 0) {
+                return false;
+            }
+        }
+        if (!decensor_on && n_beh == 0) {
+            return llama_set_adapter_cvec_ex(ctx_tgt, nullptr, 0, 0, 1, 0, 0, LLAMA_CVEC_MODE_ADD, 1.0f) == 0;
+        }
+        if (!decensor_on) {
+            return llama_set_adapter_cvec_scaled(ctx_tgt, beh.data(), beh.size(), n_embd, n_beh, il_start, il_end, LLAMA_CVEC_MODE_PROJECT, beh_scales.data()) == 0;
+        }
+
+        common_decensor_params dp;
+        dp.spec          = spec.empty() ? std::string("auto") : spec;
+        dp.cache_dir     = params_base.decensor_dir;
+        dp.hf_repo       = params_base.decensor_repo;
+        dp.hf_token      = params_base.hf_token;
+        dp.chat_template = params_base.chat_template;
+        dp.strength      = strength;
+        dp.layer_start   = params_base.control_vector_layer_start;
+        dp.layer_end     = params_base.control_vector_layer_end;
+        dp.offline       = params_base.offline;
+        dp.is_embedding  = false; // explicit toggle: a chat preset may enable embeddings too
+        if (!common_decensor_apply(model_tgt, ctx_tgt, params_base.model.path, dp)) {
+            return false;
+        }
+        if (n_beh == 0) {
+            return true;
+        }
+        const std::string map_path = common_decensor_cached_map_path(model_tgt, params_base.model.path, dp);
+        if (map_path.empty()) {
+            SRV_WRN("behavior: no cached decensor map for spec '%s'; behaviour kinds not combined\n", dp.spec.c_str());
+            return true;
+        }
+        const auto dec = common_control_vector_load({{ 1.0f, map_path }}, n_layer, LLAMA_CVEC_MODE_PROJECT);
+        if (dec.n_embd != n_embd || dec.data.empty() || dec.n_dir <= 0) {
+            SRV_WRN("behavior: could not read decensor map %s; behaviour kinds not combined\n", map_path.c_str());
+            return true;
+        }
+        const int32_t n_dir = dec.n_dir + n_beh;
+        const size_t stride = (size_t) n_embd * (size_t) n_dir;
+        std::vector<float> flat((size_t) std::max<int32_t>(0, n_layer - 1) * stride, 0.0f);
+        const size_t dec_layers = dec.data.size() / std::max<size_t>(1, (size_t) n_embd * (size_t) dec.n_dir);
+        const size_t beh_layers = beh.size() / std::max<size_t>(1, (size_t) n_embd * (size_t) n_beh);
+        for (size_t il = 1; il <= std::max(dec_layers, beh_layers); ++il) {
+            float * dst = flat.data() + (il - 1) * stride;
+            if (il <= dec_layers) {
+                std::memcpy(dst, dec.data.data() + (il - 1) * (size_t) n_embd * (size_t) dec.n_dir,
+                            (size_t) n_embd * (size_t) dec.n_dir * sizeof(float));
+            }
+            if (il <= beh_layers) {
+                std::memcpy(dst + (size_t) dec.n_dir * (size_t) n_embd,
+                            beh.data() + (il - 1) * (size_t) n_embd * (size_t) n_beh,
+                            (size_t) n_embd * (size_t) n_beh * sizeof(float));
+            }
+        }
+        std::vector<float> dir_scales((size_t) n_dir, 1.0f);
+        for (int32_t j = 0; j < dec.n_dir; ++j) {
+            dir_scales[(size_t) j] = strength;
+        }
+        for (int32_t j = 0; j < n_beh; ++j) {
+            dir_scales[(size_t) dec.n_dir + (size_t) j] = beh_scales[(size_t) j];
+        }
+        return llama_set_adapter_cvec_scaled(ctx_tgt, flat.data(), flat.size(), n_embd, n_dir, il_start, il_end, LLAMA_CVEC_MODE_PROJECT, dir_scales.data()) == 0;
     }
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
@@ -4179,6 +4447,115 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_DECENSOR:
+                {
+                    bool any_busy = false;
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_busy = true;
+                            break;
+                        }
+                    }
+                    if (any_busy) {
+                        // wait for the slot to go idle (e.g. the toggle raced the first request of an autoload)
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    const std::string spec = task.decensor_spec.empty() ? std::string("auto") : task.decensor_spec;
+                    const bool ok = steering_apply(task.decensor_enabled, spec, task.decensor_strength, behavior_kinds, behavior_strengths);
+                    if (!ok) {
+                        send_error(task, "decensor toggle failed", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    decensor_active   = task.decensor_enabled;
+                    decensor_spec     = spec;
+                    decensor_strength = task.decensor_strength;
+                    if (task.decensor_enabled) {
+                        save_decensor_state(model_tgt, params_base.model.path, params_base.decensor_dir, spec, task.decensor_strength);
+                    } else {
+                        clear_decensor_state(model_tgt, params_base.model.path, params_base.decensor_dir);
+                    }
+                    // KV entries computed under the other steering state are stale
+                    if (llama_get_memory(ctx_tgt) != nullptr) {
+                        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                    }
+                    for (auto & slot : slots) {
+                        slot.prompt_clear();
+                    }
+                    SRV_INF("decensor %s (strength=%.2f)\n", task.decensor_enabled ? "enabled" : "disabled", task.decensor_strength);
+                    auto res = std::make_unique<server_task_result_set_decensor>();
+                    res->id = task.id;
+                    res->enabled = task.decensor_enabled;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_BEHAVIOR:
+                {
+                    bool any_busy = false;
+                    for (auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_busy = true;
+                            break;
+                        }
+                    }
+                    if (any_busy) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    std::map<std::string, float> new_strengths = behavior_strengths;
+                    if (task.behavior_strength > 0.0f) {
+                        for (const auto & k : task.behavior_kinds) {
+                            new_strengths[k] = task.behavior_strength;
+                        }
+                    }
+                    for (const auto & [kind, value] : task.behavior_strengths) {
+                        if (common_behavior_valid_kind(kind)) {
+                            new_strengths[kind] = value;
+                        }
+                    }
+                    const bool ok = steering_apply(decensor_active, decensor_spec, decensor_strength, task.behavior_kinds, new_strengths);
+                    if (!ok) {
+                        send_error(task, "behavior toggle failed", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    behavior_kinds     = task.behavior_kinds;
+                    behavior_strengths = new_strengths;
+                    if (!behavior_kinds.empty()) {
+                        behavior_strength = behavior_strengths[behavior_kinds.front()];
+                    }
+                    save_behavior_state(model_tgt, params_base.model.path, params_base.decensor_dir, behavior_kinds, behavior_strengths);
+                    if (llama_get_memory(ctx_tgt) != nullptr) {
+                        llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                    }
+                    for (auto & slot : slots) {
+                        slot.prompt_clear();
+                    }
+                    std::string kinds_log;
+                    for (const auto & k : behavior_kinds) {
+                        if (!kinds_log.empty()) kinds_log += ",";
+                        char item[64];
+                        snprintf(item, sizeof(item), "%s=%.2f", k.c_str(), behavior_strengths[k]);
+                        kinds_log += item;
+                    }
+                    SRV_INF("behavior maps: %s\n", kinds_log.empty() ? "off" : kinds_log.c_str());
+                    auto res = std::make_unique<server_task_result_set_behavior>();
+                    res->id = task.id;
+                    res->kinds = task.behavior_kinds;
+                    res->strength = behavior_strength;
+                    res->strengths = behavior_strengths;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_GET_STEERING:
+                {
+                    auto res = std::make_unique<server_task_result_get_steering>();
+                    res->id                = task.id;
+                    res->decensor_enabled  = decensor_active;
+                    res->decensor_strength = decensor_strength;
+                    res->decensor_spec     = decensor_spec;
+                    res->behavior_kinds     = behavior_kinds;
+                    res->behavior_strength  = behavior_strength;
+                    res->behavior_strengths = behavior_strengths;
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -7973,6 +8350,177 @@ void server_routes::init_routes() {
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_decensor = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("enabled") || !body.at("enabled").is_boolean()) {
+            res->error(format_error_response("Request body must be an object with a boolean \"enabled\" field", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_DECENSOR);
+            task.id                = rd.get_new_id();
+            task.decensor_enabled  = body.at("enabled").get<bool>();
+            task.decensor_strength = json_value(body, "strength", 1.0f);
+            task.decensor_spec     = json_value(body, "spec", std::string());
+            rd.post_task(std::move(task));
+        }
+
+        // get the result
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            // connection was closed
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_set_decensor*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_behavior = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (...) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::vector<std::string> kinds;
+        for (const char * kind : { "loop", "boilerplate", "emoji" }) {
+            if (body.contains(kind)) {
+                if (!body.at(kind).is_boolean()) {
+                    res->error(format_error_response(std::string("Field \"") + kind + "\" must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (body.at(kind).get<bool>()) {
+                    kinds.push_back(kind);
+                }
+            }
+        }
+
+        const float strength = json_value(body, "strength", 0.0f);
+        if (!(strength >= 0.0f) || strength > 2.0f) {
+            res->error(format_error_response("Field \"strength\" must be a number in [0, 2]", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::map<std::string, float> strengths;
+        if (body.contains("strengths")) {
+            if (!body.at("strengths").is_object()) {
+                res->error(format_error_response("Field \"strengths\" must be an object", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            for (const char * kind : { "loop", "boilerplate", "emoji" }) {
+                if (!body.at("strengths").contains(kind)) {
+                    continue;
+                }
+                const json & val = body.at("strengths").at(kind);
+                if (!val.is_number()) {
+                    res->error(format_error_response(std::string("Field \"strengths.") + kind + "\" must be a number", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const float v = val.get<float>();
+                if (!(v >= 0.0f) || v > 2.0f) {
+                    res->error(format_error_response(std::string("Field \"strengths.") + kind + "\" must be a number in [0, 2]", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                strengths[kind] = v;
+            }
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_BEHAVIOR);
+            task.id                 = rd.get_new_id();
+            task.behavior_kinds     = std::move(kinds);
+            task.behavior_strength  = strength;
+            task.behavior_strengths = std::move(strengths);
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_set_behavior*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_decensor = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_STEERING);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * st = dynamic_cast<server_task_result_get_steering *>(result.get());
+        GGML_ASSERT(st != nullptr);
+        res->ok(st->to_json().at("decensor"));
+        return res;
+    };
+
+    this->get_behavior = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_STEERING);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * st = dynamic_cast<server_task_result_get_steering *>(result.get());
+        GGML_ASSERT(st != nullptr);
+        const json behavior = st->to_json().at("behavior");
+        json out = behavior.at("enabled");
+        out["strength"] = behavior.at("strength");
+        out["strengths"] = behavior.at("strengths");
+        res->ok(out);
         return res;
     };
 }

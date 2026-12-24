@@ -29,6 +29,7 @@
 	import { usePwa } from '#lib/hooks/use-pwa.svelte.ts';
 	import { useSidebarReveal } from '#lib/hooks/use-sidebar-reveal.svelte.ts';
 	import { RouterService } from '#lib/services/router.service.ts';
+	import { ServerModelStatus } from '#lib/enums/index.ts';
 	import { startHuggingFace } from '#lib/stores/huggingface.svelte.ts';
 	import {
 		chatStore,
@@ -68,6 +69,33 @@
 	let showBuildVersion = $derived(
 		settingsStore.config[SETTINGS_KEYS.SHOW_BUILD_VERSION] as boolean
 	);
+
+	// The server keeps the decensor and reply-behaviour switches per model. When a model
+	// becomes loaded (page load, reload, switch), read the server's actual state and align the
+	// UI switches with it, so a switch the server has on shows on and can be turned off.
+	const decensorModelStatus = new Map<string, string>();
+	let decensorLastKey = '';
+	$effect(() => {
+		if (!settingsStore.isInitialized) return;
+		if (!serverStore.isRouterMode) {
+			const model = modelsStore.activeModelId ?? modelsStore.selectedModelName;
+			const key = `model|${model ?? ''}`;
+			if (!model || key === decensorLastKey) return;
+			decensorLastKey = key;
+			void settingsStore.reconcileDecensor(model);
+			void settingsStore.reconcileBehavior(model);
+			return;
+		}
+		for (const entry of modelsStore.routerModels) {
+			const status = entry.status?.value ?? '';
+			const prev = decensorModelStatus.get(entry.id);
+			decensorModelStatus.set(entry.id, status);
+			if (status === ServerModelStatus.LOADED && prev !== ServerModelStatus.LOADED) {
+				void settingsStore.reconcileDecensor(entry.id);
+				void settingsStore.reconcileBehavior(entry.id);
+			}
+		}
+	});
 
 	// Keep the hook object intact: destructuring would read its getters once and freeze them
 	const pwa = usePwa();

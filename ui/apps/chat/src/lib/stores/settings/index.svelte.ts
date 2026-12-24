@@ -7,15 +7,23 @@
  * ParameterSyncService.
  */
 
-import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	API_BEHAVIOR,
+	API_DECENSOR,
+	SETTING_CONFIG_DEFAULT,
+	SETTINGS_KEYS
+} from '#lib/constants/index.ts';
 import { ColorMode } from '#lib/enums/index.ts';
 import { ParameterSyncService } from '#lib/services/parameter-sync.service.ts';
 import { SettingsService } from '#lib/services/settings.service.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
+import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import type { SettingsExportType } from '#lib/types/index.ts';
 import {
+	apiFetch,
+	apiPost,
 	configToParameterRecord,
 	getConfigValue,
 	normalizeFloatingPoint,
@@ -240,6 +248,236 @@ class SettingsStore {
 	}
 
 	/**
+	 * Strength of one behaviour map from config, kept in the slider range 0..1 (default 0.35).
+	 */
+	private behaviorStrength(key: keyof SettingsConfigType): number {
+		const raw = Number(this.config[key]);
+		if (!Number.isFinite(raw)) return 0.35;
+		return Math.min(1, Math.max(0, Math.round(raw * 100) / 100));
+	}
+
+	/**
+	 * Tell the server to apply (or clear) the runtime decensor projection on the loaded model.
+	 */
+	async syncDecensor(enabled: boolean, modelOverride?: string): Promise<void> {
+		this.steeringQueue = this.steeringQueue.then(async () => {
+			try {
+				const payload: { enabled: boolean; model?: string } = { enabled };
+				if (serverStore.isRouterMode) {
+					const model =
+						modelOverride ?? modelsStore.activeModelId ?? modelsStore.selectedModelName;
+					if (model) {
+						payload.model = model;
+					}
+				}
+				await apiPost(API_DECENSOR.SET, payload);
+			} catch (error) {
+				console.warn('Decensor toggle failed on the server:', error);
+			}
+		});
+		await this.steeringQueue;
+	}
+
+	/**
+	 * Tell the server which reply-habit projection maps (loops, boilerplate, emoji) to apply
+	 * to the loaded model.
+	 */
+	async syncBehavior(modelOverride?: string): Promise<void> {
+		this.steeringQueue = this.steeringQueue.then(async () => {
+			try {
+				const payload: {
+					loop: boolean;
+					boilerplate: boolean;
+					emoji: boolean;
+					strengths: { loop: number; boilerplate: number; emoji: number };
+					model?: string;
+				} = {
+					loop: this.config[SETTINGS_KEYS.BEHAVIOR_LOOP] === true,
+					boilerplate: this.config[SETTINGS_KEYS.BEHAVIOR_BOILERPLATE] === true,
+					emoji: this.config[SETTINGS_KEYS.BEHAVIOR_EMOJI] === true,
+					strengths: {
+						loop: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH),
+						boilerplate: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH),
+						emoji: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH)
+					}
+				};
+				if (serverStore.isRouterMode) {
+					const model =
+						modelOverride ?? modelsStore.activeModelId ?? modelsStore.selectedModelName;
+					if (model) {
+						payload.model = model;
+					}
+				}
+				await apiPost(API_BEHAVIOR.SET, payload);
+			} catch (error) {
+				console.warn('Behaviour toggle failed on the server:', error);
+			}
+		});
+		await this.steeringQueue;
+	}
+
+	/**
+	 * Write values into the config and persist them, without sending anything to the server.
+	 */
+	private applyServerState(updates: Partial<SettingsConfigType>): void {
+		let changed = false;
+		for (const [key, value] of Object.entries(updates)) {
+			if (this.config[key] !== value) {
+				this.config[key] = value;
+				changed = true;
+			}
+		}
+		if (changed) {
+			this.saveConfig();
+		}
+	}
+
+	private steeringModel(modelOverride?: string): string | undefined {
+		if (!serverStore.isRouterMode) return undefined;
+		return modelOverride ?? modelsStore.activeModelId ?? modelsStore.selectedModelName ?? undefined;
+	}
+
+	// bumped by every steering switch change, so a state read that started before the click is dropped
+	private steeringRevision = 0;
+	// serialises steering POSTs so two quick clicks reach the server in order
+	private steeringQueue: Promise<void> = Promise.resolve();
+
+	/**
+	 * Align the decensor switch with the server's actual state for the loaded model. The server
+	 * keeps the switch per model, so the stored value can differ after a reload or a toggle sent
+	 * by another client. A server "on" is shown in the UI so the user can turn it off; a UI "on"
+	 * the server does not have is sent to the server.
+	 */
+	async reconcileDecensor(modelOverride?: string): Promise<void> {
+		try {
+			const model = this.steeringModel(modelOverride);
+			if (serverStore.isRouterMode && !model) return;
+			// autoload=0: a state read must never load (and with models-max 1 evict) a model
+			const path = model
+				? `${API_DECENSOR.SET}?model=${encodeURIComponent(model)}&autoload=0`
+				: API_DECENSOR.SET;
+			const rev = this.steeringRevision;
+			const data = await apiFetch<{ enabled?: boolean }>(path);
+			if (rev !== this.steeringRevision) return;
+			const serverOn = data?.enabled === true;
+			const uiOn = this.config[SETTINGS_KEYS.DECENSOR] === true;
+			if (uiOn && !serverOn) {
+				await this.syncDecensor(true, model);
+			} else if (!uiOn && serverOn) {
+				this.applyServerState({ [SETTINGS_KEYS.DECENSOR]: true });
+			}
+		} catch (error) {
+			console.warn('Decensor state read failed on the server:', error);
+		}
+	}
+
+	/**
+	 * Align the reply-behaviour switches with the server's actual state for the loaded model,
+	 * with the same rule as reconcileDecensor (server "on" is shown, UI "on" is sent).
+	 */
+	async reconcileBehavior(modelOverride?: string): Promise<void> {
+		try {
+			const model = this.steeringModel(modelOverride);
+			if (serverStore.isRouterMode && !model) return;
+			// autoload=0: a state read must never load (and with models-max 1 evict) a model
+			const path = model
+				? `${API_BEHAVIOR.SET}?model=${encodeURIComponent(model)}&autoload=0`
+				: API_BEHAVIOR.SET;
+			const rev = this.steeringRevision;
+			const data = await apiFetch<{
+				loop?: boolean;
+				boilerplate?: boolean;
+				emoji?: boolean;
+				strength?: number;
+				strengths?: { loop?: number; boilerplate?: number; emoji?: number };
+			}>(path);
+			if (rev !== this.steeringRevision) return;
+			const fallbackStrength =
+				typeof data?.strength === 'number' && data.strength > 0 ? data.strength : 0.35;
+			const server = {
+				loop: data?.loop === true,
+				boilerplate: data?.boilerplate === true,
+				emoji: data?.emoji === true
+			};
+			const serverStrength = {
+				loop: typeof data?.strengths?.loop === 'number' ? data.strengths.loop : fallbackStrength,
+				boilerplate:
+					typeof data?.strengths?.boilerplate === 'number'
+						? data.strengths.boilerplate
+						: fallbackStrength,
+				emoji: typeof data?.strengths?.emoji === 'number' ? data.strengths.emoji : fallbackStrength
+			};
+			const ui = {
+				loop: this.config[SETTINGS_KEYS.BEHAVIOR_LOOP] === true,
+				boilerplate: this.config[SETTINGS_KEYS.BEHAVIOR_BOILERPLATE] === true,
+				emoji: this.config[SETTINGS_KEYS.BEHAVIOR_EMOJI] === true
+			};
+			const uiStrength = {
+				loop: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH),
+				boilerplate: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH),
+				emoji: this.behaviorStrength(SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH)
+			};
+			const desired = {
+				loop: ui.loop || server.loop,
+				boilerplate: ui.boilerplate || server.boilerplate,
+				emoji: ui.emoji || server.emoji
+			};
+			// a kind the server has on shows the server's live strength; a kind only the UI has on
+			// keeps the UI strength and carries it to the server
+			const desiredStrength = {
+				loop: server.loop ? serverStrength.loop : uiStrength.loop,
+				boilerplate: server.boilerplate ? serverStrength.boilerplate : uiStrength.boilerplate,
+				emoji: server.emoji ? serverStrength.emoji : uiStrength.emoji
+			};
+			const adopted: Partial<SettingsConfigType> = {};
+			if (desired.loop !== ui.loop) adopted[SETTINGS_KEYS.BEHAVIOR_LOOP] = desired.loop;
+			if (desired.boilerplate !== ui.boilerplate) {
+				adopted[SETTINGS_KEYS.BEHAVIOR_BOILERPLATE] = desired.boilerplate;
+			}
+			if (desired.emoji !== ui.emoji) adopted[SETTINGS_KEYS.BEHAVIOR_EMOJI] = desired.emoji;
+			// strengths above the slider maximum 1 were set by another client; leave them on the
+			// server and do not copy them into config, which only holds slider values
+			if (
+				server.loop &&
+				serverStrength.loop <= 1 &&
+				Math.abs(serverStrength.loop - uiStrength.loop) > 0.005
+			) {
+				adopted[SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH] = serverStrength.loop;
+			}
+			if (
+				server.boilerplate &&
+				serverStrength.boilerplate <= 1 &&
+				Math.abs(serverStrength.boilerplate - uiStrength.boilerplate) > 0.005
+			) {
+				adopted[SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH] = serverStrength.boilerplate;
+			}
+			if (
+				server.emoji &&
+				serverStrength.emoji <= 1 &&
+				Math.abs(serverStrength.emoji - uiStrength.emoji) > 0.005
+			) {
+				adopted[SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH] = serverStrength.emoji;
+			}
+			if (Object.keys(adopted).length > 0) {
+				this.applyServerState(adopted);
+			}
+			if (
+				desired.loop !== server.loop ||
+				desired.boilerplate !== server.boilerplate ||
+				desired.emoji !== server.emoji ||
+				(desired.loop && Math.abs(desiredStrength.loop - serverStrength.loop) > 0.005) ||
+				(desired.boilerplate &&
+					Math.abs(desiredStrength.boilerplate - serverStrength.boilerplate) > 0.005) ||
+				(desired.emoji && Math.abs(desiredStrength.emoji - serverStrength.emoji) > 0.005)
+			) {
+				await this.syncBehavior(model);
+			}
+		} catch (error) {
+			console.warn('Behaviour state read failed on the server:', error);
+		}
+	}
+
+	/**
 	 * Reset all settings to defaults.
 	 */
 	resetAll() {
@@ -355,6 +593,22 @@ class SettingsStore {
 	updateConfig<K extends keyof SettingsConfigType>(key: K, value: SettingsConfigType[K]): void {
 		this.config[key] = value;
 
+		if (key === SETTINGS_KEYS.DECENSOR) {
+			this.steeringRevision++;
+			void this.syncDecensor(value === true);
+		}
+		if (
+			key === SETTINGS_KEYS.BEHAVIOR_LOOP ||
+			key === SETTINGS_KEYS.BEHAVIOR_BOILERPLATE ||
+			key === SETTINGS_KEYS.BEHAVIOR_EMOJI ||
+			key === SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH ||
+			key === SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH ||
+			key === SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH
+		) {
+			this.steeringRevision++;
+			void this.syncBehavior();
+		}
+
 		if (ParameterSyncService.canSyncParameter(key as string)) {
 			const propsDefaults = this.getServerDefaults();
 			const propsDefault = propsDefaults[key as string];
@@ -380,6 +634,22 @@ class SettingsStore {
 	 */
 	updateMultipleConfig(updates: Partial<SettingsConfigType>) {
 		Object.assign(this.config, updates);
+
+		if (SETTINGS_KEYS.DECENSOR in updates) {
+			this.steeringRevision++;
+			void this.syncDecensor(updates[SETTINGS_KEYS.DECENSOR] === true);
+		}
+		if (
+			SETTINGS_KEYS.BEHAVIOR_LOOP in updates ||
+			SETTINGS_KEYS.BEHAVIOR_BOILERPLATE in updates ||
+			SETTINGS_KEYS.BEHAVIOR_EMOJI in updates ||
+			SETTINGS_KEYS.BEHAVIOR_LOOP_STRENGTH in updates ||
+			SETTINGS_KEYS.BEHAVIOR_BOILERPLATE_STRENGTH in updates ||
+			SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH in updates
+		) {
+			this.steeringRevision++;
+			void this.syncBehavior();
+		}
 
 		const propsDefaults = this.getServerDefaults();
 

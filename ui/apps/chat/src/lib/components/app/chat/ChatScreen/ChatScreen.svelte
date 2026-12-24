@@ -26,7 +26,11 @@
 		CHAT_FORM_MOVE_TO_BOTTOM_OUT_MS,
 		ROUTES
 	} from '#lib/constants/index.ts';
-	import type { GenerateImageOptions } from '#lib/services/index.ts';
+	import type {
+		GenerateImageOptions,
+		GenerateSvgOptions,
+		GenerateThreejsOptions
+	} from '#lib/services/index.ts';
 	import { useChatScreenActiveModel } from '#lib/hooks/use-chat-screen-active-model.svelte.ts';
 	import { useChatScreenDragAndDrop } from '#lib/hooks/use-chat-screen-drag-and-drop.svelte.ts';
 	import { useChatScreenFileUpload } from '#lib/hooks/use-chat-screen-file-upload.svelte.ts';
@@ -164,6 +168,21 @@
 		stick.glideToBottom();
 
 		return chatStore.generateImage(prompt, options);
+	}
+
+	async function handleGenerateThreejs(
+		prompt: string,
+		options?: GenerateThreejsOptions
+	): Promise<boolean> {
+		stick.glideToBottom();
+
+		return chatStore.generateThreejsScene(prompt, options);
+	}
+
+	async function handleGenerateSvg(prompt: string, options?: GenerateSvgOptions): Promise<boolean> {
+		stick.glideToBottom();
+
+		return chatStore.generateSvg(prompt, options);
 	}
 
 	let lastScrolledConversationId: string | null = null;
@@ -392,6 +411,8 @@
 				onFileRemove={fileUpload.handleFileRemove}
 				onFileUpload={fileUpload.handleFileUpload}
 				onGenerateImage={handleGenerateImage}
+				onGenerateThreejs={handleGenerateThreejs}
+				onGenerateSvg={handleGenerateSvg}
 				onSend={handleSendMessage}
 				onStop={() => chatStore.stopGeneration()}
 			/>

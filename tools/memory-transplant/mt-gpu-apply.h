@@ -309,11 +309,20 @@ struct map_mat {
     std::vector<float> b; // [out_dim]
 };
 
+struct bridge_mlp {
+    bool enabled = false;
+    int nkv = 8, hd = 128, hid = 32;
+    // per-head raw layouts:
+    // w1k/w1v [h][HID][hd], b1 [h][HID], w2k/w2v [h][hd][HID], b2k/b2v [h][hd]
+    std::vector<float> w1k, w1v, b1, w2k, w2v, b2k, b2v;
+};
+
 struct map_layer {
     int donor_il = -1;
     map_mat k, v;
     bool has_bos = false;
     std::vector<float> bos_k, bos_v;
+    bridge_mlp mlp;
 };
 
 static bool read_gguf_tensor_raw(const std::string & path, const gguf_context * g, const std::string & name,
@@ -345,6 +354,18 @@ static bool load_adapter(const std::string & path,
     json pairing;
     try { pairing = json::parse(pairing_s); }
     catch (const std::exception & e) { err = std::string("bad pairing_json: ") + e.what(); gguf_free(g); return false; }
+    std::string bridge_s;
+    const bool has_bridge = gguf_key_str(g, "kv_transplant.bridge", bridge_s) && bridge_s == "mlp_silu";
+    int b_nkv = 8, b_hd = 128, b_hid = 32;
+    if (has_bridge) {
+        double v = 0;
+        if (gguf_key_num(g, "kv_transplant.bridge_nkv", v)) b_nkv = (int) v;
+        if (gguf_key_num(g, "kv_transplant.bridge_hd", v)) b_hd = (int) v;
+        if (gguf_key_num(g, "kv_transplant.bridge_hid", v)) b_hid = (int) v;
+        if (b_nkv != 8 || b_hd != 128 || b_hid <= 0) {
+            err = "unsupported bridge dims"; gguf_free(g); return false;
+        }
+    }
     for (const auto & entry : pairing.items()) {
         const int til = std::stoi(entry.key());
         const int dil = entry.value().get<int>();
@@ -370,6 +391,28 @@ static bool load_adapter(const std::string & path,
             if (!read_gguf_tensor_raw(path, g, base + "bos_v", L.bos_v, err)) { gguf_free(g); return false; }
             L.has_bos = true;
         }
+        if (has_bridge) {
+            bridge_mlp & M = L.mlp;
+            M.enabled = true; M.nkv = b_nkv; M.hd = b_hd; M.hid = b_hid;
+            const size_t h = (size_t) M.hid, d = (size_t) M.hd, nk = (size_t) M.nkv;
+            if (!read_gguf_tensor_raw(path, g, base + "mlp.w1k", M.w1k, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.w1v", M.w1v, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.b1", M.b1, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.w2k", M.w2k, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.w2v", M.w2v, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.b2k", M.b2k, err) ||
+                    !read_gguf_tensor_raw(path, g, base + "mlp.b2v", M.b2v, err)) {
+                gguf_free(g); return false;
+            }
+            if (M.w1k.size() != nk * h * d || M.w1v.size() != nk * h * d || M.b1.size() != nk * h ||
+                    M.w2k.size() != nk * d * h || M.w2v.size() != nk * d * h ||
+                    M.b2k.size() != nk * d || M.b2v.size() != nk * d) {
+                err = "bad bridge tensor sizes layer " + std::to_string(til); gguf_free(g); return false;
+            }
+            if (L.k.out_dim != (int)(nk * d) || L.v.out_dim != (int)(nk * d)) {
+                err = "bridge dims do not match base adapter layer " + std::to_string(til); gguf_free(g); return false;
+            }
+        }
         layers[til] = std::move(L);
         target_ids.push_back(til);
     }
@@ -379,9 +422,10 @@ static bool load_adapter(const std::string & path,
 }
 
 static bool gpu_map_layer(ggml_backend_t backend, const std::vector<float> & X, int Ntok, int in_dim,
-        const map_mat & km, const map_mat & vm, std::vector<float> & Yk, std::vector<float> & Yv, std::string & err) {
+        const map_mat & km, const map_mat & vm, const bridge_mlp * mlp,
+        std::vector<float> & Yk, std::vector<float> & Yv, std::string & err) {
     if (X.size() != (size_t) Ntok * (size_t) in_dim) { err = "gpu map: X shape mismatch"; return false; }
-    ggml_init_params ip = { 4u * 1024u * 1024u, nullptr, true };
+    ggml_init_params ip = { 16u * 1024u * 1024u, nullptr, true };
     ggml_context * c = ggml_init(ip);
     if (!c) { err = "gpu map: ggml_init failed"; return false; }
     ggml_tensor * twk = ggml_new_tensor_2d(c, GGML_TYPE_F32, in_dim, km.out_dim);
@@ -389,14 +433,49 @@ static bool gpu_map_layer(ggml_backend_t backend, const std::vector<float> & X, 
     ggml_tensor * tx  = ggml_new_tensor_2d(c, GGML_TYPE_F32, in_dim, Ntok);
     ggml_tensor * yk = ggml_mul_mat(c, twk, tx);
     ggml_tensor * yv = ggml_mul_mat(c, twv, tx);
+    struct wref { ggml_tensor * t; const float * data; size_t n; };
+    std::vector<wref> wrefs;
+    std::vector<ggml_tensor *> deltas_k, deltas_v;
+    const bool use_bridge = mlp && mlp->enabled;
+    if (use_bridge) {
+        const int nkv = mlp->nkv, hd = mlp->hd, hid = mlp->hid;
+        if (km.out_dim != nkv * hd || vm.out_dim != nkv * hd) {
+            ggml_free(c); err = "gpu map: bridge dims mismatch"; return false;
+        }
+        auto add_w2 = [&](int ne0, int ne1, const float * ptr) -> ggml_tensor * {
+            ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, ne0, ne1);
+            wrefs.push_back({ t, ptr, (size_t) ne0 * (size_t) ne1 });
+            return t;
+        };
+        for (int h = 0; h < nkv; ++h) {
+            ggml_tensor * tw1k = add_w2(hd, hid, mlp->w1k.data() + (size_t) h * hid * hd);
+            ggml_tensor * tw1v = add_w2(hd, hid, mlp->w1v.data() + (size_t) h * hid * hd);
+            ggml_tensor * tw2k = add_w2(hid, hd, mlp->w2k.data() + (size_t) h * hd * hid);
+            ggml_tensor * tw2v = add_w2(hid, hd, mlp->w2v.data() + (size_t) h * hd * hid);
+            ggml_tensor * tb1 = ggml_new_tensor_1d(c, GGML_TYPE_F32, hid);
+            wrefs.push_back({ tb1, mlp->b1.data() + (size_t) h * hid, (size_t) hid });
+            ggml_tensor * vk = ggml_cont(c, ggml_view_2d(c, yk, hd, Ntok, yk->nb[1], (size_t) h * hd * sizeof(float)));
+            ggml_tensor * vv = ggml_cont(c, ggml_view_2d(c, yv, hd, Ntok, yv->nb[1], (size_t) h * hd * sizeof(float)));
+            ggml_tensor * h1 = ggml_add(c, ggml_mul_mat(c, tw1k, vk), ggml_mul_mat(c, tw1v, vv));
+            h1 = ggml_add(c, h1, ggml_repeat(c, tb1, h1));
+            ggml_tensor * act = ggml_silu(c, h1);
+            deltas_k.push_back(ggml_mul_mat(c, tw2k, act));
+            deltas_v.push_back(ggml_mul_mat(c, tw2v, act));
+        }
+    }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, backend);
     if (!buf) { ggml_free(c); err = "gpu map: alloc_ctx_tensors failed"; return false; }
     ggml_backend_tensor_set(twk, km.w.data(), 0, km.w.size() * sizeof(float));
     ggml_backend_tensor_set(twv, vm.w.data(), 0, vm.w.size() * sizeof(float));
     ggml_backend_tensor_set(tx, X.data(), 0, X.size() * sizeof(float));
+    for (const auto & W : wrefs) ggml_backend_tensor_set(W.t, W.data, 0, W.n * sizeof(float));
     ggml_cgraph * gf = ggml_new_graph(c);
     ggml_build_forward_expand(gf, yk);
     ggml_build_forward_expand(gf, yv);
+    for (size_t h = 0; h < deltas_k.size(); ++h) {
+        ggml_build_forward_expand(gf, deltas_k[h]);
+        ggml_build_forward_expand(gf, deltas_v[h]);
+    }
     const ggml_status st = ggml_backend_graph_compute(backend, gf);
     if (st != GGML_STATUS_SUCCESS) {
         ggml_backend_buffer_free(buf); ggml_free(c); err = "gpu map: compute failed"; return false;
@@ -405,6 +484,24 @@ static bool gpu_map_layer(ggml_backend_t backend, const std::vector<float> & X, 
     Yv.resize((size_t) Ntok * (size_t) vm.out_dim);
     ggml_backend_tensor_get(yk, Yk.data(), 0, Yk.size() * sizeof(float));
     ggml_backend_tensor_get(yv, Yv.data(), 0, Yv.size() * sizeof(float));
+    if (use_bridge) {
+        const int nkv = mlp->nkv, hd = mlp->hd;
+        std::vector<float> dk((size_t) Ntok * hd), dv((size_t) Ntok * hd);
+        for (int h = 0; h < nkv; ++h) {
+            ggml_backend_tensor_get(deltas_k[h], dk.data(), 0, dk.size() * sizeof(float));
+            ggml_backend_tensor_get(deltas_v[h], dv.data(), 0, dv.size() * sizeof(float));
+            const float * bk = mlp->b2k.data() + (size_t) h * hd;
+            const float * bv = mlp->b2v.data() + (size_t) h * hd;
+            for (int t = 0; t < Ntok; ++t) {
+                float * rk = Yk.data() + (size_t) t * (size_t) km.out_dim + (size_t) h * hd;
+                float * rv = Yv.data() + (size_t) t * (size_t) vm.out_dim + (size_t) h * hd;
+                for (int d = 0; d < hd; ++d) {
+                    rk[d] += dk[(size_t) t * hd + d] + bk[d];
+                    rv[d] += dv[(size_t) t * hd + d] + bv[d];
+                }
+            }
+        }
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(c);
     for (int t = 0; t < Ntok; ++t) {
@@ -553,7 +650,7 @@ static bool import_dir_apply(
             memcpy(row + DR.k_dim, dv_sel.data() + (size_t) i * DR.v_dim, sizeof(float) * DR.v_dim);
         }
         std::vector<float> Yk, Yv;
-        if (!gpu_map_layer(backend, X, N_p, feat_dim, A.k, A.v, Yk, Yv, err)) { ok = false; break; }
+        if (!gpu_map_layer(backend, X, N_p, feat_dim, A.k, A.v, A.mlp.enabled ? &A.mlp : nullptr, Yk, Yv, err)) { ok = false; break; }
         n_gpu_layers++;
         std::vector<float> Ksem = Yk;
         for (int i = 0; i < N_p; ++i) {

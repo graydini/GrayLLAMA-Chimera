@@ -88,6 +88,16 @@ inside the runner (`tools/memory-transplant/mt-gpu-apply.h`), so no Python apply
 needed. The map uses the adapter GGUF metadata and the RoPE specs read from the donor and
 target GGUFs.
 
-Content quality is still open: attention-output fitting raised held-out attention-output
-R2 (forward 0.364 -> 0.431; reverse 0.588 -> 0.597) but did not yet make handoff text
-match the target baseline. See the handoff reports for the current measurements.
+The adapter GGUF can also carry a small per-head residual MLP bridge on top of the
+linear map. Its metadata keys are `kv_transplant.bridge=mlp_silu`,
+`kv_transplant.bridge_nkv`, `kv_transplant.bridge_hd` and
+`kv_transplant.bridge_hid`; per-layer tensors are `blk.N.mlp.w1k`, `w1v`, `b1`,
+`w2k`, `w2v`, `b2k`, `b2v`. For each target KV head the GPU graph computes
+`delta = W2 * silu(W1 * [K_h, V_h] + b1) + b2` and adds it to the base mapped K/V
+rows; empty target rows keep the BOS constants. The forward bridge
+(`run/bridge_s2n_mlp.gguf`) was trained on GPU by gradient on target attention
+output MSE with 32 hidden units per head and raised held-out attention-output R2
+from an average 0.386 to 0.725 over 44 layers. Content quality is still open:
+short forward prompts improve (e2 is coherent on the water topic), while long/wiki
+and reverse prompts still loop or miss the baseline answer. See the handoff
+reports in `handoff/` for the current measurements.

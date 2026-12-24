@@ -1,5 +1,5 @@
 {
-  "executable": "C:\\Users\\anbee\\projects\\beellama.cpp\\build-local-rtx3090-cuda-13.1\\bin\\llama-cli.exe",
+  "executable": "C:\\beellama\\build-local-cuda-13.1\\bin\\llama-cli.exe",
   "model": "D:\\models\\Qwen3.6-27B-GGUF\\Qwen3.6-27B-Q5_K_S.gguf",
   "context": 16384,
   "coordinates": [

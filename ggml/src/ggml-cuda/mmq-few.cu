@@ -1310,7 +1310,7 @@ static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, con
 // Min. and max. number of src1 columns for RDNA3 and RDNA4, 0 if the type is not supported.
 // Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
 static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
-    if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on RDNA4 (gfx1201)
         switch (type) {
             case GGML_TYPE_Q4_K:   return make_int2(3, 16);
             case GGML_TYPE_Q5_K:   return make_int2(3, 16);
@@ -1319,7 +1319,7 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             default:               return make_int2(0,  0);
         }
     }
-    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on RDNA3 (gfx1100)
         switch (type) {
             case GGML_TYPE_Q4_K:   return make_int2(2, 16);
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
@@ -1512,7 +1512,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids && !mmq_few_id_supported(type)) {
         return 0;
     }
-    // NVFP4: only on Blackwell (cc 12.x), tuned on RTX 5090 and DGX Spark
+    // NVFP4: only on Blackwell (cc 12.x), tuned on Blackwell desktop and DGX Spark
     if (type == GGML_TYPE_NVFP4) {
         if (!blackwell_mma_available(cc)) {
             return 0;
@@ -1528,7 +1528,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
+    switch (type) { // all GPUs except DGX Spark, tuned on Blackwell
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
         case GGML_TYPE_Q4_K:   return 4;

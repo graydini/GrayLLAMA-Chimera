@@ -36,8 +36,8 @@ def main() -> None:
             raise AssertionError(f"{script_name} does not use the required build directory name")
         if f'[string]$PackageName = "{artifact_name}"' not in source:
             raise AssertionError(f"{script_name} does not use the required package name")
-        if any(old_name in source for old_name in ("build-local-", "local-test-", "rtx3090")):
-            raise AssertionError(f"{script_name} retains an obsolete local/test/RTX-3090 artifact name")
+        if any(old_name in source for old_name in ("build-local-", "local-test-", "3090")):
+            raise AssertionError(f"{script_name} retains an obsolete local/test/hardware artifact name")
         if "$repoRoot = $PSScriptRoot | Split-Path -Parent" not in source:
             raise AssertionError(f"{script_name} does not resolve the repository root from scripts/")
         if '$BuildName = "$BuildName-all-tests"' in source:

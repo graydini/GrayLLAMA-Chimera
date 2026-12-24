@@ -62,7 +62,7 @@ as model weights, generated binaries, or large request transcripts.
 
 `tmp/upstream-performance/manifest.json`, `runs.json`, `comparison.json`, and
 `memory.json` retain exact commands and samples. Both binaries used the same
-`C:/models/Qwen3-4B-GGUF/Qwen3-4B-BF16.gguf`, physical RTX 3090 GPU0,
+`C:/models/Qwen3-4B-GGUF/Qwen3-4B-BF16.gguf`, physical CUDA GPU0,
 CUDA 13.3, SM86, four CPU threads, batch512/ubatch128, depth2048, pp512 and
 tg64. Each result is the median of three interleaved runs, each with three
 repetitions and normal warmup. Tokens are llama-bench's C-RNG-generated

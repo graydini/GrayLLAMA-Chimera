@@ -102,7 +102,7 @@ curl http://localhost:8096/decision -H "Content-Type: application/json" -d '{
 }
 ```
 
-(That response is a real one: Gemma 4 12B on an RTX 3060, warm cache.)
+(That response is a real one: Gemma 4 12B on a CUDA GPU, warm cache.)
 
 ### Schema
 

@@ -397,7 +397,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     }
 #endif
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_DP4A && cc < GGML_CUDA_CC_VOLTA) {
-        switch (type) { // Pascal DP4A (GTX 1070): batch-8 DFlash verify/draft uses MMQ tiles
+        switch (type) { // Pascal DP4A: batch-8 DFlash verify/draft uses MMQ tiles
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:
             case GGML_TYPE_Q6_K:
@@ -409,7 +409,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
-        switch (type) { // tuned on RTX 4090
+        switch (type) { // tuned on Ada (sm_89)
             case GGML_TYPE_Q2_K:
                 return ne11 <= 4;
             case GGML_TYPE_Q3_K:
@@ -419,7 +419,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         }
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_BLACKWELL) {
-        switch (type) { // tuned on RTX 5090
+        switch (type) { // tuned on Blackwell (sm_120)
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:

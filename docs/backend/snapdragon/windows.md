@@ -124,13 +124,13 @@ c:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0
 
 To create personal self-signed certificate run the following commands (either from cmd or power-shell):
 ```
-> cd c:\Users\MyUser
+> cd %USERPROFILE%
 > mkdir Certs
 > cd Certs
 > makecert -r -pe -ss PrivateCertStore -n CN=GGML.HTP.v1 -eku 1.3.6.1.5.5.7.3.3 -sv ggml-htp-v1.pvk ggml-htp-v1.cer
 > pvk2pfx.exe -pvk ggml-htp-v1.pvk -spc ggml-htp-v1.cer -pfx ggml-htp-v1.pfx
 ```
-(replace `MyUser` with your username).
+(this is your user profile folder).
 
 Add this certificate to `Trusted Root Certification Authorities` and `Trusted Publishers` stores.
 This can be done using `certlm` Certificate Manager tool.
@@ -152,7 +152,7 @@ However, additional settings are required for generating and signing HTP Ops lib
 > $env:OPENCL_SDK_ROOT="C:\Qualcomm\OpenCL_SDK\2.3.2"
 > $env:HEXAGON_SDK_ROOT="C:\Qualcomm\Hexagon_SDK\6.7.0.0"
 > $env:HEXAGON_TOOLS_ROOT="C:\Qualcomm\Hexagon_SDK\6.7.0.0\tools\HEXAGON_Tools\21.0.04"
-> $env:HEXAGON_HTP_CERT="c:\Users\MyUsers\Certs\ggml-htp-v1.pfx"
+> $env:HEXAGON_HTP_CERT="$env:USERPROFILE\Certs\ggml-htp-v1.pfx"
 > $env:WINDOWS_SDK_BIN="C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0"
 
 > cmake --preset arm64-windows-snapdragon-release -B build-wos

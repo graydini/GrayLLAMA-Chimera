@@ -37,7 +37,7 @@ static int dq_num_rows_init() {
 
 // Devices without native dp4a (pre-Pascal) are dequant-bound in this kernel, so a
 // wider row block amortizes each block dequant over more rows: 4 measured ~1.34x
-// over 1 on a GTX 750 Ti (sm_50), while 8 regressed there. Everywhere else keep 1.
+// over 1 on a pre-Pascal CUDA GPU (sm_50), while 8 regressed there. Everywhere else keep 1.
 static int dq_num_rows(int cc) {
     static const int ov = dq_num_rows_init();
     if (ov > 0) return ov;

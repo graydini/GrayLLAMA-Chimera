@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string] $Executable = 'C:\Users\anbee\projects\beellama.cpp\build-local-rtx3090-cuda-13.1\bin\llama-server.exe',
+    [string] $Executable = "$env:USERPROFILE\projects\beellama.cpp\build-local-cuda-13.1\bin\llama-server.exe",
     [string] $TargetModel = 'D:\models\Qwen3.6-27B-GGUF\Qwen3.6-27B-Q5_K_S.gguf',
     [string] $DraftModel = 'D:\models\Qwen3.6-27B-DFlash-GGUF\Qwen3.6-27B-DFlash-Q3_K_M.gguf',
     [ValidateSet(1, 2, 4)] [int] $Parallel = 2,

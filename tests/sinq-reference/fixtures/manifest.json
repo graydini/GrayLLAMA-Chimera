@@ -9,7 +9,7 @@
     "torch": "2.6.0+cu124",
     "numpy": "1.26.4",
     "cuda_runtime": "12.4",
-    "device": "NVIDIA GeForce RTX 3090",
+    "device": "NVIDIA CUDA GPU",
     "CUDA_VISIBLE_DEVICES": "0"
   },
   "config": {

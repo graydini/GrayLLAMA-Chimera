@@ -3803,7 +3803,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq_int = 2;
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
-    // GCN (MI25): multi-column DMMV runs one row per workgroup so the per-column
+    // GCN: multi-column DMMV runs one row per workgroup so the per-column
     // accumulators do not spill VGPRs; single-column decode keeps the tuned row count.
     auto dmmv_rows = [&](uint32_t rows, uint32_t cols) -> uint32_t {
         if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN && cols > 1) {

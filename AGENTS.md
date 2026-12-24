@@ -61,8 +61,8 @@ bit-pair rules as KVarN and adds homogeneous F16/F16, BF16/BF16, and FP8/FP8 pai
 `GGML_CUDA_FA_HALF_QUANTS` no longer exists. Valid KVarN pairs outside the fast
 matrix use descriptor-native MMA fallback.
 
-Use `-DCMAKE_CUDA_ARCHITECTURES=86` for RTX 3090 and `89` for RTX 4090 when
-the build host cannot detect the target GPU.
+Use `-DCMAKE_CUDA_ARCHITECTURES=86` for Ampere (sm_86) and `89` for Ada (sm_89)
+when the build host cannot detect the target GPU.
 
 On Windows hosts matching CUDA 13.3 and compute capability 8.6, prefer:
 
@@ -181,6 +181,8 @@ floor before candidate KLD is interpreted.
 
 ## Git Conventions
 
+- No machine names, hardware models, LAN addresses, paths or user names in tracked
+  files, and run `python3 tools/leak_check.py` before any commit or push.
 - Keep fork-specific changes small and aligned with current upstream
   abstractions.
 - Do not treat old benchmark notes as current evidence without rerunning them.

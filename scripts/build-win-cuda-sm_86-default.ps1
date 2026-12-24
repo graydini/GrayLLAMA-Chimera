@@ -17,7 +17,7 @@ $env:MSBUILDDISABLENODEREUSE = "1"
 
 $repoRoot = $PSScriptRoot | Split-Path -Parent
 $cudaVer = "13.3"
-$cudaArch = "86" # RTX 3090 / GA102 / Ampere
+$cudaArch = "86" # Ampere (sm_86)
 $cudaBase = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
 $cudaPath = Join-Path $cudaBase "v$cudaVer"
 $ninjaExe = Get-Command ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
@@ -68,7 +68,7 @@ $buildDir = Join-Path $repoRoot $BuildName
 $pkgDir = Join-Path $repoRoot "$OutputDir\$PackageName"
 $binDir = Join-Path $buildDir "bin"
 
-# Release flags narrowed to CUDA 13.3 + RTX 3090 with the default FA matrices.
+# Release flags narrowed to CUDA 13.3 + Ampere (sm_86) with the default FA matrices.
 # Ninja generator avoids MSBuild CUDA targets interference (lets us pick nvcc per toolkit).
 $commonFlags = @(
     "-G", "Ninja",

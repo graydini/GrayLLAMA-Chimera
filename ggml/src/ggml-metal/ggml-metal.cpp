@@ -290,7 +290,7 @@ static ggml_backend_buffer_t ggml_backend_metal_buffer_type_alloc_buffer(ggml_ba
     ggml_metal_buffer_t res = ggml_metal_buffer_init(ctx_dev, size, shared);
 
     // an allocation that fails returns null here, and reading is_shared off it turned an
-    // out-of-memory into a segfault. Diagnosed by Slice on the RX 570:
+    // out-of-memory into a segfault. Diagnosed by Slice on a GCN card:
     // https://www.insanelymac.com/forum/profile/112217-slice/
     if (res == NULL) {
         return NULL;

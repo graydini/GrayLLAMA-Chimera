@@ -15,7 +15,7 @@ The runtime bundles the matching manifests and sampling policies. Generate Andro
 ## Building inside the beellama fork
 
 The runtime builds as part of the fork's tools when Vulkan is enabled. Grouped
-GCN parts such as the Radeon Instinct MI25 expose only 64-lane subgroups, so
+GCN parts expose only 64-lane subgroups, so
 build the kernels for the wave size the target GPU reports:
 
 ```sh
@@ -111,7 +111,7 @@ For a smaller GPU, use `--gpu-budget-mib 5120` or `6144`. The
 runtime keeps the same number of logically resident experts and places more
 of their weights in host RAM. Decode can reuse the GPU space that held
 the prefill expert bank. The allocation budget excludes the GPU driver's
-own allocations and other applications. These configurations were exercised on an RTX PRO 6000 Blackwell with software
+own allocations and other applications. These configurations were exercised on a Blackwell CUDA GPU with software
 allocation caps. The server reuses completed prefill batches when the next conversation starts with the same tokens. It keeps one conversation prefix in memory per server and reports the reused token count in the final streaming usage record. Set `MILLIE_VULKAN_PROMPT_CACHE=0` before starting the server to disable reuse.
 Use `--host` and `--port` to choose the bind address and port. The server binds `0.0.0.0` by default, so it is reachable from other machines; `MILLIE_HTTP_HOST` does the same for the standalone binary.
 
@@ -580,10 +580,10 @@ xcrun devicectl device copy from --device "$DEVICE" --domain-type appDataContain
 | Apple Silicon Mac | Ternary fresh streamed prefill | 4,200 prompt tokens, 4 sampled tokens, disk KV active |
 | Apple Silicon Mac | Saved Q3 stream prefix | Restored 4,200 tokens and matched all 4 sampled IDs |
 | Apple Silicon Mac | Millie CLI with release Q3 and Ternary | Both completed a shell tool call and follow-up with cached prompt reuse |
-| Linux Vulkan on RTX PRO 6000 | Release Ternary and its MTP head | Serial and speculative harnesses matched all 64 generated IDs. The accepted-prefix rollback check passed. |
-| Linux Vulkan on RTX PRO 6000 | Ternary expert weights in RAM and on NVMe | Both matched all 16 output IDs against the same early-routing reference. GPU allocations fell from 24.9 GiB to 5.8 GiB in the harness. |
-| Linux Vulkan on RTX PRO 6000 | Ternary with RAM- or NVMe-backed experts, host target K/V, and MTP | Both paths matched greedy decode through 192 generated IDs on a 65,536-token prompt. Device-local allocations peaked at 8.73 GiB. |
-| Linux Vulkan on RTX PRO 6000 | Q3 release sampling with RAM- or NVMe-backed experts, host target K/V, and MTP | Both paths matched serial sampling through 128 generated IDs on a 65,384-token chat prompt. Device-local allocations peaked at 10.24 GiB. |
+| Linux Vulkan on a Blackwell CUDA GPU | Release Ternary and its MTP head | Serial and speculative harnesses matched all 64 generated IDs. The accepted-prefix rollback check passed. |
+| Linux Vulkan on a Blackwell CUDA GPU | Ternary expert weights in RAM and on NVMe | Both matched all 16 output IDs against the same early-routing reference. GPU allocations fell from 24.9 GiB to 5.8 GiB in the harness. |
+| Linux Vulkan on a Blackwell CUDA GPU | Ternary with RAM- or NVMe-backed experts, host target K/V, and MTP | Both paths matched greedy decode through 192 generated IDs on a 65,536-token prompt. Device-local allocations peaked at 8.73 GiB. |
+| Linux Vulkan on a Blackwell CUDA GPU | Q3 release sampling with RAM- or NVMe-backed experts, host target K/V, and MTP | Both paths matched serial sampling through 128 generated IDs on a 65,384-token chat prompt. Device-local allocations peaked at 10.24 GiB. |
 | RedMagic | Fresh Q3 streamed prefill | 4,200 prompt tokens, 4 sampled tokens, exact final history and disk extents |
 | RedMagic | Saved Q3 stream prefix | Restored the 4,200-token prefix and matched all 4 sampled IDs |
 | RedMagic | Q3 with the bundled Hexagon backend built from source | 87 prompt tokens, 8 sampled tokens, exact final history and disk extents |

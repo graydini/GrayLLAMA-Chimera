@@ -63,12 +63,12 @@ $ bin/ggml-rpc-server
 ggml_cuda_init: GGML_CUDA_FORCE_MMQ:    no
 ggml_cuda_init: GGML_CUDA_FORCE_CUBLAS: no
 ggml_cuda_init: found 1 CUDA devices:
-  Device 0: NVIDIA GeForce RTX 5090, compute capability 12.0, VMM: yes
+  Device 0: NVIDIA CUDA GPU, compute capability 12.0, VMM: yes
 Starting RPC server v9.0.0
   endpoint       : 127.0.0.1:50052
   local cache    : n/a
 Devices:
-  CUDA0: NVIDIA GeForce RTX 5090 (32109 MiB, 31588 MiB free)
+  CUDA0: NVIDIA CUDA GPU (32109 MiB, 31588 MiB free)
 ```
 
 You can control the set of exposed CUDA devices with the `CUDA_VISIBLE_DEVICES` environment variable or the `--device` command line option. The following two commands have the same effect:
@@ -83,7 +83,7 @@ On the main host build `llama.cpp` with the backends for the local devices and a
 Finally, when running `llama-cli` or `llama-server`, use the `--rpc` option to specify the host and port of each `ggml-rpc-server`:
 
 ```bash
-$ llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc 192.168.88.10:50052,192.168.88.11:50052
+$ llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc <host1>:50052,<host2>:50052
 ```
 
 By default, llama.cpp distributes model weights and the KV cache across all available devices -- both local and remote -- in proportion to each device's available memory.
@@ -138,6 +138,6 @@ $ GGML_RPC_DEBUG=1 bin/ggml-rpc-server
 > global verbosity threshold is raised. On the client, pass `-lv 5` together with `GGML_RPC_DEBUG`:
 
 ```bash
-$ GGML_RPC_DEBUG=2 bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc 192.168.88.10:50052 -lv 5
+$ GGML_RPC_DEBUG=2 bin/llama-cli -hf ggml-org/gemma-3-1b-it-GGUF -ngl 99 --rpc <host>:50052 -lv 5
 ```
 

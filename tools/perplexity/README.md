@@ -49,7 +49,7 @@ In addition to the KL divergence the following statistics are calculated with `-
 |:---------|:-------------------|
 | Backend  | CUDA               |
 | CPU      | AMD Epyc 7742      |
-| GPU      | 1x NVIDIA RTX 4090 |
+| GPU      | 1x CUDA GPU        |
 
 Results were generated using the CUDA backend and are sorted by Kullback-Leibler divergence relative to FP16.
 The "WT" importance matrices were created using varying numbers of Wikitext tokens and can be found [here](https://huggingface.co/JohannesGaessler/llama.cpp_importance_matrices/blob/main/imatrix-llama_3-8b-f16-2.7m_tokens.dat).
@@ -115,7 +115,7 @@ K-quants score better on mean Δp than the legacy quants than e.g. KL divergence
 |:---------|:-------------------|
 | Backend  | CUDA               |
 | CPU      | AMD Epyc 7742      |
-| GPU      | 1x NVIDIA RTX 4090 |
+| GPU      | 1x CUDA GPU        |
 
 | Metric          |          L2 7b q2_K |          L3 8b q2_K |        L2 7b q4_K_M |        L3 8b q4_K_M |          L2 7b q6_K |          L3 8b q6_K |          L2 7b q8_0 |          L3 8b q8_0 |
 |-----------------|---------------------|---------------------|---------------------|---------------------|---------------------|---------------------|---------------------|---------------------|

@@ -58,7 +58,7 @@ It repairs diagnostics, not the underlying device-loss condition.
 
 ## Reproduction inputs
 
-The Windows checks use two RTX 3090 GPUs, driver 616.56, CUDA 13.3, MSVC
+The Windows checks use two 24 GiB CUDA GPUs, driver 616.56, CUDA 13.3, MSVC
 19.44.35226 and Vulkan SDK 1.4.350.0. Model-backed checks use local files; no
 model download is needed:
 

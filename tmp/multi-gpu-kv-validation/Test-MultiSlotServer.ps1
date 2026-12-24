@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string] $Executable = 'C:\Users\anbee\projects\beellama.cpp\build-local-rtx3090-cuda-13.1\bin\llama-server.exe',
+    [string] $Executable = "$env:USERPROFILE\projects\beellama.cpp\build-local-cuda-13.1\bin\llama-server.exe",
     [string] $Model = 'D:\models\Qwen3.6-27B-GGUF\Qwen3.6-27B-Q5_K_S.gguf',
     [string] $OutputRoot = (Join-Path $PSScriptRoot 'runs\server')
 )

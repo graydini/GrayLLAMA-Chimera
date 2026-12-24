@@ -3,7 +3,7 @@
 BeeLlama Docker images are published by the push/manual Docker workflow to
 `ghcr.io/anbeeld/beellama.cpp`. CUDA images are built from the stock
 `.devops/cuda.Dockerfile`; pass `CUDA_DOCKER_ARCH` when building locally for a
-specific GPU generation, for example `120` for Blackwell or `86` for RTX 3090.
+specific GPU generation, for example `120` for Blackwell or `86` for Ampere.
 
 ## Prerequisites
 * Docker must be installed and running on your system.

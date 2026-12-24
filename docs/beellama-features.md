@@ -106,7 +106,7 @@ shape-selected native route. `llama-bench` reports requested and effective
 tail sizes plus split, vector, generic, and prefill route counts so this remains
 observable.
 
-The July 2026 RTX 3090 / CUDA 13.1 recovery run used the Qwen 3.6 27B Q5_K_S
+The July 2026 CUDA 13.1 recovery run used the Qwen 3.6 27B Q5_K_S
 and Gemma 4 31B Q5_K_S models, `-b 2048 -ub 512`, 128 decode tokens, and five
 repetitions in the canonical 56-row matrix. Ratios below use each run's matched
 BF16 median at the same depth:
@@ -268,7 +268,7 @@ placements fail closed. Explicit draft KVarN requires exactly one model-backed
 speculative mode with an owned draft cache; it never silently runs the ordinary
 quantized backing cache. CUDA is runtime-qualified for draft-simple, EAGLE3,
 audited Qwen MTP, DFlash1/DFlash2, and DSpark. DFlash is also qualified for
-two-device tensor-parallel target, draft, and combined placements on RTX 3090.
+two-device tensor-parallel target, draft, and combined placements on sm_86 CUDA GPUs.
 HIP/ROCm, Vulkan, heterogeneous multi-GPU, and multimodal DFlash-family routes
 remain unqualified.
 
@@ -365,7 +365,7 @@ complete KV-head widths; KVarN records and staging split on their sliced-head
 axis, so one head/group record never spans devices. A malformed split fails
 during cache construction with the layer and component named in the error.
 
-The local CUDA acceptance rows use two logical shards on one RTX 3090, including
+The local CUDA acceptance rows use two logical shards on one CUDA GPU, including
 `1,1` standard-tail and `3,1` KVarN-tail placement on Qwen3.6-27B at a 16K
 context. Executable CPU/meta tests cover zero-head shards. This verifies local
 projection and scheduling but not physical peer copies, NCCL, heterogeneous GPU

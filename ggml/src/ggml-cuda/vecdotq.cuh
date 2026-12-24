@@ -418,9 +418,9 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 }
 
 #if defined(RDNA4) || defined(RDNA3_0)
-// VDR=4 measured on gfx1200/gfx1201 (RX 9000): decode -10..-33% on the
+// VDR=4 measured on RDNA4 (gfx1200/gfx1201): decode -10..-33% on the
 // compute-bound shapes, neutral on the DRAM-bound lm_head. RDNA3_0 (gfx1100-
-// gfx1103, RX 7900 XTX) verified 2026-08-28: tg128 123.74 -> 127.7x (+3.x%),
+// gfx1103, RDNA3) verified 2026-08-28: tg128 123.74 -> 127.7x (+3.x%),
 // PPL 24.4430 vs 24.44xx (near-lossless), greedy byte-identical. RDNA3_5
 // (gfx115x) keeps VDR=2 pending verification on those GPUs.
 #define VDR_Q8_0_Q8_1_MMVQ 4

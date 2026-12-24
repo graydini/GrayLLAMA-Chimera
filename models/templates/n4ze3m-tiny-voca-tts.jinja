@@ -2209,7 +2209,7 @@
                                     or next_word.endswith('feet') or next_word.endswith('miles')) -%}
       {%- set dated = near.last and (near.last in YEAR_CONTEXT or near.last[:3] in MONTH_NUMBER) -%}
       {%- set model = tts_norm_scan(before, '(?<![A-Za-z])([A-Z]{2,5}) $') -%}
-      {#- RTX 4070, ISO 9001 -#}
+      {#- product name, ISO 9001 -#}
       {%- if model | length > 0 and model[-1].rule and model[-1].groups[0] not in CAPITAL_WORDS and not many -%}{%- set said.v = pairs(number) -%}
       {%- elif (number >= 1100 and number <= 1999) or (number >= 2000 and number <= 2099 and (dated or not many)) -%}{%- set said.v = year(number) -%}
       {%- endif -%}
@@ -2239,7 +2239,7 @@
   {%- set o.s = o.s ~ (compared(ends(text[:o.pos], '⟡ *'), COMPARISONS[m.text]) if m.rule else m.text) -%}
   {%- set o.pos = o.pos + m.text | length -%}
 {%- endfor -%}
-{#- RTX 4070 Ti -#}
+{#- product name with a Ti-style suffix -#}
 {%- set text = tts_norm_sub(o.s, '(?<=%d) Ti' ~ NOT_WORD, ' ⟦TI⟧') -%}
 {%- set text = tts_norm_sub(text, '(?<![%w_])([Rr])ef%.%s?[Nn]o%.(?=%s)', '%1eference number') -%}
 {%- set text = nz_dotted(text) if '.' in text else text -%}

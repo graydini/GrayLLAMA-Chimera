@@ -37,7 +37,7 @@ function toPosixSeparators(query: string): string {
 
 /**
  * The query with `\\` rewritten into `/` when the scope it is searched in is a
- * Windows path (`C:/Users/al`, `//host/share`), so `git\\llama` is a path there
+ * Windows path (`C:/dir/file`, `//host/share`), so `git\\llama` is a path there
  * too. Under a POSIX scope the backslash stays: it is a legal filename character.
  */
 export function toScopeSeparators(query: string, scope: string): string {

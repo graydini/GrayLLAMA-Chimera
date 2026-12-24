@@ -12,14 +12,14 @@ Example usage:
 ggml_cuda_init: GGML_CUDA_FORCE_MMQ:    no
 ggml_cuda_init: GGML_CUDA_FORCE_CUBLAS: no
 ggml_cuda_init: found 1 CUDA devices:
-  Device 0: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes
+  Device 0: NVIDIA CUDA GPU, compute capability 8.9, VMM: yes
 build: 6895 (4341dc8bc) with cc (GCC) 15.2.1 20250813 for x86_64-pc-linux-gnu
 llama_params_fit_impl: projected to use 61807 MiB of device memory vs. 24077 MiB of free device memory
 llama_params_fit_impl: cannot fulfill margin of 1024 MiB, need to reduce device memory by 42444 MiB
 llama_params_fit_impl: context size reduced from 40960 to 4096 -> need 3456 MiB less memory in total
 llama_params_fit_impl: with only dense weights in device memory there is a total surplus of 16164 MiB
 llama_params_fit_impl: distributing layers across devices with overflow to next device/system memory:
-llama_params_fit_impl:   - CUDA0 (NVIDIA GeForce RTX 4090): 48 layers (34 overflowing),  19187 MiB used,   1199 MiB free
+llama_params_fit_impl:   - CUDA0 (NVIDIA CUDA GPU): 48 layers (34 overflowing),  19187 MiB used,   1199 MiB free
 llama_params_fit: successfully fit params to free device memory
 llama_params_fit: fitting params to free memory took 1.15 seconds
 Printing fitted CLI arguments to stdout...
@@ -30,7 +30,7 @@ Printing fitted CLI arguments to stdout...
 ggml_cuda_init: GGML_CUDA_FORCE_MMQ:    no
 ggml_cuda_init: GGML_CUDA_FORCE_CUBLAS: no
 ggml_cuda_init: found 1 CUDA devices:
-  Device 0: NVIDIA GeForce RTX 4090, compute capability 8.9, VMM: yes
+  Device 0: NVIDIA CUDA GPU, compute capability 8.9, VMM: yes
 build: 6895 (4341dc8bc) with cc (GCC) 15.2.1 20250813 for x86_64-pc-linux-gnu
 system info: n_threads = 16, n_threads_batch = 16, total_threads = 32
 
@@ -50,6 +50,6 @@ srv  update_slots: all slots are idle
 ^Csrv    operator(): operator(): cleaning up before exit...
 
 llama_memory_breakdown_print: | memory breakdown [MiB] | total   free     self   model   context   compute    unaccounted |
-llama_memory_breakdown_print: |   - CUDA0 (RTX 4090)   | 24077 =  945 + (19187 = 17904 +     384 +     898) +        3945 |
+llama_memory_breakdown_print: |   - CUDA0 (CUDA GPU)   | 24077 =  945 + (19187 = 17904 +     384 +     898) +        3945 |
 llama_memory_breakdown_print: |   - Host               |                 58271 = 58259 +       0 +      12                |
 ```

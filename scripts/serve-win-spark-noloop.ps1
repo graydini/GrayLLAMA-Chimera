@@ -10,7 +10,7 @@ param(
 )
 
 # Serves the Spark-X2.6-1.7B no-loop GGUF on the native Windows CUDA build
-# (GTX 970 / GM204 / Maxwell sm_52). Defaults are sized for the 4 GB card:
+# (Maxwell sm_52). Defaults are sized for the 4 GB card:
 # all layers on the GPU, 4k context, FlashAttention on to shrink the KV cache.
 
 $ErrorActionPreference = "Stop"

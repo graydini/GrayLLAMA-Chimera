@@ -4,7 +4,7 @@
 // walks the activations as 32 scattered 4-byte loads per column out of
 // 36-byte block_q8_1 structs. The weight decode is shared across columns but
 // the activation traffic is not, so every extra column costs a full pass
-// (measured 2.2x at 2 columns, 3.3x at 3 on an RTX 3060). Here the activations
+// (measured 2.2x at 2 columns, 3.3x at 3 on a CUDA GPU). Here the activations
 // are stored so that the 128 quants a thread needs are 8 aligned 16-byte
 // pieces, one per plane, and the 4 (d, s) scales are one more 16-byte piece.
 // Adjacent threads read adjacent 16-byte pieces of the same plane, so a warp

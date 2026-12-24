@@ -17,7 +17,7 @@ $env:MSBUILDDISABLENODEREUSE = "1"
 
 $repoRoot = $PSScriptRoot | Split-Path -Parent
 $cudaVer = "12.6"
-$cudaArch = "52" # GTX 970 / GM204 / Maxwell
+$cudaArch = "52" # Maxwell (sm_52)
 $cudaBase = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
 $cudaPath = Join-Path $cudaBase "v$cudaVer"
 $ninjaExe = Get-Command ninja.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
@@ -71,7 +71,7 @@ $buildDir = Join-Path $repoRoot $BuildName
 $pkgDir = Join-Path $repoRoot "$OutputDir\$PackageName"
 $binDir = Join-Path $buildDir "bin"
 
-# Release flags narrowed to CUDA 12.6 + GTX 970 (sm_52) with the default FA matrices.
+# Release flags narrowed to CUDA 12.6 + Maxwell (sm_52) with the default FA matrices.
 # Ninja generator avoids MSBuild CUDA targets interference (lets us pick nvcc per toolkit).
 $commonFlags = @(
     "-G", "Ninja",

@@ -123,8 +123,8 @@ The measurements were taken from that implementation before committing it.
 
 Hardware and builds:
 
-- Ryzen 9 9950X; model runs use eight CPU threads and one RTX 3090 (82 SMs,
-  24 GiB). Two RTX 3090s are installed; final matrix and control benchmark jobs
+- AMD Ryzen CPU; model runs use eight CPU threads and one CUDA GPU (82 SMs,
+  24 GiB). Two such GPUs are installed; final matrix and control benchmark jobs
   run sequentially. CUDA and Vulkan device indices are API enumeration indices,
   not an assumed common physical-GPU ordering.
 - NVIDIA driver 616.56; CUDA 13.3, Release, sm_86, default FA quant matrix,
@@ -189,7 +189,7 @@ The same model and baseline/candidate procedure uses:
 
 Baseline executable: `tmp/issue183/baseline-vulkan/llama-bench.exe`.
 Candidate: `tmp/issue183/adaptive-vulkan-bin/llama-bench.exe`.
-Vulkan1 is the first RTX 3090; Vulkan0 is the host's integrated AMD GPU.
+Vulkan1 is the first discrete CUDA-capable GPU; Vulkan0 is the host's integrated AMD GPU.
 Mean throughput in tokens/s:
 
 | Ubatch | Test | Depth | Baseline | Candidate | Change |
@@ -235,7 +235,7 @@ small positive controls justify claiming a decode speedup.
   fixture passed again. Final provided-model 4K spot checks measured
   1378.101 pp / 39.406 tg tokens/s for k4/v4 and 1372.760 pp / 39.224 tg for
   k5/v5; both use the matrix command with only `-d 4096`.
-- Full Vulkan `test-kvarn` passed on RTX 3090, including CPU/GPU attention parity
+- Full Vulkan `test-kvarn` passed on a 24 GiB CUDA GPU, including CPU/GPU attention parity
   and multistream store byte parity. CUDA-specific route-attestation checks are
   intentionally skipped by that Vulkan executable.
 - The expanded short-store route initially failed the existing duplicate-stream

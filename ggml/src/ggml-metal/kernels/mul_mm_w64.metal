@@ -23,7 +23,7 @@ constant bool  FC_mul_mm_double_buffer [[function_constant(FC_MUL_MM + 8)]];
 constant bool  FC_mul_mm_acc_f32       [[function_constant(FC_MUL_MM + 9)]];
 
 // An activation panel bigger than this is assumed not to stay resident in L2. The wave64
-// path runs on GCN/Vega, whose L2 is 2 MiB class (RX 580: 2 MiB); leave headroom for the
+// path runs on GCN/Vega, whose L2 is 2 MiB class; leave headroom for the
 // weight panel and the threadgroup scratch that share it.
 constant uint64_t LX_L2_BUDGET = 1024ull*1024ull;
 

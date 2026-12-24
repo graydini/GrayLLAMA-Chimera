@@ -26,8 +26,8 @@ if (CUDAToolkit_FOUND)
         # 70     == V100, FP16 tensor cores
         # 75     == Turing, int8 tensor cores
         # 80     == Ampere, asynchronous data loading, faster tensor core instructions
-        # 86     == RTX 3000, needs CUDA v11.1
-        # 89     == RTX 4000, needs CUDA v11.8
+        # 86     == Ampere (sm_86), needs CUDA v11.1
+        # 89     == Ada (sm_89), needs CUDA v11.8
         # 90     == Hopper H100/200, needs CUDA v11.8
         # 103    == Blackwell GB300, needs CUDA v12.9
         # 120    == Blackwell, needs CUDA v12.8, FP4 tensor cores

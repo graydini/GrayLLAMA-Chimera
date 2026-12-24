@@ -23,7 +23,7 @@ function isIpAddress(hostname: string): boolean {
  *   'mcp.example.com'           -> 'example.com'
  *   'www.example.co.uk'         -> 'example.co.uk'
  *   'bar.foo.nom.br'            -> 'bar.foo.nom.br'
- *   '192.168.1.1'               -> null
+ *   '127.0.0.1'               -> null
  *   'localhost'                 -> null
  */
 export function extractRootDomain(url: URL): string | null {

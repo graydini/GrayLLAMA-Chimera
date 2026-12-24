@@ -14,11 +14,11 @@ class ExecutionTest(unittest.TestCase):
         self.exe=Path(self.tmp.name)/'perplexity.exe';self.exe.write_bytes(b'fixture')
     def native(self,args,**kwargs):
         if args[0]=='nvidia-smi':
-            return subprocess.CompletedProcess(args,0,f'0, {GPU}, NVIDIA RTX 3090, 00000000:01:00.0, 550.0\n'.encode(),b'')
+            return subprocess.CompletedProcess(args,0,f'0, {GPU}, NVIDIA CUDA GPU, 00000000:01:00.0, 550.0\n'.encode(),b'')
         if '--list-devices' in args:
-            return subprocess.CompletedProcess(args,0,b'Available devices:\n  CUDA0: NVIDIA RTX 3090 (24576 MiB, 24000 MiB free)\n',b'')
+            return subprocess.CompletedProcess(args,0,b'Available devices:\n  CUDA0: NVIDIA CUDA GPU (24576 MiB, 24000 MiB free)\n',b'')
         if '--no-op-offload' in args:return subprocess.CompletedProcess(args,0,b'',b'offloaded 0/33 layers to GPU\n')
-        return subprocess.CompletedProcess(args,0,b'',f'llama_model_load_from_file_impl: using device CUDA0 (NVIDIA RTX 3090) ({PCI}) - 24000 MiB free\nload_tensors: offloaded 33/33 layers to GPU\n'.encode())
+        return subprocess.CompletedProcess(args,0,b'',f'llama_model_load_from_file_impl: using device CUDA0 (NVIDIA CUDA GPU) ({PCI}) - 24000 MiB free\nload_tensors: offloaded 33/33 layers to GPU\n'.encode())
     def cuda(self,**kw):
         return NativeKLEvaluator(self.exe,execution=dict(backend='cuda',cuda_device=0,cache_type_k='bf16',cache_type_v='bf16',flash_attention='on',**kw))
     def test_cpu_still_hides_cuda(self):
@@ -49,7 +49,7 @@ class ExecutionTest(unittest.TestCase):
         gpu1='GPU-aaaaaaaa-204c-4054-14a8-5b97ae4f16fd'
         def native(args,**kwargs):
             if args[0]=='nvidia-smi':
-                return subprocess.CompletedProcess(args,0,f'0, {GPU}, NVIDIA RTX 3090, 00000000:01:00.0, 550.0\n1, {gpu1}, NVIDIA RTX 3090, 00000000:03:00.0, 550.0\n'.encode(),b'')
+                return subprocess.CompletedProcess(args,0,f'0, {GPU}, NVIDIA CUDA GPU, 00000000:01:00.0, 550.0\n1, {gpu1}, NVIDIA CUDA GPU, 00000000:03:00.0, 550.0\n'.encode(),b'')
             r=self.native(args,**kwargs)
             r.stderr=r.stderr.replace(b'0000:01:00.0',b'0000:03:00.0')
             return r

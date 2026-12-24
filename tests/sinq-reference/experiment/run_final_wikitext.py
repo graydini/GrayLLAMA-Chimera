@@ -32,7 +32,7 @@ def main():
         UUIDS=[x.split(',')[0] for x in LOCK['gpus']];UUID=UUIDS[GPU_INDEX]
         SOURCE=Path(r'C:\models\Qwen3.5-9B-bf16\Qwen3.5-9B-text-BF16.gguf')
         INPUT_LOCK=ROOT/'locks/final-wikitext-input-lock.json'
-        CORPUS=Path(r'C:\Users\anbee\projects\beellama.cpp\artifacts\wikitext-2-raw-v1\wikitext-2-raw\wiki.test.raw')
+        CORPUS=Path.home()/'projects/beellama.cpp/artifacts/wikitext-2-raw-v1/wikitext-2-raw/wiki.test.raw'
         TOKENS=ROOT/'data/final_test.u32';EXEC=REPO/'build-sinq-clean/bin/llama-perplexity.exe'
         AUDIT=json.loads((ROOT/'report/fixed-model-audit.json').read_text());RANK=json.loads((ROOT/'report/fixed-selection-ranking.json').read_text());AUTO_AUDIT=json.loads((ROOT/'report/auto-model-audit.json').read_text());SCORE_AUDIT=json.loads((ROOT/'report/surrogate-score-matrix-audit.json').read_text());COST_INDEX=json.loads((ROOT/'report/selector-costs-index.json').read_text());FIXED_RUNTIME=json.loads((ROOT/'report/fixed-model-runtime-validation.json').read_text());AUTO_RUNTIME=json.loads((ROOT/'report/auto-model-runtime-validation.json').read_text())
         if AUDIT.get('status')!='PASS' or AUTO_AUDIT.get('status')!='PASS' or len(AUTO_AUDIT.get('models',[]))!=10:raise ValueError('full-model audit gate incomplete')

@@ -2192,12 +2192,12 @@ LLAMA_ARG_CACHE_RAM = 0
 ; file paths are relative to server's CWD
 model-draft = ./my-models/draft.gguf
 ; but it's RECOMMENDED to use absolute path
-model-draft = /Users/abc/my-models/draft.gguf
+model-draft = /opt/models/my-models/draft.gguf
 
 ; If the key does NOT correspond to an existing model,
 ; you need to specify at least the model path or HF repo
 [custom_model]
-model = /Users/abc/my-awesome-model-Q4_K_M.gguf
+model = /opt/models/my-awesome-model-Q4_K_M.gguf
 ```
 
 Note: some arguments are controlled by router (e.g., host, port, API key, HF repo, model alias). They will be removed or overwritten upon loading.

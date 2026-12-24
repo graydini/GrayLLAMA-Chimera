@@ -465,7 +465,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             // The DP4A tile loader in mmq-load-tiles.cuh has a full PTQ1_0 path and the
             // pascal-dp4a table now carries matching rows, so Pascal keeps the tile path
             // instead of dropping to the batch-1 vec-dot kernel (measured 6.5 t/s vs 9B
-            // PQ2_0's 24.8 t/s on the same GTX 1070).
+            // PQ2_0's 24.8 t/s on the same Pascal card).
             mmq_supported = ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A;
             break;
 #endif

@@ -1879,7 +1879,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 if (strstr(dev->mtl_device.name.UTF8String ?: "", "AMD") != NULL) {
                     dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMac2];
                 }
-                // simdgroup reduction kernels produce corrupted output on AMD RDNA 2 (e.g. RX 6700 XT)
+                // simdgroup reduction kernels produce corrupted output on AMD RDNA 2
                 if (TOSH_ENV("GGML_METAL_SIMDGROUP_REDUCTION_DISABLE") != NULL) {
                     dev->props.has_simdgroup_reduction = false;
                 }
@@ -1939,7 +1939,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                              strstr(name, "Instinct MI25") != NULL ||
                              strstr(name, "Instinct MI50") != NULL ||
                              strstr(name, "Instinct MI60") != NULL);
-                        // gfx8xx covers RX 470/480/570/580/590, the Radeon Pro 4xx/5xx in the
+                        // gfx8xx covers Polaris cards, the Radeon Pro 4xx/5xx in the
                         // 2016-2019 iMacs (580X included) and the WX 4100/5100/7100
                         polaris = name != NULL &&
                             (strstr(name, "Polaris")        != NULL ||
@@ -2139,7 +2139,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 // a driver that advertises a large maxBufferLength can still refuse one allocation
                 // of that size. Capping what we advertise makes ggml split the weights into several
                 // buffers itself, which is the one place that knows no tensor may straddle them.
-                // The 4 GiB failure that motivated this was reported by Slice on an RX 570:
+                // The 4 GiB failure that motivated this was reported by Slice on a GCN card:
                 // https://www.insanelymac.com/forum/profile/112217-slice/
                 if (TOSH_ENV("TOSH_METAL_MAX_BUFFER_MB")) {
                     const size_t cap = (size_t) atoll(TOSH_ENV("TOSH_METAL_MAX_BUFFER_MB")) * 1024 * 1024;

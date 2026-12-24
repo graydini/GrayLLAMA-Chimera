@@ -2,7 +2,7 @@
 //
 // The kernels were written for 32-lane subgroups: one row per subgroup, a lane
 // index in [0, 32), and subgroup reductions/broadcasts over exactly those 32
-// lanes. AMD GCN (gfx6-gfx9, including the MI25) exposes 64-lane subgroups and
+// lanes. AMD GCN (gfx6-gfx9) exposes 64-lane subgroups and
 // cannot select a smaller size, so each hardware subgroup is treated as two
 // virtual 32-lane subgroups. Clustered operations reduce inside one half, and
 // shuffles are offset to the caller's half. Build with

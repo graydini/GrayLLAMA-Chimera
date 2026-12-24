@@ -1455,7 +1455,7 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
     }
 
     // For small tensors, simply reduce them as FP32.
-    // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
+    // The following heuristic for how "small" a tensor should be is based on Ada GPUs connected via 16x PCIe 4.0.
     if ((n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144)) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {

@@ -4620,3 +4620,207 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
+
+// Fork trit types (T3_2, T3_4, U9_2, U27_1) x Q8_0, NEON dotprod.
+//
+// Every one is built from 128-weight parts of 24 five-trit bytes qs and 2 four-trit bytes qh (see ggml-common.h): weight
+// 32c + 4i + l of chunk c is qs[4c+l] digit i (i <= 4), qs[16+2c] / qs[17+2c] digit l (weights 20..27), digit 4 of those
+// (weights 28, 29) and qh[c/2] digits 2(c%2), 2(c%2)+1 (weights 30, 31). Digit n of a byte b is d_n = (3 x_n) >> 8 with
+// x_n = 3^n b mod 256, so 256 d_n = 3 x_n - x_{n+1}; biased to int8, 3 (x_n - 128) - (x_{n+1} - 128) = 256 (d_n - 1).
+// The bias is free: 3^n is odd, so (b ^ 128) 3^n = x_n + 128 (mod 256), x_n - 128 as int8. Two sdot chains, A over
+// x_n - 128 and B over x_{n+1} - 128, give 256 * sum (d - 1) y = 3 A - B exactly in every lane. A code
+// 3^(P-1) a + ... + z - (3^P - 1)/2 is sum 3^(P-1-p) (d_p - 1): the chains of the parts go in by Horner.
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+
+// weights 0..15 of a chunk: digits 0..3 of its quad bytes qs[4c..4c+3]; [x_n, x_{n+1}]
+static const uint8_t fork_quad_mul[2][16] = {
+    { 1, 1, 1, 1, 3, 3, 3, 3,  9, 9, 9, 9, 27,27,27,27},
+    { 3, 3, 3, 3, 9, 9, 9, 9, 27,27,27,27, 81,81,81,81},
+};
+// weights 16..31 of chunk c, from the table {qs[0..15], qs[16..23], qh[0], qh[1], ...}: the quad bytes (digit 4),
+// qs[16+2c] (digits 0..3), qs[17+2c] (digits 0..3), the two again (digit 4), qh[c/2] (digits 2(c%2), 2(c%2)+1)
+static const uint8_t fork_tail_idx[4][16] = {
+    { 0, 1, 2, 3, 16,16,16,16, 17,17,17,17, 16,17, 24,24},
+    { 4, 5, 6, 7, 18,18,18,18, 19,19,19,19, 18,19, 24,24},
+    { 8, 9,10,11, 20,20,20,20, 21,21,21,21, 20,21, 25,25},
+    {12,13,14,15, 22,22,22,22, 23,23,23,23, 22,23, 25,25},
+};
+// [c % 2][x_n, x_{n+1}]
+static const uint8_t fork_tail_mul[2][2][16] = {
+    {{ 81, 81, 81, 81, 1, 3, 9,27, 1, 3, 9,27,  81, 81,  1, 3},
+     {243,243,243,243, 3, 9,27,81, 3, 9,27,81, 243,243,  3, 9}},
+    {{ 81, 81, 81, 81, 1, 3, 9,27, 1, 3, 9,27,  81, 81,  9,27},
+     {243,243,243,243, 3, 9,27,81, 3, 9,27,81, 243,243, 27,81}},
+};
+
+// the shuffle table of one part, every byte ^ 128: {qs[0..15], qs[16..23], qh[0], qh[1] (repeated)}
+static inline uint8x16x2_t fork_part_tbl(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qh) {
+    uint16_t h;
+    memcpy(&h, qh, sizeof(h));
+    const uint8x16_t k80 = vdupq_n_u8(0x80);
+    uint8x16x2_t t;
+    t.val[0] = veorq_u8(vld1q_u8(qs), k80);
+    t.val[1] = veorq_u8(vcombine_u8(vld1_u8(qs + 16), vreinterpret_u8_u16(vdup_n_u16(h))), k80);
+    return t;
+}
+
+// the quad bytes of chunk c, four times
+static inline uint8x16_t fork_quad(const uint8x16_t q, const int c) {
+    const uint32x4_t v = vreinterpretq_u32_u8(q);
+    switch (c) {
+        case 0:  return vreinterpretq_u8_u32(vdupq_laneq_u32(v, 0));
+        case 1:  return vreinterpretq_u8_u32(vdupq_laneq_u32(v, 1));
+        case 2:  return vreinterpretq_u8_u32(vdupq_laneq_u32(v, 2));
+        default: return vreinterpretq_u8_u32(vdupq_laneq_u32(v, 3));
+    }
+}
+
+// one part, chunk c: A += (x_n - 128) . y, B += (x_{n+1} - 128) . y
+static inline void fork_part_chunk(const uint8x16x2_t t, const int c, const int8x16_t y0, const int8x16_t y1,
+                                   int32x4_t * GGML_RESTRICT a, int32x4_t * GGML_RESTRICT b) {
+    const uint8x16_t w = fork_quad(t.val[0], c);
+    const uint8x16_t x = vqtbl2q_u8(t, vld1q_u8(fork_tail_idx[c]));
+    *a = vdotq_s32(*a, vreinterpretq_s8_u8(vmulq_u8(w, vld1q_u8(fork_quad_mul[0]))), y0);
+    *b = vdotq_s32(*b, vreinterpretq_s8_u8(vmulq_u8(w, vld1q_u8(fork_quad_mul[1]))), y0);
+    *a = vdotq_s32(*a, vreinterpretq_s8_u8(vmulq_u8(x, vld1q_u8(fork_tail_mul[c & 1][0]))), y1);
+    *b = vdotq_s32(*b, vreinterpretq_s8_u8(vmulq_u8(x, vld1q_u8(fork_tail_mul[c & 1][1]))), y1);
+}
+
+// a 128-weight sub-block of NP parts (t[0] the most significant) against its four Q8_0 blocks: 256 times the integer
+// sum of codes times y of chunk c in lane c (exact, and exact as a float)
+static inline int32x4_t fork_sub_sumi(const uint8x16x2_t * GGML_RESTRICT t, const int np, const block_q8_0 * GGML_RESTRICT y) {
+    int32x4_t a[4];
+    int32x4_t b[4];
+    for (int c = 0; c < 4; c++) {
+        const int8x16_t y0 = vld1q_s8(y[c].qs);
+        const int8x16_t y1 = vld1q_s8(y[c].qs + 16);
+        int32x4_t ac = vdupq_n_s32(0);
+        int32x4_t bc = vdupq_n_s32(0);
+        for (int p = 0; p < np; p++) {
+            if (p > 0) {
+                ac = vmulq_n_s32(ac, 3);
+                bc = vmulq_n_s32(bc, 3);
+            }
+            fork_part_chunk(t[p], c, y0, y1, &ac, &bc);
+        }
+        a[c] = ac;
+        b[c] = bc;
+        if (c & 1) {
+            a[c >> 1] = vpaddq_s32(a[c - 1], a[c]);
+            b[c >> 1] = vpaddq_s32(b[c - 1], b[c]);
+        }
+    }
+    return vsubq_s32(vmulq_n_s32(vpaddq_s32(a[0], a[1]), 3), vpaddq_s32(b[0], b[1]));
+}
+
+// acc += (sumi * d8) * d / 256, per chunk lane
+static inline float32x4_t fork_sub_acc(const float32x4_t acc, const int32x4_t sumi, const block_q8_0 * GGML_RESTRICT y, const float d) {
+    uint16x4_t h = vdup_n_u16(0);
+    h = vld1_lane_u16((const uint16_t *) &y[0].d, h, 0);
+    h = vld1_lane_u16((const uint16_t *) &y[1].d, h, 1);
+    h = vld1_lane_u16((const uint16_t *) &y[2].d, h, 2);
+    h = vld1_lane_u16((const uint16_t *) &y[3].d, h, 3);
+    const float32x4_t d8 = vcvt_f32_f16(vreinterpret_f16_u16(h));
+    return vfmaq_n_f32(acc, vmulq_f32(vcvtq_f32_s32(sumi), d8), d * (1.0f/256.0f));
+}
+
+#endif // __aarch64__ && __ARM_FEATURE_DOTPROD
+
+void ggml_vec_dot_t3_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 4; j++) {
+            const uint8x16x2_t t = fork_part_tbl(x[i].qs[j], x[i].qh[j]);
+            const block_q8_0 * GGML_RESTRICT yj = y + 16*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yj), yj, ggml_cpu_t3_2_grid[x[i].k[j]]);
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_4 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_4;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 2; j++) {
+            const uint8x16x2_t t = fork_part_tbl(x[i].qs[j], x[i].qh[j]);
+            const block_q8_0 * GGML_RESTRICT yj = y + 8*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yj), yj, ggml_cpu_t3_2_grid[x[i].k[j]]);
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U9_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u9_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U9_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 2; j++) {
+            const block_u9_2_sub * GGML_RESTRICT xs = &x[i].s[j];
+            const uint8x16x2_t t[2] = { fork_part_tbl(xs->qsa, xs->qha), fork_part_tbl(xs->qsb, xs->qhb) };
+            const block_q8_0 * GGML_RESTRICT yj = y + 8*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(t, 2, yj), yj, ggml_cpu_t3_2_grid[x[i].k[j]]);
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u9_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U27_1 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u27_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U27_1;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const uint8x16x2_t t[3] = { fork_part_tbl(x[i].qsa, x[i].qha), fork_part_tbl(x[i].qsb, x[i].qhb), fork_part_tbl(x[i].qsc, x[i].qhc) };
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_sub_sumi(t, 3, yi), yi, GGML_CPU_FP16_TO_FP32(x[i].d));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u27_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}

@@ -1998,6 +1998,10 @@ json oaicompat_chat_params_parse(
     }
 
     llama_params["prompt"] = prompt_str;
+    if (common_chat_bos_from_template()) {
+        // the template wrote what the chat begins with: nothing is added to it (common_chat_bos_from_template)
+        llama_params["add_special"] = false;
+    }
     // Preserve provenance for the shared completion and token-count paths.
     if (!out_session.prompt().parts.empty()) {
         json parts_arr = json::array();

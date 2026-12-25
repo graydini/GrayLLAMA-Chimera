@@ -777,7 +777,9 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // mistral-large5: the indexer scores every cell of the cache, so the attention keeps the whole cache too
+            cparams.auto_fkvr = cparams.kv_unified && model.arch != LLM_ARCH_MISTRAL_LARGE5 &&
+                                model.arch != LLM_ARCH_NEMOCHONK;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -3626,6 +3628,13 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // an MTP context only builds the graph of the next-token block, about one layer of the model. The hash sets of a
+    // graph and the tables of the scheduler are sized by this bound and cleared for every graph that is built, and
+    // a draft and its catch-up alternate, so every decode of the context builds one
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        res = std::max<uint32_t>(4096u, 4u*res / std::max<uint32_t>(1u, model.hparams.n_layer_all));
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3910,7 +3919,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                // a negative id is a skipped slot: it names no expert to copy
+                if (id < 0) {
+                    continue;
+                }
+                GGML_ASSERT(id < n_expert);
                 st.used[id] = true;
             }
         }

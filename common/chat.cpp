@@ -765,6 +765,14 @@ common_chat_continuation common_chat_continuation_parse(const common_json & valu
     throw std::invalid_argument("Invalid continue_final_message: expected a boolean, \"content\" or \"reasoning_content\"");
 }
 
+bool common_chat_bos_from_template() {
+    static const bool from_template = [] {
+        const char * value = getenv("LLAMA_CHAT_BOS");
+        return value != nullptr && std::string(value) == "template";
+    }();
+    return from_template;
+}
+
 bool common_chat_verify_template(const std::string & tmpl, bool use_jinja) {
     if (use_jinja) {
         try {
@@ -1070,7 +1078,8 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
     }
     common_chat_templates_ptr tmpls(new common_chat_templates());
     tmpls->has_explicit_template = has_explicit_template;
-    tmpls->add_bos               = add_bos;
+    // LLAMA_CHAT_BOS=template: the template's own BOS is kept (common_chat_bos_from_template)
+    tmpls->add_bos               = add_bos && !common_chat_bos_from_template();
     tmpls->add_eos               = add_eos;
     tmpls->specials              = std::move(specials);
     try {

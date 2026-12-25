@@ -423,6 +423,12 @@ struct common_chat_parser_params {
 // Check if the template supplied via "--chat-template" is supported or not. Returns true if it's valid
 bool common_chat_verify_template(const std::string & tmpl, bool use_jinja);
 
+// LLAMA_CHAT_BOS=template: a chat begins with a BOS only where its template writes one, as HF's apply_chat_template
+// has it. The template's BOS is kept, not stripped, and a rendered chat is tokenized with no special token added
+// (common_tokenize add_special = false, its template text parsed for special tokens). Unset, or any other value:
+// llama.cpp's own way, the template's BOS stripped and the vocabulary's added whenever it adds one.
+bool common_chat_bos_from_template();
+
 void common_chat_templates_free(struct common_chat_templates * tmpls);
 
 struct common_chat_templates_deleter {

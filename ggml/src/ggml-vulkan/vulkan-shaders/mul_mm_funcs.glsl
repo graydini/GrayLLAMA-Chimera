@@ -42,6 +42,16 @@ int ptq1_digit(const uint v, const uint p3) {
     return int((m * 3u) >> 8u);
 }
 
+// Fork ternary types: digit n (0..4) of a trit byte, and T3/U9 scale grid.
+uint tn_digit(const uint b, const uint n) {
+    const uint p3 = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    return ((((b & 0xFFu) * p3) & 0xFFu) * 3u) >> 8u;
+}
+
+FLOAT_TYPE tn_grid(const uint k) {
+    return k == 0u ? FLOAT_TYPE(0.0f) : FLOAT_TYPE(exp2((float(k) - 328.0f) / 32.0f));
+}
+
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
@@ -587,6 +597,181 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         store_a(col, k_pair,     d * FLOAT_TYPEV2(w.x, w.y));
         store_a(col, k_pair + 1, d * FLOAT_TYPEV2(w.z, w.w));
+    } else if (MmTypeA == GGML_TYPE_T3_2) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint ib = idx / 128u;
+        const uint li = idx % 128u;
+        const uint s = li >> 5u;
+        const uint si = li & 31u;
+        const uint c = si >> 3u;
+        const uint ii = si & 7u;
+        const uint qso = 12u + 24u * s;
+        uvec4 dg;
+        if (ii < 5u) {
+            dg = uvec4(tn_digit(uint(a_t3_2.data[ib].b[qso + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_t3_2.data[ib].b[qso + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_t3_2.data[ib].b[qso + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_t3_2.data[ib].b[qso + 4u*c + 3u]), ii));
+        } else if (ii == 5u) {
+            const uint x0 = uint(a_t3_2.data[ib].b[qso + 16u + 2u*c]);
+            dg = uvec4(tn_digit(x0, 0u), tn_digit(x0, 1u), tn_digit(x0, 2u), tn_digit(x0, 3u));
+        } else if (ii == 6u) {
+            const uint x1 = uint(a_t3_2.data[ib].b[qso + 17u + 2u*c]);
+            dg = uvec4(tn_digit(x1, 0u), tn_digit(x1, 1u), tn_digit(x1, 2u), tn_digit(x1, 3u));
+        } else {
+            const uint x0 = uint(a_t3_2.data[ib].b[qso + 16u + 2u*c]);
+            const uint x1 = uint(a_t3_2.data[ib].b[qso + 17u + 2u*c]);
+            const uint qh = uint(a_t3_2.data[ib].b[4u + 2u*s + (c >> 1u)]);
+            const uint p = 2u * (c & 1u);
+            dg = uvec4(tn_digit(x0, 4u), tn_digit(x1, 4u), tn_digit(qh, p), tn_digit(qh, p + 1u));
+        }
+        const FLOAT_TYPE d = tn_grid(uint(a_t3_2.data[ib].b[s]));
+        const vec4 w = (vec4(dg) - 1.0f) * float(d);
+        store_a(col, k_pair,     FLOAT_TYPEV2(w.x, w.y));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(w.z, w.w));
+    } else if (MmTypeA == GGML_TYPE_T3_4) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint ib = idx / 64u;
+        const uint li = idx % 64u;
+        const uint s = li >> 5u;
+        const uint si = li & 31u;
+        const uint c = si >> 3u;
+        const uint ii = si & 7u;
+        const uint qso = 6u + 24u * s;
+        uvec4 dg;
+        if (ii < 5u) {
+            dg = uvec4(tn_digit(uint(a_t3_4.data[ib].b[qso + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_t3_4.data[ib].b[qso + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_t3_4.data[ib].b[qso + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_t3_4.data[ib].b[qso + 4u*c + 3u]), ii));
+        } else if (ii == 5u) {
+            const uint x0 = uint(a_t3_4.data[ib].b[qso + 16u + 2u*c]);
+            dg = uvec4(tn_digit(x0, 0u), tn_digit(x0, 1u), tn_digit(x0, 2u), tn_digit(x0, 3u));
+        } else if (ii == 6u) {
+            const uint x1 = uint(a_t3_4.data[ib].b[qso + 17u + 2u*c]);
+            dg = uvec4(tn_digit(x1, 0u), tn_digit(x1, 1u), tn_digit(x1, 2u), tn_digit(x1, 3u));
+        } else {
+            const uint x0 = uint(a_t3_4.data[ib].b[qso + 16u + 2u*c]);
+            const uint x1 = uint(a_t3_4.data[ib].b[qso + 17u + 2u*c]);
+            const uint qh = uint(a_t3_4.data[ib].b[2u + 2u*s + (c >> 1u)]);
+            const uint p = 2u * (c & 1u);
+            dg = uvec4(tn_digit(x0, 4u), tn_digit(x1, 4u), tn_digit(qh, p), tn_digit(qh, p + 1u));
+        }
+        const FLOAT_TYPE d = tn_grid(uint(a_t3_4.data[ib].b[s]));
+        const vec4 w = (vec4(dg) - 1.0f) * float(d);
+        store_a(col, k_pair,     FLOAT_TYPEV2(w.x, w.y));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(w.z, w.w));
+    } else if (MmTypeA == GGML_TYPE_U9_2) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint ib = idx / 64u;
+        const uint li = idx % 64u;
+        const uint s = li >> 5u;
+        const uint si = li & 31u;
+        const uint c = si >> 3u;
+        const uint ii = si & 7u;
+        const uint base = 2u + 52u * s;
+        const uint qao = base + 2u;
+        const uint qbo = base + 26u;
+        const uint qhao = base;
+        const uint qhbo = base + 50u;
+        uvec4 da;
+        uvec4 db;
+        if (ii < 5u) {
+            da = uvec4(tn_digit(uint(a_u9_2.data[ib].b[qao + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qao + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qao + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qao + 4u*c + 3u]), ii));
+            db = uvec4(tn_digit(uint(a_u9_2.data[ib].b[qbo + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qbo + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qbo + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_u9_2.data[ib].b[qbo + 4u*c + 3u]), ii));
+        } else if (ii == 5u) {
+            const uint xa = uint(a_u9_2.data[ib].b[qao + 16u + 2u*c]);
+            const uint xb = uint(a_u9_2.data[ib].b[qbo + 16u + 2u*c]);
+            da = uvec4(tn_digit(xa, 0u), tn_digit(xa, 1u), tn_digit(xa, 2u), tn_digit(xa, 3u));
+            db = uvec4(tn_digit(xb, 0u), tn_digit(xb, 1u), tn_digit(xb, 2u), tn_digit(xb, 3u));
+        } else if (ii == 6u) {
+            const uint xa = uint(a_u9_2.data[ib].b[qao + 17u + 2u*c]);
+            const uint xb = uint(a_u9_2.data[ib].b[qbo + 17u + 2u*c]);
+            da = uvec4(tn_digit(xa, 0u), tn_digit(xa, 1u), tn_digit(xa, 2u), tn_digit(xa, 3u));
+            db = uvec4(tn_digit(xb, 0u), tn_digit(xb, 1u), tn_digit(xb, 2u), tn_digit(xb, 3u));
+        } else {
+            const uint xa0 = uint(a_u9_2.data[ib].b[qao + 16u + 2u*c]);
+            const uint xa1 = uint(a_u9_2.data[ib].b[qao + 17u + 2u*c]);
+            const uint xb0 = uint(a_u9_2.data[ib].b[qbo + 16u + 2u*c]);
+            const uint xb1 = uint(a_u9_2.data[ib].b[qbo + 17u + 2u*c]);
+            const uint qha = uint(a_u9_2.data[ib].b[qhao + (c >> 1u)]);
+            const uint qhb = uint(a_u9_2.data[ib].b[qhbo + (c >> 1u)]);
+            const uint p = 2u * (c & 1u);
+            da = uvec4(tn_digit(xa0, 4u), tn_digit(xa1, 4u), tn_digit(qha, p), tn_digit(qha, p + 1u));
+            db = uvec4(tn_digit(xb0, 4u), tn_digit(xb1, 4u), tn_digit(qhb, p), tn_digit(qhb, p + 1u));
+        }
+        const FLOAT_TYPE d = tn_grid(uint(a_u9_2.data[ib].b[s]));
+        const vec4 w = (vec4(3u * da + db) - 4.0f) * float(d);
+        store_a(col, k_pair,     FLOAT_TYPEV2(w.x, w.y));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(w.z, w.w));
+    } else if (MmTypeA == GGML_TYPE_U27_1) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+        const uint ib = idx / 32u;
+        const uint si = idx & 31u;
+        const uint c = si >> 3u;
+        const uint ii = si & 7u;
+        const uint qao = 2u;  const uint qhao = 0u;
+        const uint qbo = 26u; const uint qhbo = 50u;
+        const uint qco = 54u; const uint qhco = 52u;
+        uvec4 da;
+        uvec4 db;
+        uvec4 dc;
+        if (ii < 5u) {
+            da = uvec4(tn_digit(uint(a_u27_1.data[ib].b[qao + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qao + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qao + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qao + 4u*c + 3u]), ii));
+            db = uvec4(tn_digit(uint(a_u27_1.data[ib].b[qbo + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qbo + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qbo + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qbo + 4u*c + 3u]), ii));
+            dc = uvec4(tn_digit(uint(a_u27_1.data[ib].b[qco + 4u*c + 0u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qco + 4u*c + 1u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qco + 4u*c + 2u]), ii),
+                       tn_digit(uint(a_u27_1.data[ib].b[qco + 4u*c + 3u]), ii));
+        } else if (ii == 5u) {
+            const uint xa = uint(a_u27_1.data[ib].b[qao + 16u + 2u*c]);
+            const uint xb = uint(a_u27_1.data[ib].b[qbo + 16u + 2u*c]);
+            const uint xc = uint(a_u27_1.data[ib].b[qco + 16u + 2u*c]);
+            da = uvec4(tn_digit(xa, 0u), tn_digit(xa, 1u), tn_digit(xa, 2u), tn_digit(xa, 3u));
+            db = uvec4(tn_digit(xb, 0u), tn_digit(xb, 1u), tn_digit(xb, 2u), tn_digit(xb, 3u));
+            dc = uvec4(tn_digit(xc, 0u), tn_digit(xc, 1u), tn_digit(xc, 2u), tn_digit(xc, 3u));
+        } else if (ii == 6u) {
+            const uint xa = uint(a_u27_1.data[ib].b[qao + 17u + 2u*c]);
+            const uint xb = uint(a_u27_1.data[ib].b[qbo + 17u + 2u*c]);
+            const uint xc = uint(a_u27_1.data[ib].b[qco + 17u + 2u*c]);
+            da = uvec4(tn_digit(xa, 0u), tn_digit(xa, 1u), tn_digit(xa, 2u), tn_digit(xa, 3u));
+            db = uvec4(tn_digit(xb, 0u), tn_digit(xb, 1u), tn_digit(xb, 2u), tn_digit(xb, 3u));
+            dc = uvec4(tn_digit(xc, 0u), tn_digit(xc, 1u), tn_digit(xc, 2u), tn_digit(xc, 3u));
+        } else {
+            const uint xa0 = uint(a_u27_1.data[ib].b[qao + 16u + 2u*c]);
+            const uint xa1 = uint(a_u27_1.data[ib].b[qao + 17u + 2u*c]);
+            const uint xb0 = uint(a_u27_1.data[ib].b[qbo + 16u + 2u*c]);
+            const uint xb1 = uint(a_u27_1.data[ib].b[qbo + 17u + 2u*c]);
+            const uint xc0 = uint(a_u27_1.data[ib].b[qco + 16u + 2u*c]);
+            const uint xc1 = uint(a_u27_1.data[ib].b[qco + 17u + 2u*c]);
+            const uint qha = uint(a_u27_1.data[ib].b[qhao + (c >> 1u)]);
+            const uint qhb = uint(a_u27_1.data[ib].b[qhbo + (c >> 1u)]);
+            const uint qhc = uint(a_u27_1.data[ib].b[qhco + (c >> 1u)]);
+            const uint p = 2u * (c & 1u);
+            da = uvec4(tn_digit(xa0, 4u), tn_digit(xa1, 4u), tn_digit(qha, p), tn_digit(qha, p + 1u));
+            db = uvec4(tn_digit(xb0, 4u), tn_digit(xb1, 4u), tn_digit(qhb, p), tn_digit(qhb, p + 1u));
+            dc = uvec4(tn_digit(xc0, 4u), tn_digit(xc1, 4u), tn_digit(qhc, p), tn_digit(qhc, p + 1u));
+        }
+        const FLOAT_TYPE d = FLOAT_TYPE(a_u27_1.data[ib].d);
+        const vec4 w = (vec4(9u * da + 3u * db + dc) - 13.0f) * float(d);
+        store_a(col, k_pair,     FLOAT_TYPEV2(w.x, w.y));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(w.z, w.w));
     } else if (MmTypeA == GGML_TYPE_Q2_K) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
         const uint k_pair = row * mm_load_vec_a() / 2;

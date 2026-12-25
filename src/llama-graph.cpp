@@ -2182,6 +2182,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     moe_cache        (params.moe_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     sinq_scales      (params.sinq_scales),
+    tiers            (model.tiers.map.empty() ? nullptr : &model.tiers),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
@@ -2222,20 +2223,62 @@ ggml_tensor * llm_graph_context::build_hadamard_inverse_embd(
     }
     return cur;
 }
+static const llama_hadamard_transform * llama_hadamard_find(const llama_hadamard_rotations & m, const ggml_tensor * w) {
+    const auto it = m.find(w);
+    return it == m.end() ? nullptr : &it->second;
+}
+
+const llama_hadamard_transform * llm_graph_context::get_hadamard_rot(const ggml_tensor * w) const {
+    const llama_hadamard_transform * t = hdmd ? llama_hadamard_find(hdmd->rot, w) : nullptr;
+    // weights shared from the target model, as in get_weight_scale
+    if (t == nullptr && cparams.ctx_other) {
+        t = llama_hadamard_find(llama_get_model(cparams.ctx_other)->hdmd.rot, w);
+    }
+    return t;
+}
+
+const llama_hadamard_transform * llm_graph_context::get_hadamard_inv(const ggml_tensor * table) const {
+    const llama_hadamard_transform * t = hdmd ? llama_hadamard_find(hdmd->inv, table) : nullptr;
+    if (t == nullptr && cparams.ctx_other) {
+        t = llama_hadamard_find(llama_get_model(cparams.ctx_other)->hdmd.inv, table);
+    }
+    return t;
+}
+
+ggml_tensor * llm_graph_context::build_hadamard_latent_rows(const ggml_tensor * table, ggml_tensor * rows) const {
+    // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
+    if (const llama_hadamard_transform * t = get_hadamard_inv(table)) {
+        rows = llama_mul_mat_hadamard(ctx0, rows, t->rot);
+        if (t->signs) {
+            rows = ggml_mul(ctx0, rows, t->signs);
+        }
+    }
+    return rows;
+}
 
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (!hdmd) {
+    const llama_hadamard_transform * tp = get_hadamard_rot(w);
+    if (tp == nullptr) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
-        return cur;
-    }
-    const auto & t = it->second;
+    const auto & t = *tp;
     if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
         return x;
+    }
+    // a reshape of an activation holds the same values in the same order: the weights that read either share one
+    // transform (the routed experts read [n_embd, 1, n_tokens], the shared expert [n_embd, n_tokens])
+    const ggml_tensor * base = cur;
+    while (base->op == GGML_OP_RESHAPE) {
+        base = base->src[0];
+    }
+    if (base != cur) {
+        if (ggml_tensor * x = res->get_hdmd_input(base, t.rot)) {
+            x = ggml_reshape_4d(ctx0, x, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+            res->set_hdmd_input(cur, t.rot, x);
+            return x;
+        }
     }
     ggml_tensor * x = cur;
     if (t.perm_rep > 1) {
@@ -2251,6 +2294,10 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     }
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
     res->set_hdmd_input(cur, t.rot, x);
+    if (base != cur) {
+        // under the activation itself in its own shape (a node only if a weight reads it)
+        res->set_hdmd_input(base, t.rot, ggml_reshape_4d(ctx0, x, base->ne[0], base->ne[1], base->ne[2], base->ne[3]));
+    }
     return x;
 }
 
@@ -2397,6 +2444,82 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // tiered expert stacks: each routed id -> its row in the plain stack and in the rich stack, -1
+    // (a skipped slot, a zero row) in the stack that does not hold it; the expert's product is the sum of the two
+    if (const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr) {
+        GGML_ASSERT(x_s == nullptr && get_input_scale(tier->hi) == nullptr && "tiered expert stacks: no input scale");
+        for (const auto & lora : *loras) {
+            GGML_ASSERT(lora.first->get_weight(w) == nullptr && lora.first->get_weight(tier->hi) == nullptr &&
+                    "tiered expert stacks: no LoRA delta");
+        }
+        // cached path: each slot holds the selected expert in its own stack and a zero row in the other stack
+        if (slots != nullptr) {
+            GGML_ASSERT(cached && moe_cache != nullptr);
+            ggml_tensor * cur_hi = build_hadamard_input(tier->hi, cur);
+            ggml_tensor * hi_s   = get_weight_scale(tier->hi);
+            ggml_tensor * res_lo = ggml_mul_mat_id_ext(ctx0, moe_cache->get_experts(w), cur_mm, slots,
+                w_s ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr, nullptr);
+            ggml_tensor * res_hi = ggml_mul_mat_id_ext(ctx0, moe_cache->get_experts(tier->hi), cur_hi, slots,
+                hi_s ? moe_cache->get_scales(tier->hi, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr, nullptr);
+            for (ggml_tensor * r : {res_lo, res_hi}) {
+                if (r->src[0]->type == GGML_TYPE_NVFP4) {
+                    ggml_prec_set_acc(r, GGML_PREC_BF16);
+                }
+            }
+            prec_policy.apply(res_lo, w);
+            if (!prec_policy.apply(res_hi, tier->hi)) {
+                prec_policy.apply(res_hi, w);
+            }
+            ggml_tensor * sum = ggml_add(ctx0, res_lo, res_hi);
+            ggml_build_forward_expand(gf, sum);
+            return sum;
+        }
+        const int64_t n_used = ids->ne[0];
+        const int64_t n_tok  = ids->ne[1];
+        ggml_tensor * ids_flat = nullptr;
+        auto tier_ids = [&](ggml_tensor * map) {
+            for (const auto & e : moe_tier_ids_cache) {
+                if (e.map == map && e.ids == ids) {
+                    return e.mapped;
+                }
+            }
+            if (ids_flat == nullptr) {
+                // the routed ids of one token are contiguous as they are: no copy
+                ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), ggml_nelements(ids));
+            }
+            ggml_tensor * m = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, ids_flat), n_used, n_tok);
+            m = ggml_cast(ctx0, m, GGML_TYPE_I32);
+            // into the graph now: the ids of both stacks are then computed before either product, so a backend can
+            // run the two products as one (both id buffers are live when the first product starts)
+            ggml_build_forward_expand(gf, m);
+            moe_tier_ids_cache.push_back({map, ids, m});
+            return m;
+        };
+        // graph order of a tiered projection: the inputs of the two products, the ids of the two stacks, product,
+        // product, sum, with nothing in between. A backend can then run the id lookups and the products as one.
+        ggml_tensor * cur_hi = build_hadamard_input(tier->hi, cur);
+        ggml_build_forward_expand(gf, cur_mm);
+        ggml_build_forward_expand(gf, cur_hi);
+        ggml_tensor * ids_lo = tier_ids(tier->map_lo);
+        ggml_tensor * ids_hi = tier_ids(tier->map_hi);
+        // each stack has its own weight scale (<stack>.scale), in its own row order: the mapped ids select it
+        ggml_tensor * res_lo = ggml_mul_mat_id_ext(ctx0, w,        cur_mm, ids_lo, w_s, nullptr);
+        ggml_tensor * res_hi = ggml_mul_mat_id_ext(ctx0, tier->hi, cur_hi, ids_hi, get_weight_scale(tier->hi), nullptr);
+        // the precision of the untiered product, on each: the NVFP4 default, then the policy of the projection (keyed by
+        // its plain stack, the tensor the arch holds) unless the rich stack has its own
+        for (ggml_tensor * r : {res_lo, res_hi}) {
+            if (r->src[0]->type == GGML_TYPE_NVFP4) {
+                ggml_prec_set_acc(r, GGML_PREC_BF16);
+            }
+        }
+        prec_policy.apply(res_lo, w);
+        if (!prec_policy.apply(res_hi, tier->hi)) {
+            prec_policy.apply(res_hi, w);
+        }
+        ggml_tensor * sum = ggml_add(ctx0, res_lo, res_hi);
+        ggml_build_forward_expand(gf, sum);
+        return sum;
+    }
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
@@ -3139,6 +3262,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
+            case LLM_FFN_RELU_SQR_CLAMP:
+                {
+                    GGML_ASSERT(!has_gate);
+                    const float c = hparams.ml5_act_clamp;
+                    cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/c)), c);
+                    cur = ggml_sqr(ctx0, ggml_relu(ctx0, cur));
+                    cb(cur, "ffn_moe_relu_sqr_clamp", il);
+                } break;
             default:
                 GGML_ABORT("fatal error");
         }
@@ -3296,7 +3427,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
-        cur = build_hadamard_inverse_embd(tok_embd, cur);
+        cur = build_hadamard_latent_rows(tok_embd, cur);
 
         // apply lora for embedding tokens if needed
         for (const auto & lora : *loras) {

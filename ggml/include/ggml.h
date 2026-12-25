@@ -295,6 +295,18 @@ extern "C" {
         GGML_TYPE_TURBO2_0 = 144, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant
         GGML_TYPE_TURBO3_0 = 145, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant
         GGML_TYPE_TURBO4_0 = 146, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
+        GGML_TYPE_T3_1    = 63, // fork: ternary, 128-weight blocks in 28 bytes (1.75 bpw)
+        GGML_TYPE_P5_1    = 64, // fork: five-level, 128-weight blocks (2.5 bpw)
+        GGML_TYPE_U9_1    = 65, // fork: nine-level, 128-weight blocks in 54 bytes (3.375 bpw)
+        GGML_TYPE_U27_1   = 66, // fork: 27-level, 128-weight blocks in 80 bytes (5.0 bpw)
+        GGML_TYPE_T3_2    = 67, // fork: ternary on a fixed 8-bit scale grid, 512-weight blocks in 108 bytes (1.6875 bpw)
+        GGML_TYPE_U81_1   = 68, // fork: 81-level, 128-weight blocks in 108 bytes (6.75 bpw)
+        GGML_TYPE_T3_3    = 69, // fork: ternary, 128-weight blocks with a scale per 64 in 30 bytes (1.875 bpw)
+        GGML_TYPE_P5_0    = 70, // fork: five-level, 64-weight blocks (3.0 bpw), moved off Gray id 60
+        GGML_TYPE_T3_4    = 72, // fork: ternary on T3_2 8-bit scale grid, 256-weight blocks in 54 bytes (1.6875 bpw)
+        GGML_TYPE_U9_2    = 73, // fork: nine-level on T3_2 8-bit scale grid, 256-weight blocks in 106 bytes (3.3125 bpw)
+        GGML_TYPE_T3_6    = 77, // fork: ternary on T3_2 8-bit scale grid, 64-weight blocks in 14 bytes (1.75 bpw)
+        GGML_TYPE_U9_3    = 78, // fork: nine-level on T3_2 8-bit scale grid, 64-weight blocks in 27 bytes (3.375 bpw)
         GGML_TYPE_COUNT   = 147,
     };
 
@@ -480,6 +492,8 @@ extern "C" {
         GGML_OP_KVARN_STORE,
         GGML_OP_KVARN_VIEW,
         GGML_OP_KVARN_MATERIALIZE,
+        GGML_OP_CONCAT_GATHER0,
+        GGML_OP_FP8_ROUND,
 
         GGML_OP_UNARY,
 
@@ -2855,6 +2869,16 @@ extern "C" {
             struct ggml_tensor  * gate,
             float                 scale);
 
+    // the rows of a and b laid end to end along dimension 0, in the order of an index (the logits of a head split in
+    // two tensors, in the order of the vocabulary): a [n_a, n], b [n_b, n], rows [n_rows] I32 -> [n_rows, n]
+    //   result[i, t] = rows[i] < n_a ? a[rows[i], t] : b[rows[i] - n_a, t]
+    //
+    GGML_API struct ggml_tensor * ggml_concat_gather0(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * rows);
+
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]
     //          -> [n_embd, hc, n_tokens]
@@ -2888,6 +2912,17 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // values rounded as an e4m3 cache with a power-of-two scale per block keeps them (Mistral Large 5's FP8 KV
+    // cache and FP8 indexer): every `group` consecutive values of a row share s = 2^ceil(log2(max(amax, amax_floor)/448)),
+    // computed on the float32 bits, and each value becomes e4m3_rne(clamp(x/s, -448, 448))*s (0 where s is 0)
+    // a:   [ne0, ne1, ne2, ne3] f32, ne0 % group == 0
+    // res: same shape, f32
+    GGML_API struct ggml_tensor * ggml_fp8_round(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   group,
+            float                 amax_floor);
 
     // custom operators
 

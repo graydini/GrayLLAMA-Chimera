@@ -448,6 +448,20 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_KDA_SAFE_GATE,                     hparams.kda_safe_gate);
     add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,              hparams.kda_gate_lower_bound);
 
+    if (hparams.ml5_layer_pattern[0] != 0) {
+        add_kv(LLM_KV_ML5_LAYER_PATTERN,             (const char *) hparams.ml5_layer_pattern);
+        add_kv(LLM_KV_ML5_WIDE_RES_COUNT,            hparams.ml5_n_wres);
+        add_kv(LLM_KV_ML5_WIDE_RES_FORGET,           hparams.ml5_wres_max_forget);
+        add_kv(LLM_KV_ML5_HOUSEHOLDER_COUNT,         hparams.ml5_n_householder);
+        if (std::isfinite(hparams.ml5_decay_lower_bound)) {
+            add_kv(LLM_KV_ML5_DECAY_LOWER_BOUND,     hparams.ml5_decay_lower_bound);
+        }
+        add_kv(LLM_KV_ML5_ACT_TANH_CLAMP,            hparams.ml5_act_clamp);
+        add_kv(LLM_KV_ML5_EXPERT_BIAS_LOGITS,        hparams.ml5_bias_on_logits);
+        add_kv(LLM_KV_ML5_FP8_KV_CACHE,              hparams.ml5_fp8_kv_cache);
+        add_kv(LLM_KV_ML5_FP8_INDEXER,               hparams.ml5_fp8_indexer);
+    }
+
     add_kv(LLM_KV_WKV_HEAD_SIZE,                     hparams.wkv_head_size);
 
     add_kv(LLM_KV_TOKENIZER_MODEL,                   vocab.get_tokenizer_model());
@@ -536,6 +550,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_res_score);
+    add_tensor(model->output_wres_read);
     add_tensor(model->output_res_query);
     add_tensor(model->nextn_proj_pre);
     add_tensor(model->nextn_proj_post);

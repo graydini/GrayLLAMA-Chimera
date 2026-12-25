@@ -3296,6 +3296,8 @@ struct llama_model_qwen4exp : public llama_model_base {
             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
         };
 
+        ggml_tensor * build_head(ggml_tensor * cur) const;
+
         hc_mix build_hc_mix(
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
@@ -3519,6 +3521,28 @@ struct llama_model_kimi_k3 : public llama_model_base {
 };
 
 // Kimi-K3.1: Kimi-K3 with a lightning indexer and top-k sparse attention on the full-attention layers
+struct llama_model_mistral_large5 : public llama_model_base {
+    llama_model_mistral_large5(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 64; }
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llm_graph_params & params);
+
+        ggml_tensor * wres_read(ggml_tensor * streams, ggml_tensor * read_logit, ggml_tensor * norm, int il);
+        ggml_tensor * wres_write(ggml_tensor * streams, ggml_tensor * update, ggml_tensor * write_logit,
+                                 ggml_tensor * retain_logit);
+        ggml_tensor * act(ggml_tensor * x);
+        ggml_tensor * build_gdp(ggml_tensor * x, const llama_layer & layer, llm_graph_input_rs * inp_rs, int il);
+        ggml_tensor * build_sparse(ggml_tensor * x, const llama_layer & layer, llm_graph_input_attn_kv * inp_attn,
+                                   const llama_kv_cache_context * mctx_idx, ggml_tensor ** sel, int il);
+        ggml_tensor * build_moe(ggml_tensor * shortcut, ggml_tensor * y, const llama_layer & layer, int il);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_kimi_k31 : public llama_model_base {
     llama_model_kimi_k31(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

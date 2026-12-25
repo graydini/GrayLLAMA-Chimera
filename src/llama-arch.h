@@ -173,6 +173,8 @@ enum llm_arch {
     LLM_ARCH_KIMI_LINEAR,
     LLM_ARCH_KIMI_K3,
     LLM_ARCH_KIMI_K31,
+    LLM_ARCH_MISTRAL_LARGE5,
+    LLM_ARCH_NEMOCHONK,      // upstream llama.cpp's files of the same models, read onto mistral-large5's graph
     LLM_ARCH_RAON1_MINI,
     LLM_ARCH_GLM5_NEXT,
     LLM_ARCH_TALKIE,
@@ -453,6 +455,17 @@ enum llm_kv {
     LLM_KV_KDA_HEAD_DIM,
     LLM_KV_KDA_SAFE_GATE,
     LLM_KV_KDA_GATE_LOWER_BOUND,
+    LLM_KV_ML5_LAYER_PATTERN,
+    LLM_KV_ML5_WIDE_RES_COUNT,
+    LLM_KV_ML5_WIDE_RES_FORGET,
+    LLM_KV_ML5_HOUSEHOLDER_COUNT,
+    LLM_KV_ML5_DECAY_LOWER_BOUND,
+    LLM_KV_ML5_ACT_TANH_CLAMP,
+    LLM_KV_ML5_EXPERT_BIAS_LOGITS,
+    LLM_KV_ML5_FP8_KV_CACHE,
+    LLM_KV_ML5_FP8_INDEXER,
+    LLM_KV_ROUTER_BIAS_SPACE,
+    LLM_KV_SSM_DECAY_MIN,
 
     LLM_KV_WKV_HEAD_SIZE,
 
@@ -553,6 +566,8 @@ enum llm_kv {
     LLM_KV_PRISM_HADAMARD_SIGN_VALUES,
     LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES,
     LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES,
+    LLM_KV_PRISM_HADAMARD_BLOCK_SIZES,
+    LLM_KV_PRISM_HADAMARD_INVERSE_BLOCK_SIZES,
     LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED,
 
     // deprecated:
@@ -576,6 +591,9 @@ enum llm_tensor {
     LLM_TENSOR_DENSE_2_OUT,
     LLM_TENSOR_DENSE_3_OUT,
     LLM_TENSOR_OUTPUT,
+    LLM_TENSOR_OUTPUT_HI,
+    LLM_TENSOR_OUTPUT_LO,
+    LLM_TENSOR_OUTPUT_INV_PERM,
     LLM_TENSOR_OUTPUT_NORM,
     LLM_TENSOR_OUTPUT_NORM_LFM2, // fix for wrong tensor name
     LLM_TENSOR_OUTPUT_RES_QUERY,
@@ -629,6 +647,19 @@ enum llm_tensor {
     LLM_TENSOR_FFN_UP_EXP,
     LLM_TENSOR_FFN_NORM_EXPS,
     LLM_TENSOR_FFN_DOWN_EXPS, // merged experts
+    // tiered expert stacks: the rich stacks and the routed-id maps
+    LLM_TENSOR_FFN_GATE_EXPS_HI,
+    LLM_TENSOR_FFN_UP_EXPS_HI,
+    LLM_TENSOR_FFN_DOWN_EXPS_HI,
+    LLM_TENSOR_FFN_GU_MAP_LO,
+    LLM_TENSOR_FFN_GU_MAP_HI,
+    LLM_TENSOR_FFN_DOWN_MAP_LO,
+    LLM_TENSOR_FFN_DOWN_MAP_HI,
+    // separate gate / up maps (a file has either these or the shared gu pair for a layer)
+    LLM_TENSOR_FFN_GATE_MAP_LO,
+    LLM_TENSOR_FFN_GATE_MAP_HI,
+    LLM_TENSOR_FFN_UP_MAP_LO,
+    LLM_TENSOR_FFN_UP_MAP_HI,
     LLM_TENSOR_FFN_GATE_EXPS,
     LLM_TENSOR_FFN_UP_EXPS,
     LLM_TENSOR_FFN_GATE_UP_EXPS,
@@ -683,6 +714,8 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_MIX,
     LLM_TENSOR_HC_FFN_READ,
     LLM_TENSOR_HC_FFN_WRITE,
+    LLM_TENSOR_HC_MOE_READ,
+    LLM_TENSOR_HC_HEAD_READ,
     LLM_TENSOR_ATTN_PASS_LORA_DOWN,
     LLM_TENSOR_ATTN_PASS_LORA_UP,
     LLM_TENSOR_ATTN_PASS_GATE,
@@ -759,6 +792,15 @@ enum llm_tensor {
     LLM_TENSOR_FFN_ROUTED_DOWN,     // kimi-k3: latent MoE down
     LLM_TENSOR_FFN_ROUTED_UP,       // kimi-k3: latent MoE up
     LLM_TENSOR_FFN_ROUTED_NORM,     // kimi-k3: latent MoE norm
+    LLM_TENSOR_WRES_ATTN_READ,      // mistral-large5: wide residual, the mixer's read logits
+    LLM_TENSOR_WRES_ATTN_WRITE,     // mistral-large5: wide residual, the mixer's write logits
+    LLM_TENSOR_WRES_ATTN_RETAIN,    // mistral-large5: wide residual, the mixer's retention logits
+    LLM_TENSOR_WRES_FFN_READ,       // mistral-large5: wide residual, the FFN's read logits
+    LLM_TENSOR_WRES_FFN_WRITE,      // mistral-large5: wide residual, the FFN's write logits
+    LLM_TENSOR_WRES_FFN_RETAIN,     // mistral-large5: wide residual, the FFN's retention logits
+    LLM_TENSOR_WRES_SHORTCUT_READ,  // mistral-large5: wide residual, the routed experts' read logits
+    LLM_TENSOR_OUTPUT_WRES_READ,    // mistral-large5: wide residual, the head's read logits
+    LLM_TENSOR_FFN_SHORTCUT_NORM,   // mistral-large5: the norm of the routed experts' read
     LLM_TENSOR_VALUE_EMBD,          // limite: value embeddings
     LLM_TENSOR_ATTN_VE_GATE,        // limite: value embedding gate
     LLM_TENSOR_ATTN_XSA_ALPHA,      // limite: exclusive self attention

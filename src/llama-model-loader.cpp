@@ -589,6 +589,11 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
+    if (getenv("LLAMA_FILE_BUFFERS") != nullptr) {
+        this->file_bufs = true;
+        this->use_mmap  = false;
+    }
+
     if (!fname.empty()) {
         // Load the main GGUF
         struct ggml_context * ctx = NULL;
@@ -950,6 +955,21 @@ llama_model_loader::llama_model_loader(
     if (this->use_mmap && !llama_mmap::SUPPORTED) {
         LLAMA_LOG_WARN("%s: mmap is not supported on this platform\n", __func__);
         this->use_mmap = false;
+    }
+
+    // a file that the address space cannot hold is not mapped (see file_bufs)
+    if (this->use_mmap && !this->file_bufs) {
+        for (const auto & file : files) {
+            if (!llama_address_space_fits(file->size())) {
+                LLAMA_LOG_WARN("%s: a file of %.2f GiB does not fit in the address space: using file buffers\n", __func__, file->size() / 1024.0 / 1024.0 / 1024.0);
+                this->file_bufs = true;
+                this->use_mmap  = false;
+                break;
+            }
+        }
+    }
+    if (this->file_bufs) {
+        LLAMA_LOG_INFO("%s: file buffers: no file is mapped\n", __func__);
     }
 
     this->check_tensors = check_tensors;
@@ -1740,7 +1760,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
+    if ((use_mmap || lazy.any()) && !file_bufs) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {
@@ -1819,7 +1839,7 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 }
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
-    GGML_ASSERT(idx < mappings.size());
+    GGML_ASSERT(idx < files.size());
 
     // data of this context, and data of the other contexts that share the same file
     // a weight that is mapped in several contexts (e.g. the token embedding) is not foreign data
@@ -2029,7 +2049,29 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        if (file_bufs) {
+            if (lazy.has(cur)) {
+                // no data: the graph input reads its rows from the file
+                size_done += n_size;
+                continue;
+            }
+
+            bool placed = false;
+            for (const auto & fb : file_buf_ranges) {
+                if (fb.idx == weight->idx && fb.first <= weight->offs && weight->offs + n_size <= fb.last &&
+                        std::find(bufs.begin(), bufs.end(), fb.buf) != bufs.end()) {
+                    ggml_backend_tensor_alloc(fb.buf, cur, (uint8_t *) ggml_backend_buffer_get_base(fb.buf) + (weight->offs - fb.first));
+                    placed = true;
+                    break;
+                }
+            }
+            if (placed) {
+                size_done += n_size;
+                continue;
+            }
+        }
+
+        const bool from_mapping = (use_mmap || lazy.has(cur)) && !file_bufs;
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);

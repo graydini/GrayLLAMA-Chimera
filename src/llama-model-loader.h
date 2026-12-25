@@ -79,6 +79,18 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+
+    // LLAMA_FILE_BUFFERS: for a device whose address space is smaller than the file (an iPad or iPhone app)
+    // nothing is mapped: a GPU device that can read a file by itself (Metal) takes its weights as file buffers,
+    // host tensors are read into memory, and the graph input reads the rows of a lazy tensor from the file
+    bool file_bufs = false;
+    struct file_buf {
+        ggml_backend_buffer_t buf;
+        uint32_t idx;
+        size_t   first;
+        size_t   last;
+    };
+    std::vector<file_buf> file_buf_ranges;
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;

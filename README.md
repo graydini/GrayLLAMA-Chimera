@@ -68,6 +68,10 @@ work. The credit for those belongs to Anbeeld.
   (`src/models/dory2.cpp`) and converter (`conversion/dory2.py`); the recurrent mixer uses a
   rectangular key/value state, and each loop is conditioned by the loop conditioner and seam
   tensors.
+- T-NemoChonk Nano 95B-A7B Preview: a TernaryNet ternary MoE with the
+  `mistral-large5` architecture (`src/models/mistral-large5.cpp`) and the
+  `u27_1`/`t3_4`/`t3_2`/`u9_2` weight types; use `--cpu-moe` for the host
+  experts and `--moe-cache-mib` for the GPU MoE cache.
 - MiniCPM5-MoE.
 - A runtime loop window: a plain Qwen3.5/3.6 GGUF can run a loop without a conversion step,
   either from the checkpoint's own keys or from `--loop-start/--loop-end/--loop-count`.

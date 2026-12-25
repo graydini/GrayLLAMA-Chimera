@@ -424,6 +424,25 @@ uint ptq1_0_trit(const uint v, const uint n) {
 #define DATA_A_QUANT_LEGACY
 #endif
 
+// Fork ternary quant types. Raw byte views keep the exact file layout.
+// T3_2: 512 weights, 4 sub-blocks of 128; k[4], qh[4][2], qs[4][24]
+struct block_t3_2 {
+    uint8_t b[108];
+};
+// T3_4: 256 weights, 2 sub-blocks of 128; k[2], qh[2][2], qs[2][24]
+struct block_t3_4 {
+    uint8_t b[54];
+};
+// U9_2: 256 weights, 2 sub-blocks of 128; k[2], s[2] each {qha[2], qsa[24], qsb[24], qhb[2]}
+struct block_u9_2 {
+    uint8_t b[106];
+};
+// U27_1: 128 weights; fp16 d, qha[2], qsa[24], qsb[24], qhb[2], qhc[2], qsc[24]
+struct block_u27_1 {
+    float16_t d;
+    uint8_t b[78];
+};
+
 #define QUANT_K_Q8_1 32
 #define QUANT_R_Q8_1 1
 

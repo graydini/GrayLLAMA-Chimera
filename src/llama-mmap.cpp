@@ -1060,6 +1060,46 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+bool llama_address_space_fits(size_t size) {
+#if defined(_POSIX_MAPPED_FILES)
+    void * ptr = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED) {
+        return false;
+    }
+    munmap(ptr, size);
+#else
+    GGML_UNUSED(size);
+#endif
+    return true;
+}
+
+#ifdef _WIN32
+int  llama_file_dup(int)                              { return -1; }
+void llama_file_close_dup(int)                        {}
+bool llama_file_pread(int, void *, size_t, size_t)    { return false; }
+#else
+int llama_file_dup(int fd) {
+    return dup(fd);
+}
+
+void llama_file_close_dup(int fd) {
+    close(fd);
+}
+
+bool llama_file_pread(int fd, void * ptr, size_t len, size_t offs) {
+    while (len > 0) {
+        const ssize_t n = pread(fd, ptr, len, (off_t) offs);
+        if (n <= 0) {
+            return false;
+        }
+        ptr   = (char *) ptr + n;
+        len  -= (size_t) n;
+        offs += (size_t) n;
+    }
+    return true;
+}
+#endif
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {

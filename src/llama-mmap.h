@@ -44,6 +44,14 @@ private:
     std::unique_ptr<impl> pimpl;
 };
 
+// a descriptor of one's own for a file (llama_file::file_id), positioned reads from it; -1 / false where there is none
+int  llama_file_dup(int fd);
+void llama_file_close_dup(int fd);
+bool llama_file_pread(int fd, void * ptr, size_t len, size_t offs);
+
+// whether the process can hold size bytes of address space in one piece (an iPad or iPhone app has a few GiB)
+bool llama_address_space_fits(size_t size);
+
 struct llama_mmap {
     // list of [first, last) byte ranges within a file
     using ranges = std::vector<std::pair<size_t, size_t>>;

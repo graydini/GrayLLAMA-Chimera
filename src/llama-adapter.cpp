@@ -556,6 +556,11 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         if (model.hdmd.inverse_blocks.count(name)) {
             throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
         }
+        // a tiered expert stack holds only some of the experts (its map gives each one's row): a delta over all experts
+        // would be read with the wrong ids, so refuse it; adapters on the other weights of a tiered model are fine
+        if (model.tiers.is_stack(model_tensor)) {
+            throw std::runtime_error("LoRA tensor '" + name + "' targets a tiered expert stack, which is not supported");
+        }
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 

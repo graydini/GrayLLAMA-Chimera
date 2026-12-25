@@ -1,0 +1,92 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint ncols;
+    uint ne1;
+    uint ne2;
+    uint ne3;
+    uint group;
+    uint groups_per_row;
+    uint nb1_src;
+    uint nb2_src;
+    uint nb3_src;
+    uint nb1_dst;
+    uint nb2_dst;
+    uint nb3_dst;
+    uint x_offset;
+    uint d_offset;
+    float amax_floor;
+} p;
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+
+shared float smax[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg  = gl_WorkGroupID.x;
+    const uint row = wg / p.groups_per_row;
+    const uint g   = wg - row * p.groups_per_row;
+    const uint nrows = p.ne1 * p.ne2 * p.ne3;
+    if (row >= nrows) {
+        return;
+    }
+
+    const uint i1 = row % p.ne1;
+    const uint i2 = (row / p.ne1) % p.ne2;
+    const uint i3 = row / (p.ne1 * p.ne2);
+    const uint src_base = p.x_offset + i1 * p.nb1_src + i2 * p.nb2_src + i3 * p.nb3_src;
+    const uint dst_base = p.d_offset + i1 * p.nb1_dst + i2 * p.nb2_dst + i3 * p.nb3_dst;
+    const uint g0 = g * p.group;
+    const uint g1 = min(g0 + p.group, p.ncols);
+
+    float amax = 0.0f;
+    for (uint i = g0 + tid; i < g1; i += 128u) {
+        amax = max(amax, abs(data_x[src_base + i]));
+    }
+    smax[tid] = amax;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smax[tid] = max(smax[tid], smax[tid + s]);
+        }
+        barrier();
+    }
+    amax = max(smax[0], p.amax_floor);
+
+    float scale = amax / 448.0f;
+    uint bits = floatBitsToUint(scale);
+    bits = (bits + 0x007FFFFFu) & 0x7F800000u;
+    scale = uintBitsToFloat(bits);
+    const float inv = scale == 0.0f ? 0.0f : 1.0f / scale;
+
+    for (uint i = g0 + tid; i < g1; i += 128u) {
+        float q = clamp(data_x[src_base + i] * inv, -448.0f, 448.0f);
+        const float a = abs(q);
+        float r = 0.0f;
+        if (a != 0.0f) {
+            int ex = int((floatBitsToUint(a) >> 23u) & 0xFFu) - 127;
+            ex = max(ex, -6);
+            const float step = exp2(float(ex - 3));
+            const float v = a / step;
+            const float fl = floor(v);
+            const float frac = v - fl;
+            float rv = fl;
+            if (frac > 0.5f) {
+                rv = fl + 1.0f;
+            } else if (frac == 0.5f) {
+                rv = (mod(fl, 2.0f) == 0.0f) ? fl : fl + 1.0f;
+            }
+            r = rv * step;
+            if (q < 0.0f) {
+                r = -r;
+            }
+        }
+        data_d[dst_base + i] = r * scale;
+    }
+    barrier();
+}

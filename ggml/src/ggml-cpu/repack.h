@@ -10,6 +10,14 @@
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
 
+namespace ggml::cpu::repack {
+// the traits of a CPU_REPACK tensor: repack() lays out the data set into the buffer
+class tensor_traits_base : public ggml::cpu::tensor_traits {
+  public:
+    virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
+};
+}  // namespace ggml::cpu::repack
+
 template <int K> constexpr int QK_0() {
     if constexpr (K == 1) {
         return QK1_0;

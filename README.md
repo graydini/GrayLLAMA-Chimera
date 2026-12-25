@@ -74,9 +74,6 @@ work. The credit for those belongs to Anbeeld.
 
 ### Server
 
-- `POST /decision` and `llama-parallel-decision`: a fixed JSON schema answered in one batched
-  forward pass over several contexts, text or images. Each field comes back with a
-  probability.
 - Automatic disk prompt cache (`--slot-save-auto`, `--slot-save-incremental`): the server saves
   prompt KV state to a shared directory and restores the longest verified prefix across
   requests, restarts and peer instances. Delta snapshots store only the new KV cells on a
@@ -103,6 +100,39 @@ work. The credit for those belongs to Anbeeld.
   same projection path removes reasoning loops, boilerplate and emoji from replies. Each map
   has its own strength and is cached with the decensor maps.
 - MCP agent, reasoning budget, checkpoints, and requests that run together.
+
+### Parallel constrained decisions (text and images)
+
+`POST /decision` and `llama-parallel-decision` answer a fixed JSON schema in one batched
+forward pass over several contexts. Each field's allowed values are scored as token paths
+forking from the shared context KV cache, so all fields are answered in one `llama_decode`
+and cannot see each other. Every field comes back with a probability, and the JSON object is
+assembled by code, so it always matches the schema. Enable it with `--decision-seqs`, which
+reserves the sequence slots the decisions need and switches the KV cache to unified so the
+branches share the context's cells.
+
+Contexts can carry images. `images` is positional alongside `contexts`: entry *i* belongs to
+context *i*, and is a base64 string or an array of base64 strings (a data URL prefix is
+accepted and stripped). The chunks are encoded through the same `mtmd` projector path as
+`/v1/chat/completions`, in the same batched pass that scores the branches.
+
+```sh
+llama-server -m model.gguf -ngl 99 -fa on -c 32768 --decision-seqs 24 --port 8096
+
+curl http://localhost:8096/decision -H "Content-Type: application/json" -d '{
+  "instructions": "Answer each question about this support request from its state.",
+  "schema": {
+    "category": {"type": "enum", "choices": ["billing","technical","cancellation","other"],
+                 "description": "What type of support request is this?"},
+    "urgent":   {"type": "boolean", "description": "Does this need urgent handling?"}
+  },
+  "contexts": ["I was charged twice and need this fixed today."]
+}'
+```
+
+`llama-parallel-decision` runs the same engine from the CLI. Schema types, the image
+request, and the sequence budget a given architecture affords are in
+[tools/parallel-decision/README.md](tools/parallel-decision/README.md).
 
 ## Where it came from
 

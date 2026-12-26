@@ -51,6 +51,8 @@ work. The credit for those belongs to Anbeeld.
 
 - PQ2_0 and PTQ1_0 ternary on cards below Ampere, with a planar-transposed activation layout
   and a small-batch kernel for Pascal.
+- Neutrino-2 packed weights on Pascal and newer CUDA cards: trellis-coded expert mat-vec
+  (`ggml_mul_mat_id_tb`), rotated low-bit attention and output tables.
 - Dequant mat-vec on pre-dp4a cards, with a four-row block width.
 - Narrower tiles for sparse Ampere experts, and tensor-split checkpoint reads.
 
@@ -60,6 +62,8 @@ work. The credit for those belongs to Anbeeld.
 - SenseNova Loop: a Qwen3.5-style hybrid that visits its middle blocks several times, with
   the two-stream hyper-connection mix.
 - Inkling 2 and Inkling 2 Loop.
+- Neutrino-2 packed: Fermion's compressed `inkling2_loop` weights (experts, attention and
+  output table) loaded directly from the packed GGUF.
 - Millie 2 types: `q1_sym32k` and `q4_sym16k`, with the Vulkan kernels.
 - Muse-Glimmer 1.5: native text, vision and video support (`muse-glimmer` architecture,
   `conversion/muse_glimmer.py`, `muse-glimmer-1.5` projector), with DFlash2 speculative
@@ -95,14 +99,14 @@ work. The credit for those belongs to Anbeeld.
   (Jeveration needs `--mmproj` for image input; a Teveration-2 file carries its own vision
   tower). The chat composer has a **Generate image** button, and a `generate_image` tool
   (off by default; enable it in the tools menu).
-- Runtime decensor (`--decensor`, `POST /decensor`, Settings -> General -> **Decensor**), from
-  JakeATX/freeweights: a per-layer refusal-direction map is projected out of the loaded model
-  and removed again without a reload. The map is extracted on first enable and cached under
+- Runtime personality directions (`--decensor`, `POST /decensor`, `POST /behavior`, and the
+  **Reply behaviour** menu in the chat composer): per-layer projection maps steer the loaded
+  model and are removed again without a reload. **Refusal ablation** (decensor) is from
+  JakeATX/freeweights: the refusal-direction map is extracted on first enable and cached under
   `~/.cache/llama-decensor/` (or loaded from a GGUF file, `--decensor hf:REPO:FILE`, or
-  `--decensor pull`); the on/off state is kept per model.
-- Runtime reply-habit maps (`POST /behavior`, **Reply behaviour** in the chat composer): the
-  same projection path removes reasoning loops, boilerplate and emoji from replies. Each map
-  has its own strength and is cached with the decensor maps.
+  `--decensor pull`); the on/off state is kept per model. The same menu has reply-habit maps
+  (**No reasoning loops**, **No boilerplate**, **No emoji**), each with its own strength,
+  cached with the decensor maps.
 - MCP agent, reasoning budget, checkpoints, and requests that run together.
 
 ### Parallel constrained decisions (text and images)

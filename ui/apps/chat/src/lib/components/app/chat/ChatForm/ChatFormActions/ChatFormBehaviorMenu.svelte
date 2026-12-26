@@ -13,7 +13,7 @@
 
 	let open = $state(false);
 
-	type ToggleKey = 'BEHAVIOR_LOOP' | 'BEHAVIOR_BOILERPLATE' | 'BEHAVIOR_EMOJI';
+	type ToggleKey = 'DECENSOR' | 'BEHAVIOR_LOOP' | 'BEHAVIOR_BOILERPLATE' | 'BEHAVIOR_EMOJI';
 	type StrengthKey =
 		| 'BEHAVIOR_LOOP_STRENGTH'
 		| 'BEHAVIOR_BOILERPLATE_STRENGTH'
@@ -25,6 +25,7 @@
 		return Math.min(1, Math.max(0, n));
 	}
 
+	let decensor = $derived(settingsStore.config[SETTINGS_KEYS.DECENSOR] === true);
 	let loop = $derived(settingsStore.config[SETTINGS_KEYS.BEHAVIOR_LOOP] === true);
 	let boilerplate = $derived(settingsStore.config[SETTINGS_KEYS.BEHAVIOR_BOILERPLATE] === true);
 	let emoji = $derived(settingsStore.config[SETTINGS_KEYS.BEHAVIOR_EMOJI] === true);
@@ -35,7 +36,9 @@
 	let emojiStrength = $derived(
 		strengthOf(settingsStore.config[SETTINGS_KEYS.BEHAVIOR_EMOJI_STRENGTH])
 	);
-	let activeCount = $derived((loop ? 1 : 0) + (boilerplate ? 1 : 0) + (emoji ? 1 : 0));
+	let activeCount = $derived(
+		(decensor ? 1 : 0) + (loop ? 1 : 0) + (boilerplate ? 1 : 0) + (emoji ? 1 : 0)
+	);
 
 	// value under the thumb while dragging, committed to the server on release (change)
 	let drafts: Partial<Record<StrengthKey, number>> = $state({});
@@ -89,7 +92,7 @@
 	<Popover.Content
 		align="end"
 		aria-label="Reply behaviour"
-		class="w-80 rounded-xl p-3"
+		class="max-h-[calc(var(--bits-popover-content-available-height)-1rem)] w-80 overflow-y-auto rounded-xl p-3"
 		role="dialog"
 		side="top"
 		sideOffset={8}
@@ -103,6 +106,25 @@
 					map has its own strength (0 to 1). First use on a model takes about a second per
 					switch.
 				</p>
+			</div>
+
+			<div class="flex flex-col gap-2 rounded-md border border-border/50 p-2">
+				<label class="flex cursor-pointer items-start gap-2" for="behavior-decensor">
+					<Checkbox
+						checked={decensor}
+						class="mt-0.5"
+						id="behavior-decensor"
+						onCheckedChange={(checked) => toggle('DECENSOR', checked === true)}
+					/>
+
+					<span class="flex flex-col gap-0.5">
+						<span class="text-body-sm">Refusal ablation</span>
+
+						<span class="text-caption text-muted-foreground">
+							Projects the refusal direction out of the loaded model (decensor).
+						</span>
+					</span>
+				</label>
 			</div>
 
 			<div class="flex flex-col gap-2 rounded-md border border-border/50 p-2">

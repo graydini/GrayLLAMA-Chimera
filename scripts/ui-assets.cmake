@@ -622,6 +622,23 @@ if(EXISTS "${SRC_DIST_DIR}/index.html")
 endif()
 
 # ---------------------------------------------------------------------------
+# 1. Priority 1b: web app bundle committed with the fork
+# ---------------------------------------------------------------------------
+set(BUNDLED_ARCHIVE "${LLAMA_SOURCE_DIR}/ui/apps/chat/prebuilt-dist.tar.gz")
+if(EXISTS "${BUNDLED_ARCHIVE}")
+    set(bundled_dir "${UI_BINARY_DIR}/prebuilt-dist")
+    file(REMOVE_RECURSE "${bundled_dir}")
+    file(MAKE_DIRECTORY "${bundled_dir}")
+    file(ARCHIVE_EXTRACT INPUT "${BUNDLED_ARCHIVE}" DESTINATION "${bundled_dir}")
+    if(EXISTS "${bundled_dir}/index.html")
+        message(STATUS "UI: using bundled web app from ${BUNDLED_ARCHIVE}")
+        emit_files("${bundled_dir}")
+        return()
+    endif()
+    message(WARNING "UI: bundled web app archive has no index.html: ${BUNDLED_ARCHIVE}")
+endif()
+
+# ---------------------------------------------------------------------------
 # 2. Priority 2: npm build (if BUILD_UI=ON)
 # ---------------------------------------------------------------------------
 set(provisioned FALSE)
@@ -676,11 +693,9 @@ if(NOT provisioned)
     if(EXISTS "${DIST_DIR}/index.html")
         message(WARNING "UI: provisioning failed; embedding stale assets from ${DIST_DIR}")
     else()
-        message(WARNING "UI: no assets available - building without an embedded UI. "
-                        "In a disconnected environment, download the pre-built UI "
-                        "from a llama.cpp release at "
-                        "https://github.com/ggml-org/llama.cpp/releases and "
-                        "extract to ui/apps/chat/dist.")
+        message(FATAL_ERROR "UI: no web app assets available - refusing to build a server without the GUI. "
+                            "Put the web app in ui/apps/chat/dist, keep ui/apps/chat/prebuilt-dist.tar.gz, "
+                            "or enable LLAMA_BUILD_UI=ON with npm available.")
     endif()
 endif()
 

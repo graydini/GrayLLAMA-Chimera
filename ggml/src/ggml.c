@@ -1305,6 +1305,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "MUL_MAT",
     "MUL_MAT_ID",
+    "MUL_MAT_ID_TB",
     "OUT_PROD",
 
     "SCALE",
@@ -1404,7 +1405,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 117");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1439,6 +1440,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "X*Y",
     "X[i]*Y",
+    "X_tb[i]*Y",
     "X*Y",
 
     "x*v",
@@ -1538,7 +1540,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 117, "GGML_OP_COUNT != 117");
+static_assert(GGML_OP_COUNT == 118, "GGML_OP_COUNT != 117");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6423,6 +6425,48 @@ struct ggml_tensor * ggml_flash_attn_ext_back(
     result->src[4] = o;
     result->src[5] = grad_o;
     result->src[6] = stats;
+
+    return result;
+}
+
+// ggml_mul_mat_id_tb
+
+struct ggml_tensor * ggml_mul_mat_id_tb(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * data,
+        struct ggml_tensor  * index,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * codebook,
+        struct ggml_tensor  * rot_sign,
+        struct ggml_tensor  * rot_q,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids) {
+    GGML_ASSERT(data->type == GGML_TYPE_I32 && ggml_is_vector(data));
+    GGML_ASSERT(index->type == GGML_TYPE_I32 && index->ne[0] == 2 && ggml_is_matrix(index) && ggml_is_contiguous(index));
+    GGML_ASSERT(scale->ne[0] % 32 == 0);
+    GGML_ASSERT(scale->type == GGML_TYPE_F32 && scale->ne[1] == index->ne[1] && ggml_is_matrix(scale) && ggml_is_contiguous(scale));
+    GGML_ASSERT(codebook->type == GGML_TYPE_I32 && ggml_is_vector(codebook) && codebook->ne[0] == 1024);
+    GGML_ASSERT(b->type == GGML_TYPE_F32 && b->ne[0] % 576 == 0 && b->ne[3] == 1 && b->nb[0] == sizeof(float));
+    GGML_ASSERT(rot_sign->type == GGML_TYPE_F32 && ggml_is_vector(rot_sign) && rot_sign->ne[0] == b->ne[0]);
+    GGML_ASSERT(rot_q->type == GGML_TYPE_F32 && ggml_is_matrix(rot_q) && ggml_is_contiguous(rot_q) && rot_q->ne[0] == rot_q->ne[1]);
+    GGML_ASSERT(b->ne[0] % rot_q->ne[0] == 0);
+    const int64_t n_h = b->ne[0]/rot_q->ne[0];
+    GGML_ASSERT((n_h & (n_h - 1)) == 0);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_matrix(ids));
+    GGML_ASSERT(ids->ne[1] == b->ne[2]);
+    GGML_ASSERT(b->ne[1] == 1 || b->ne[1] == ids->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, scale->ne[0], ids->ne[0], ids->ne[1]);
+
+    result->op     = GGML_OP_MUL_MAT_ID_TB;
+    result->src[0] = data;
+    result->src[1] = b;
+    result->src[2] = ids;
+    result->src[3] = index;
+    result->src[4] = scale;
+    result->src[5] = codebook;
+    result->src[6] = rot_sign;
+    result->src[7] = rot_q;
 
     return result;
 }

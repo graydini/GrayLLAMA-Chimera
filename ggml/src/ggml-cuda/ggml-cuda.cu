@@ -2649,7 +2649,31 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
+struct ggml_cuda_op_timer {
+    ggml_backend_cuda_context & ctx;
+    struct ggml_tensor * dst;
+    int64_t t0;
+    bool enabled;
+    ~ggml_cuda_op_timer() {
+        if (!enabled) {
+            return;
+        }
+        cudaStreamSynchronize(ctx.stream());
+        const double ms = (ggml_time_us() - t0) / 1000.0;
+        const char * id = ggml_internal_op_id(dst);
+        GGML_LOG_INFO("GGML_OP_TIMING op=%s id=%s name=%s ms=%.3f\n",
+            ggml_op_name(dst->op), id ? id : "-", dst->name, ms);
+    }
+};
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    static const bool op_timing = getenv("GGML_CUDA_OP_TIMING") != nullptr;
+    ggml_cuda_op_timer timer{ctx, dst, 0, false};
+    if (op_timing) {
+        cudaStreamSynchronize(ctx.stream());
+        timer.t0 = ggml_time_us();
+        timer.enabled = true;
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -3023,6 +3047,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
             }
+            break;
+        case GGML_OP_MUL_MAT_ID_TB:
+            ggml_cuda_op_mul_mat_id_tb(ctx, dst);
             break;
         default:
             return false;
@@ -5175,6 +5202,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
+        case GGML_OP_MUL_MAT_ID_TB:
+            return ggml_cuda_mul_mat_id_tb_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;

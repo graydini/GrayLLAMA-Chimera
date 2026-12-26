@@ -2521,7 +2521,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         return sum;
     }
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
+    const auto tb = model.tb_exps.find(w);
+    ggml_tensor * res = tb != model.tb_exps.end() ?
+        ggml_mul_mat_id_tb(ctx0, w, tb->second.index, tb->second.scale, tb->second.codebook, tb->second.rot_sign, tb->second.rot_q, cur, ids) :
+        slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
@@ -2532,7 +2535,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     }
 
     // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res, w);
+    if (tb == model.tb_exps.end()) {
+        prec_policy.apply(res, w);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -3138,10 +3143,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
+    bool weights_applied = false;
+
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
+        ggml_tensor * gate_up_in = nullptr;
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
@@ -3152,6 +3160,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
                 cb(gate_up, "ffn_moe_gate_up_biased", il);
             }
+
+            gate_up_in = gate_up;
 
             const int64_t n_ff = gate_up->ne[0] / 2;
             cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
@@ -3220,6 +3230,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     GGML_ASSERT(has_gate);
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
+
+                    if (gate_up_in && lb > 0.0f && !weight_before_ffn && !post_exp_norm && !down_exps_b && cache.slots == nullptr) {
+                        // one op, which applies the expert weights too: the down projection is linear
+                        ggml_tensor * args[] = { gate_up_in, weights };
+                        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, gate_up_in->ne[0]/2, gate_up_in->ne[1], gate_up_in->ne[2], 1,
+                            args, 2, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_inkling2_situ"));
+                        memcpy(&cur->op_params[GGML_INTERNAL_OP_PARAMS],     &beta, sizeof(beta));
+                        memcpy(&cur->op_params[GGML_INTERNAL_OP_PARAMS + 1], &lb,   sizeof(lb));
+                        cb(cur, "ffn_moe_situ", il);
+                        weights_applied = true;
+                        break;
+                    }
 
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
@@ -3326,7 +3348,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
-    if (!weight_before_ffn) {
+    if (!weight_before_ffn && !weights_applied) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }

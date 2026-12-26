@@ -874,6 +874,15 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+// what goes with the data of trellis-coded experts (ggml_mul_mat_id_tb).
+struct llama_tb_exps {
+    ggml_tensor * index    = nullptr;
+    ggml_tensor * scale    = nullptr;
+    ggml_tensor * codebook = nullptr;
+    ggml_tensor * rot_sign = nullptr;
+    ggml_tensor * rot_q    = nullptr;
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -891,6 +900,9 @@ struct llama_model {
     // SINQ scale2 belongs to the base weight, not to any LoRA delta.
     std::unordered_map<const ggml_tensor *, ggml_tensor *> sinq_scales;
     llama_tier_stacks tiers;
+
+    // keyed by the data tensor, which takes the place of the weight in the layer
+    std::unordered_map<const ggml_tensor *, llama_tb_exps> tb_exps;
 
     llama_weight_scales w_scales;
 

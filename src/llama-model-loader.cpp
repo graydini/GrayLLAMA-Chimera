@@ -1073,7 +1073,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     }
 
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead()*8,
+        /*.mem_size   =*/ ggml_tensor_overhead()*10,
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
@@ -1149,6 +1149,49 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                     0, 0, 0, 0
                 );
 
+            } break;
+        case GGML_OP_MUL_MAT_ID_TB:
+            {
+                const bool is_i32 = w->type == GGML_TYPE_I32;
+                const bool is_vec = ggml_is_vector(w);
+                const bool is_q   = !is_i32 && w->ne[0] == w->ne[1];
+                const int64_t n_as   = is_vec || is_q ? 1 : w->ne[1];
+                const int64_t n_cols = !is_i32 && is_vec ? w->ne[0] : 1152;
+                ggml_tensor * index    = is_i32 && !is_vec                      ? w : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n_as);
+                ggml_tensor * codebook = is_i32 && is_vec && w->ne[0] == 1024   ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1024);
+                ggml_tensor * data     = is_i32 && is_vec && w != codebook      ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 32);
+                ggml_tensor * scale    = !is_i32 && !is_vec && !is_q            ? w : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, n_as);
+                ggml_tensor * rot_sign = !is_i32 && is_vec                      ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_cols);
+                ggml_tensor * rot_q    = is_q                                   ? w : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 9, 9);
+                ggml_tensor * b        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_cols, 1, 512);
+                ggml_tensor * ids      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 512);
+                op_tensor = ggml_mul_mat_id_tb(ctx, data, index, scale, codebook, rot_sign, rot_q, b, ids);
+            } break;
+        case GGML_OP_CUSTOM:
+            {
+                // an op of inkling2 that takes a tensor like w
+                auto op_new = [&](const char * id, ggml_type type, int64_t ne0, std::vector<ggml_tensor *> args) {
+                    return ggml_custom_4d(ctx, type, ne0, 512, 1, 1, args.data(), args.size(), nullptr, GGML_N_TASKS_MAX, const_cast<char *>(id));
+                };
+                const bool is_table = w->type == GGML_TYPE_I32 && w->ne[0] == 1347;
+                if (is_table || (w->type == GGML_TYPE_I32 && w->ne[2] > 1)) {
+                    ggml_tensor * data  = is_table ? ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 16 + 128*4, 18, 2) : w;
+                    ggml_tensor * table = is_table ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1347);
+                    ggml_tensor * y     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 594, 512);
+                    op_tensor = op_new("ggml_inkling2_nf", GGML_TYPE_F32, data->ne[2]*32, { data, table, y });
+                } else if (w->type == GGML_TYPE_F32 && (w->ne[1] > 1 || w->ne[0] == 2304 || w->ne[0] == 3072)) {
+                    const bool    is_q = w->ne[1] > 1;
+                    const int64_t n_q  = is_q ? w->ne[0] : w->ne[0] == 3072 ? 3 : 9;
+                    const int64_t n    = n_q == 3 ? 3072 : 2304;
+                    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 512);
+                    ggml_tensor * sign = is_q ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n) : w;
+                    ggml_tensor * q    = is_q ? w : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_q, n_q);
+                    op_tensor = op_new("ggml_inkling2_rot", GGML_TYPE_I32, n/128 + n/4, { x, sign, q });
+                } else {
+                    ggml_tensor * pos  = w->type == GGML_TYPE_I32 ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                    ggml_tensor * part = w->type == GGML_TYPE_F32 ? w : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+                    op_tensor = op_new("ggml_inkling2_unsort", GGML_TYPE_F32, 1, { pos, part, part, part, part });
+                }
             } break;
         case GGML_OP_SSM_CONV:
             {
@@ -1440,6 +1483,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
             op = GGML_OP_MUL_MAT_ID;
+        } else if (tn.suffix != nullptr && strncmp(tn.suffix, "tb_", 3) == 0) {
+            // trellis-coded experts
+            op = GGML_OP_MUL_MAT_ID_TB;
+        } else if (tn.suffix != nullptr && strncmp(tn.suffix, "nf_", 3) == 0) {
+            // matrices of 3 to 5-bit codes, see ggml_inkling2_nf
+            op = GGML_OP_CUSTOM;
         } else {
             op = info.op;
         }

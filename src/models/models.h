@@ -2728,6 +2728,28 @@ struct llama_model_inkling2 : public llama_model_base {
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
+    // what goes with a matrix of 3 to 5-bit codes, see ggml_inkling2_nf
+    struct nf_mat {
+        ggml_tensor * rot_sign = nullptr;
+        ggml_tensor * rot_q    = nullptr;
+        ggml_tensor * corr_a   = nullptr; // low-rank correction
+        ggml_tensor * corr_b   = nullptr;
+    };
+
+    ggml_tensor * nf_table = nullptr;
+    std::unordered_map<const ggml_tensor *, nf_mat> nf_mats; // by the tensor with the codes, which is the weight in the layer
+
+    // output table with 4-bit, 3-bit, trellis-coded and full-precision rows; the 4-bit part is the output tensor
+    struct {
+        ggml_tensor * q3            = nullptr;
+        ggml_tensor * tail          = nullptr;
+        ggml_tensor * tail_index    = nullptr;
+        ggml_tensor * tail_scale    = nullptr;
+        ggml_tensor * tail_codebook = nullptr;
+        ggml_tensor * rest          = nullptr;
+        ggml_tensor * pos           = nullptr;
+    } nf_output;
+
     struct loop_layer {
         ggml_tensor * msg_query = nullptr;
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
@@ -2737,8 +2759,10 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, ggml_tensor * norm = nullptr);
+        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * factor = nullptr);
+        ggml_tensor * mm(ggml_tensor * w, ggml_tensor * x); // for the weights that can be in nf_mats
+        ggml_tensor * build_nf_output(ggml_tensor * cur);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
                 ggml_tensor * weight,
@@ -2746,8 +2770,9 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * state,
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
-                int64_t offset);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+                int64_t offset,
+                ggml_tensor * residual = nullptr);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, ggml_tensor * norm, int il);
 
     protected:
         // the helpers alone, a derived graph builds its own body
@@ -2767,11 +2792,8 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
 
-        // the normalized state stacks of mix(), keyed by their tensors
-        ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
-        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
-
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+        std::map<std::pair<ggml_tensor *, ggml_tensor *>, ggml_tensor *> rotated; // by vectors and signs
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

@@ -423,6 +423,7 @@ extern "C" {
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
+        GGML_OP_MUL_MAT_ID_TB,
         GGML_OP_OUT_PROD,
 
         GGML_OP_SCALE,
@@ -2581,6 +2582,33 @@ extern "C" {
             struct ggml_tensor  * grad_o,
             struct ggml_tensor  * stats,
             enum ggml_flash_attn_ext_back_target target);
+
+    // indirect matrix multiplication with trellis-coded matrices (tail-biting, 4 weights per step, 1 to 2 bits per weight)
+    // A tile holds 576 consecutive weights of a row, a circular bit string of 144 steps of `rate` bits (4 to 8). It is stored
+    // most significant bit first in 32-bit words; an odd rate has the last 16 bits of the tile repeated in front.
+    // The words of 32 rows are interleaved: word k of tile t of row r is at ((r/32*n_tiles + t)*words_per_tile + k)*32 + r%32.
+    // The 16 bits ending at a step are its state. With m = hash16_xm2(state): the 4 weights are the int8 values of
+    // codebook[m & 1023], rotated left by m >> 14, and negated where bits 10 to 13 of m are set.
+    // The matrices are stored rotated: a stored row is multiplied with (Q x H) (sign * b), where Q is a small dense matrix and
+    // H the normalized Hadamard matrix of order n_cols/n_q, a power of 2.
+    // data:     I32 [n_words]
+    // index:    I32 [2, n_as]       first word and rate of each matrix
+    // scale:    F32 [n_rows, n_as]
+    // codebook: I32 [1024]          4 int8 values each, -127 to 127
+    // rot_sign: F32 [n_cols]
+    // rot_q:    F32 [n_q, n_q]
+    // b:        F32 [n_cols, n_used or 1, n_tokens], ids: I32 [n_used, n_tokens]
+    // result:   F32 [n_rows, n_used, n_tokens]
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_tb(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * data,
+            struct ggml_tensor  * index,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * codebook,
+            struct ggml_tensor  * rot_sign,
+            struct ggml_tensor  * rot_q,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,

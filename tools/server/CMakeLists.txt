@@ -21,6 +21,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    server-live-weights.cpp
+    server-live-weights.h
     server-loop-guard.cpp
     server-loop-guard.h
     server-realtime.cpp

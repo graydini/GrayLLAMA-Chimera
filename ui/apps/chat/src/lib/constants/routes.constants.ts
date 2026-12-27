@@ -24,6 +24,8 @@ export const ROUTES = {
 	SEARCH: '/search',
 	/** Settings - a page on a phone, a dialog elsewhere. */
 	SETTINGS: '/settings',
+	/** Live weight editing of the running model. */
+	LIVE_WEIGHTS: '/live-weights',
 	/** Root — start of the app. */
 	START: '/(chat)'
 } as const satisfies Record<string, RouteId>;

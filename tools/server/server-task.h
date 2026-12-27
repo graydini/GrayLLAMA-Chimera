@@ -92,6 +92,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_DECENSOR,
     SERVER_TASK_TYPE_SET_BEHAVIOR,
     SERVER_TASK_TYPE_GET_STEERING,
+    SERVER_TASK_TYPE_LIVE_WEIGHTS,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -327,6 +328,9 @@ struct server_task {
     std::vector<std::string> behavior_kinds;
     float                    behavior_strength = 0.0f; // <= 0 keeps the current strength
     std::map<std::string, float> behavior_strengths;   // per-kind strength override in [0, 2]
+
+    // used by SERVER_TASK_TYPE_LIVE_WEIGHTS
+    json lw_request;
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -829,6 +833,11 @@ struct server_task_result_get_steering : server_task_result {
             } },
         };
     }
+};
+
+struct server_task_result_live_weights : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };
 
 // used exclusively by router mode

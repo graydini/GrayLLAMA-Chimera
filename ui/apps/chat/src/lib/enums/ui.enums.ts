@@ -15,7 +15,8 @@ export enum SidebarAction {
 	MANAGE_MODELS = 'manage-models',
 	NEW_CHAT = 'new-chat',
 	SEARCH = 'search',
-	SETTINGS = 'settings'
+	SETTINGS = 'settings',
+	LIVE_WEIGHTS = 'live-weights'
 }
 
 /** Kind of a sidebar conversation section, which can be dragged into another order. */

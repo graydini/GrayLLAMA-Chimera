@@ -8,6 +8,7 @@ import {
 import { ROUTES } from './routes.constants';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
+import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
 import SquarePen from '@lucide/svelte/icons/square-pen';
 import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
@@ -186,6 +187,12 @@ export const SIDEBAR_FOOTER_ITEMS: DesktopIconStripItem[] = [
 		icon: MODEL_ICON,
 		keys: SHORTCUT_MODELS,
 		tooltip: 'Models'
+	},
+	{
+		action: SidebarAction.LIVE_WEIGHTS,
+		activeRouteId: ROUTES.LIVE_WEIGHTS,
+		icon: SlidersHorizontal,
+		tooltip: 'Live Weights'
 	},
 	{
 		action: SidebarAction.SETTINGS,

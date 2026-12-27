@@ -536,6 +536,10 @@
 				openDialog(() => uiStore.openModelsManager());
 
 				break;
+			case SidebarAction.LIVE_WEIGHTS:
+				navigateBehind(() => goto(resolve(ROUTES.LIVE_WEIGHTS)));
+
+				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
 				// the sheet rises over the sidebar, which stays open behind it

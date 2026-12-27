@@ -10,6 +10,7 @@
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-loop-guard.h"
+#include "server-live-weights.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
@@ -1413,6 +1414,8 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    server_live_weights live_weights;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1597,6 +1600,7 @@ private:
     }
 
     void destroy() {
+        live_weights.reset_state();
         prompt_cache.reset();
         spec.reset();
         spec_init.reset();
@@ -4545,6 +4549,48 @@ private:
                     res->strength = behavior_strength;
                     res->strengths = behavior_strengths;
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_LIVE_WEIGHTS:
+                {
+                    std::string lw_action;
+                    if (task.lw_request.is_object() && task.lw_request.contains("action") && task.lw_request.at("action").is_string()) {
+                        lw_action = task.lw_request.at("action").get<std::string>();
+                    }
+                    const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo";
+                    bool any_busy = false;
+                    if (lw_mutates) {
+                        for (auto & slot : slots) {
+                            if (slot.is_processing()) {
+                                any_busy = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (lw_mutates && any_busy) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    try {
+                        json out = live_weights.handle(task.lw_request, model_tgt, params_base.model.path);
+                        if (json_value(out, "changed", false)) {
+                            // activations/KV entries computed with the old weights are stale
+                            if (llama_get_memory(ctx_tgt) != nullptr) {
+                                llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                            }
+                            for (auto & slot : slots) {
+                                slot.prompt_clear();
+                            }
+                            if (prompt_cache) {
+                                prompt_cache->states.clear();
+                            }
+                        }
+                        auto res = std::make_unique<server_task_result_live_weights>();
+                        res->id   = task.id;
+                        res->data = std::move(out);
+                        queue_results.send(std::move(res));
+                    } catch (const std::exception & e) {
+                        send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                    }
                 } break;
             case SERVER_TASK_TYPE_GET_STEERING:
                 {
@@ -8525,6 +8571,90 @@ void server_routes::init_routes() {
         res->ok(out);
         return res;
     };
+
+    this->get_lw_state = [this](const server_http_req & req) {
+        return handle_live_weights(req, json{{"action", "state"}});
+    };
+
+    this->get_lw_tensors = [this](const server_http_req & req) {
+        return handle_live_weights(req, json{{"action", "tensors"}});
+    };
+
+    auto parse_lw_body = [this](const server_http_req & req, const char * action, std::unique_ptr<server_res_generator> & res) -> json {
+        json body;
+        try {
+            body = req.body.empty() ? json::object() : json::parse(req.body);
+        } catch (...) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return json();
+        }
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return json();
+        }
+        body["action"] = action;
+        return body;
+    };
+
+    this->post_lw_read = [this, parse_lw_body](const server_http_req & req) mutable {
+        auto res = create_response();
+        json body = parse_lw_body(req, "read", res);
+        if (body.is_null()) {
+            return res;
+        }
+        return handle_live_weights(req, body);
+    };
+
+    this->post_lw_op = [this, parse_lw_body](const server_http_req & req) mutable {
+        auto res = create_response();
+        json body = parse_lw_body(req, "op", res);
+        if (body.is_null()) {
+            return res;
+        }
+        return handle_live_weights(req, body);
+    };
+
+    this->post_lw_restore = [this, parse_lw_body](const server_http_req & req) mutable {
+        auto res = create_response();
+        json body = parse_lw_body(req, "restore", res);
+        if (body.is_null()) {
+            return res;
+        }
+        return handle_live_weights(req, body);
+    };
+
+    this->post_lw_undo = [this, parse_lw_body](const server_http_req & req) mutable {
+        auto res = create_response();
+        json body = parse_lw_body(req, "undo", res);
+        if (body.is_null()) {
+            return res;
+        }
+        return handle_live_weights(req, body);
+    };
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_live_weights(const server_http_req & req, const json & request) {
+    auto res = create_response();
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_LIVE_WEIGHTS);
+        task.id         = rd.get_new_id();
+        task.lw_request = request;
+        rd.post_task(std::move(task));
+    }
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+    auto * lw = dynamic_cast<server_task_result_live_weights *>(result.get());
+    GGML_ASSERT(lw != nullptr);
+    res->ok(lw->to_json());
+    return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {

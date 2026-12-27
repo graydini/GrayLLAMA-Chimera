@@ -20618,8 +20618,25 @@ static size_t ggml_backend_vk_kvarn_workspace_split_k_size(
         ggml_vk_get_device(ctx->device), op);
 }
 
+static void * ggml_backend_vk_tensor_mapped_ptr(const ggml_tensor * tensor, size_t * offset) {
+    if (!tensor || !tensor->buffer || !tensor->buffer->context) {
+        return nullptr;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) tensor->buffer->context;
+    if (!buf_ctx->dev_buffer || !buf_ctx->dev_buffer->ptr) {
+        return nullptr;
+    }
+    if (offset) {
+        *offset = vk_tensor_offset(tensor) + tensor->view_offs;
+    }
+    return buf_ctx->dev_buffer->ptr;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_tensor_mapped_ptr") == 0) {
+        return (void *) ggml_backend_vk_tensor_mapped_ptr;
+    }
     if (strcmp(name, "ggml_backend_kvarn_native_ops") == 0) {
         return (void *) ggml_backend_vk_kvarn_native_ops;
     }

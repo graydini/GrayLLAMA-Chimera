@@ -239,6 +239,13 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/decensor",                 ex_wrapper(routes.post_decensor));
     ctx_http.get ("/behavior",                 ex_wrapper(routes.get_behavior));
     ctx_http.post("/behavior",                 ex_wrapper(routes.post_behavior));
+    // live weight editing of the running model (in-place GPU memory)
+    ctx_http.get ("/live-weights/state",      ex_wrapper(routes.get_lw_state));
+    ctx_http.get ("/live-weights/tensors",    ex_wrapper(routes.get_lw_tensors));
+    ctx_http.post("/live-weights/read",       ex_wrapper(routes.post_lw_read));
+    ctx_http.post("/live-weights/op",         ex_wrapper(routes.post_lw_op));
+    ctx_http.post("/live-weights/restore",    ex_wrapper(routes.post_lw_restore));
+    ctx_http.post("/live-weights/undo",       ex_wrapper(routes.post_lw_undo));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -579,6 +586,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_decensor               = models_routes->proxy_post;
     routes.get_behavior                = models_routes->proxy_get;
     routes.post_behavior               = models_routes->proxy_post;
+    routes.get_lw_state                = models_routes->proxy_get;
+    routes.get_lw_tensors              = models_routes->proxy_get;
+    routes.post_lw_read                = models_routes->proxy_post;
+    routes.post_lw_op                  = models_routes->proxy_post;
+    routes.post_lw_restore             = models_routes->proxy_post;
+    routes.post_lw_undo                = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
     routes.post_load                   = models_routes->proxy_post;

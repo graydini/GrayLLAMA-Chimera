@@ -594,14 +594,33 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
-        if (cparams.lw_debug_layer == il + 1) {
-            // layer-stop debugger: real final head projection of the hidden state before layer il+1
-            hc_mix dbg_mix = build_hc_mix(res_hc,
-                    model.hc_head_norm, model.hc_head_down, model.hc_head_up,
-                    nullptr, nullptr, -1);
-            ggml_tensor * dbg_logits = build_head(dbg_mix.cur);
-            cb(dbg_logits, "lw_dbg_logits", il + 1);
-            ggml_build_forward_expand(gf, dbg_logits);
+        if (cparams.lw_debug_layer > 0 && il >= cparams.lw_debug_layer - 1 && res_hc->ne[2] > 0) {
+            // layer-stop debugger: real final head projection of the last output token at every layer from the
+            // armed stop layer onward. Branch 0 is the stop branch; branches 1 and 2 re-run the same real head
+            // from the same hidden tensor after an edit of the held hidden.
+            ggml_tensor * dbg_prev_logits = nullptr;
+            for (int dbg_branch = 0; dbg_branch < 3; ++dbg_branch) {
+                ggml_tensor * dbg_last = ggml_view_3d(ctx0, res_hc,
+                        n_embd, hc, 1,
+                        res_hc->nb[1], res_hc->nb[2],
+                        (size_t) (res_hc->ne[2] - 1) * res_hc->nb[2]);
+                if (dbg_prev_logits != nullptr) {
+                    ggml_tensor * dbg_zero = ggml_view_1d(ctx0, dbg_prev_logits, 1, 0);
+                    dbg_zero = ggml_scale(ctx0, dbg_zero, 0.0f);
+                    dbg_zero = ggml_repeat(ctx0, dbg_zero, dbg_last);
+                    dbg_last = ggml_add(ctx0, dbg_last, dbg_zero);
+                }
+                hc_mix dbg_mix = build_hc_mix(dbg_last,
+                        model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                        nullptr, nullptr, -1);
+                ggml_tensor * dbg_logits = build_head(dbg_mix.cur);
+                const std::string dbg_name = dbg_branch == 0
+                    ? "lw_dbg_logits-" + std::to_string(il + 1)
+                    : "lw_dbg_logits_r" + std::to_string(dbg_branch) + "-" + std::to_string(il + 1);
+                cb(dbg_logits, dbg_name.c_str(), il + 1);
+                ggml_build_forward_expand(gf, dbg_logits);
+                dbg_prev_logits = dbg_logits;
+            }
         }
     }
 

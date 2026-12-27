@@ -1360,7 +1360,13 @@
             dbgState = await api("/live-weights/debug/state");
             await lwAction("debug_disarm");
             dbgState = await api("/live-weights/debug/state");
-            dbgStatus = dbgState.auto_released ? "The held pass was released by the fixed time limit." : "Stopped run finished; debug callback disarmed.";
+            if (dbgState.auto_released && dbgState.release_reason === "timeout") {
+                dbgStatus = "Held pass released automatically after the fixed 30 second limit. Release reason: timeout.";
+            } else if (dbgState.release_reason) {
+                dbgStatus = "Held pass released. Release reason: " + dbgState.release_reason + ".";
+            } else {
+                dbgStatus = "Stopped run finished; debug callback disarmed.";
+            }
         } catch (e: any) {
             dbgStatus = "Stopped run failed: " + e.message;
             dbgStopPoll();
@@ -2413,20 +2419,24 @@
 					&middot; token index {dbgState.token_index} of {dbgState.n_tokens} token(s)
 					&middot; edits {dbgState.edit_count}
 					{#if dbgState.held}&middot; auto-release in {((dbgState.remaining_ms ?? 0) / 1000).toFixed(1)} s{/if}
-					{#if dbgState.release_reason}&middot; release: {dbgState.release_reason}{/if}
+					{#if dbgState.release_reason}&middot; release: {dbgState.release_reason}{#if dbgState.auto_released} (auto-released by the fixed limit){/if}{/if}
 				</div>
 				{#if dbgState.hidden && dbgState.hidden.dim}
 					<div class="lw-dims" data-debug-hidden>
 						<b>Hidden vector at held point:</b> dim {dbgState.hidden.dim} (hc streams {dbgState.hidden.hc})
-						&middot; min {dbgState.hidden.min}
-						&middot; max {dbgState.hidden.max}
-						&middot; mean {dbgState.hidden.mean}
-						&middot; first values [{dbgState.hidden.first?.join(", ")}]
+						{#if dbgState.hidden.token_index >= 0 && dbgState.hidden.first}
+							&middot; min {dbgState.hidden.min}
+							&middot; max {dbgState.hidden.max}
+							&middot; mean {dbgState.hidden.mean}
+							&middot; first values [{dbgState.hidden.first?.join(", ")}]
+						{:else}
+							&middot; no output-token hidden vector in this pass (cropped output rows: 0)
+						{/if}
 					</div>
 				{/if}
-				{#if dbgState.top_tokens && dbgState.top_tokens.length}
-					<div data-debug-top>
-						<b>Top tokens the model would pick if it stopped here</b>{#if !dbgState.top_tokens_current} <span class="lw-muted">(from the stop before the later step or edit)</span>{/if}
+				<div data-debug-top>
+					<b>Top tokens the model would pick if it stopped here (read again at this held point)</b>
+					{#if dbgState.top_tokens && dbgState.top_tokens.length}
 						<table class="lw-table">
 							<thead><tr><th>#</th><th>Token id</th><th>Piece</th><th>Logit</th></tr></thead>
 							<tbody>
@@ -2435,12 +2445,14 @@
 								{/each}
 							</tbody>
 						</table>
-					</div>
-				{/if}
+					{:else}
+						<span class="lw-muted" data-debug-top-empty>{dbgState.top_tokens_note || "No top tokens at this stop."}</span>
+					{/if}
+				</div>
 				<div class="lw-form-row">
 					<label>Hidden index <input type="number" min="0" bind:value={dbgEditIndex} data-debug-edit-index /></label>
 					<label>New value <input type="number" step="any" bind:value={dbgEditValue} data-debug-edit-value /></label>
-					<button onclick={() => dbgControl('edit')} disabled={!dbgState.held} data-debug-edit>Edit one hidden value</button>
+					<button onclick={() => dbgControl('edit')} disabled={!dbgState.held || dbgState.n_tokens <= 0 || !(dbgState.hidden && dbgState.hidden.first)} data-debug-edit>Edit one hidden value</button>
 					<button onclick={() => dbgControl('step')} disabled={!dbgState.held} data-debug-step>Step +1 layer</button>
 					<button onclick={() => dbgControl('skip')} disabled={!dbgState.held} data-debug-skip>Skip layer and finish</button>
 					<button class="primary" onclick={() => dbgControl('continue')} disabled={!dbgState.held} data-debug-continue>Continue to end</button>

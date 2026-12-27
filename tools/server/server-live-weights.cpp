@@ -2934,6 +2934,9 @@ struct server_live_weights::impl {
     bool debug_auto_released = false;
     bool debug_top_tokens_current = false;
     bool debug_edit_pending = false;
+    bool debug_edit_refreshing = false;
+    int debug_held_branch = 0;
+    int debug_wait_branch = 0;
     int debug_edit_count = 0;
     int debug_token_index = -1;
     int debug_n_tokens = 0;
@@ -2949,6 +2952,7 @@ struct server_live_weights::impl {
     std::vector<float> debug_hidden_vec;
     json debug_hidden_stats = json::object();
     json debug_top_tokens = json::array();
+    std::string debug_top_tokens_note;
 
     static int64_t debug_now_ms() {
         using namespace std::chrono;
@@ -2960,10 +2964,11 @@ struct server_live_weights::impl {
         debug_target_layer = 0; debug_stop_layer = 0; debug_hold_l_last = -1; debug_skip_layer = -1;
         debug_skip_done = false; debug_armed = false; debug_active = false; debug_initial_hit = false;
         debug_held = false; debug_finished = false; debug_auto_released = false; debug_top_tokens_current = false;
-        debug_edit_count = 0; debug_edit_pending = false; debug_token_index = -1; debug_n_tokens = 0; debug_hc = 1; debug_hidden_type = 0;
+        debug_edit_count = 0; debug_edit_pending = false; debug_edit_refreshing = false; debug_held_branch = 0; debug_wait_branch = 0;
+        debug_token_index = -1; debug_n_tokens = 0; debug_hc = 1; debug_hidden_type = 0;
         debug_timeout_ms = 30000; debug_deadline_ms = 0; debug_release_reason.clear(); debug_pending_action.clear();
         debug_hidden_t = nullptr; debug_hidden_raw.clear(); debug_hidden_vec.clear();
-        debug_hidden_stats = json::object(); debug_top_tokens = json::array();
+        debug_hidden_stats = json::object(); debug_top_tokens = json::array(); debug_top_tokens_note.clear();
     }
 
     void debug_reset() {
@@ -2979,7 +2984,8 @@ struct server_live_weights::impl {
             {"release_reason", debug_release_reason}, {"target_layer", debug_target_layer},
             {"layer", debug_stop_layer}, {"completed_layer", debug_stop_layer - 1},
             {"token_index", debug_token_index}, {"n_tokens", debug_n_tokens},
-            {"edit_count", debug_edit_count}, {"top_tokens_current", debug_top_tokens_current},
+            {"edit_count", debug_edit_count}, {"held_branch", debug_held_branch}, {"wait_branch", debug_wait_branch}, {"top_tokens_current", debug_top_tokens_current},
+            {"top_tokens_note", debug_top_tokens_note},
             {"hidden", debug_hidden_stats}, {"top_tokens", debug_top_tokens},
         };
         int64_t remaining = 0;
@@ -3032,20 +3038,35 @@ struct server_live_weights::impl {
         };
     }
 
+    void debug_clear_top_locked(const std::string & note) {
+        debug_top_tokens = json::array();
+        debug_top_tokens_current = false;
+        debug_top_tokens_note = note;
+    }
+
     void debug_capture_hidden_locked(ggml_tensor * t) {
         if (!t) throw std::runtime_error("debug: held hidden tensor is null");
         debug_hidden_t = t;
         debug_n_embd = (int) t->ne[0];
         debug_hidden_type = (int) t->type;
-        const bool is3d = (t->ne[2] >= 1 && t->ne[1] > 1 && t->ne[1] <= 16);
-        debug_hc = is3d ? (int) t->ne[1] : 1;
+        const bool is3d = (t->ne[2] == 0) ? true : (t->ne[2] >= 1 && t->ne[1] > 1 && t->ne[1] <= 16);
+        debug_hc = is3d ? (int) std::max<int64_t>(1, t->ne[1]) : 1;
         const int64_t nt = is3d ? t->ne[2] : t->ne[1];
         debug_n_tokens = (int) nt;
-        debug_token_index = (int) std::max<int64_t>(0, nt - 1);
+        debug_token_index = nt > 0 ? (int) (nt - 1) : -1;
         for (int i = 0; i < 4; ++i) debug_hidden_nb[i] = t->nb[i];
         const size_t n_bytes = ggml_nbytes(t);
-        if (n_bytes == 0 || (n_bytes % sizeof(float)) != 0) {
-            throw std::runtime_error("debug: held hidden tensor has invalid size");
+        if (nt == 0 || n_bytes == 0) {
+            debug_hidden_raw.clear();
+            debug_hidden_vec.clear();
+            debug_hidden_stats = json {
+                {"dim", debug_n_embd}, {"hc", debug_hc}, {"token_index", debug_token_index},
+                {"n_tokens", debug_n_tokens},
+            };
+            return;
+        }
+        if (t->type != GGML_TYPE_F32 || (n_bytes % sizeof(float)) != 0) {
+            throw std::runtime_error("debug: held hidden tensor has invalid type or size");
         }
         debug_hidden_raw.resize(n_bytes / sizeof(float));
         ggml_backend_tensor_get(t, debug_hidden_raw.data(), 0, n_bytes);
@@ -3055,10 +3076,9 @@ struct server_live_weights::impl {
     void debug_capture_top_locked(ggml_tensor * t) {
         debug_top_tokens = json::array();
         debug_top_tokens_current = false;
-        if (!t || t->type != GGML_TYPE_F32 || !debug_vocab) return;
+        if (!t || t->type != GGML_TYPE_F32 || !debug_vocab || t->ne[0] <= 0 || t->ne[1] <= 0) return;
         const int64_t n_vocab = t->ne[0];
-        if (n_vocab <= 0) return;
-        const int64_t tok = std::min<int64_t>(debug_token_index, std::max<int64_t>(0, t->ne[1] - 1));
+        const int64_t tok = std::min<int64_t>(std::max<int64_t>(0, debug_token_index), std::max<int64_t>(0, t->ne[1] - 1));
         const size_t off = (size_t) tok * (size_t) t->nb[1];
         std::vector<float> logits((size_t) n_vocab);
         ggml_backend_tensor_get(t, logits.data(), off, (size_t) n_vocab * sizeof(float));
@@ -3085,13 +3105,16 @@ struct server_live_weights::impl {
         debug_held = true;
         debug_deadline_ms = debug_now_ms() + wait_ms;
         debug_pending_action.clear();
+        debug_cv.notify_all();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         while (debug_active && debug_pending_action.empty()) {
             if (debug_edit_pending && debug_hidden_t) {
-                ggml_backend_tensor_set(debug_hidden_t, debug_hidden_raw.data(), 0, debug_hidden_raw.size() * sizeof(float));
+                if (!debug_hidden_raw.empty()) {
+                    ggml_backend_tensor_set(debug_hidden_t, debug_hidden_raw.data(), 0, debug_hidden_raw.size() * sizeof(float));
+                }
                 debug_edit_pending = false;
-                debug_cv.notify_all();
-                continue;
+                debug_pending_action = "edit_refresh";
+                break;
             }
             if (debug_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
                 if (debug_pending_action.empty()) debug_pending_action = "timeout";
@@ -3101,66 +3124,109 @@ struct server_live_weights::impl {
         if (debug_pending_action.empty()) debug_pending_action = debug_active ? "timeout" : "continue";
         const std::string act = debug_pending_action;
         debug_pending_action.clear();
-        if (act == "timeout") {
+        debug_held = false;
+        if (act == "edit_refresh") {
+            debug_edit_refreshing = true;
+            debug_wait_branch = debug_held_branch + 1;
+            debug_clear_top_locked("recomputing top tokens for the edited hidden...");
+            debug_cv.notify_all();
+            return true;
+        } else if (act == "timeout") {
             debug_auto_released = true; debug_release_reason = "timeout";
             debug_active = false; debug_armed = false; debug_finished = true;
+            debug_clear_top_locked("pass released by the fixed time limit; top tokens are shown only while held");
         } else if (act == "continue") {
             debug_release_reason = "continue";
             debug_active = false; debug_armed = false; debug_finished = true;
+            debug_clear_top_locked("pass released; top tokens are shown only while held");
         } else if (act == "step") {
             if (debug_stop_layer < debug_n_layer) {
-                debug_hold_l_last = debug_stop_layer;
-                debug_top_tokens_current = false;
+                debug_stop_layer++;
+                debug_held_branch = 0;
+                debug_clear_top_locked("waiting for the next stop...");
             } else {
                 debug_release_reason = "end";
                 debug_active = false; debug_armed = false; debug_finished = true;
+                debug_clear_top_locked("pass released at the end of the layers; top tokens are shown only while held");
             }
         } else if (act == "skip") {
-            if (debug_stop_layer < debug_n_layer) {
-                debug_skip_layer = debug_stop_layer;
-                debug_skip_done = false;
-                debug_top_tokens_current = false;
-            } else {
-                debug_release_reason = "skip_end";
-                debug_active = false; debug_armed = false; debug_finished = true;
-            }
+            debug_release_reason = "skip_layer";
+            debug_active = false; debug_armed = false; debug_finished = true;
+            debug_skip_layer = -1;
+            debug_clear_top_locked("layer skipped and pass released; top tokens are shown only while held");
         } else {
             debug_release_reason = "abandoned";
             debug_active = false; debug_armed = false; debug_finished = true;
+            debug_clear_top_locked("pass released; top tokens are shown only while held");
         }
-        debug_held = false;
         return true;
+    }
+
+    static bool debug_parse_logits_name(const char * name, int & layer, int & branch) {
+        if (std::strncmp(name, "lw_dbg_logits-", 14) == 0) {
+            layer = std::atoi(name + 14); branch = 0; return true;
+        }
+        if (std::strncmp(name, "lw_dbg_logits_r", 15) == 0) {
+            const char c = name[15];
+            if ((c == 49 || c == 50) && name[16] == 45) {
+                layer = std::atoi(name + 17); branch = c - 48; return true;
+            }
+        }
+        return false;
     }
 
     bool debug_callback(ggml_tensor * t, bool ask) {
         const char * name = ggml_get_name(t);
         if (!name) return false;
         bool is_dbg = false;
+        int branch = 0;
         int il = -1;
-        if (std::strncmp(name, "lw_dbg_logits-", 14) == 0) {
-            is_dbg = true; il = std::atoi(name + 14);
+        if (debug_parse_logits_name(name, il, branch)) {
+            is_dbg = true;
         } else if (std::strncmp(name, "l_last-", 7) == 0) {
+            const char * p = name + 7;
+            if (*p < 48 || *p > 57) return false;
+            while (*p >= 48 && *p <= 57) ++p;
+            if (*p != 0) return false;
             il = std::atoi(name + 7);
         } else {
             return false;
         }
         std::unique_lock<std::mutex> lock(debug_mutex);
         if (!debug_active || !debug_armed) return false;
-        if (ask) {
-            if (is_dbg) return !debug_initial_hit && il == debug_target_layer;
-            if (!debug_initial_hit && il == debug_target_layer - 1) {
-                debug_hidden_t = t;
-                return false;
-            }
-            if (debug_hold_l_last >= 0 && il == debug_hold_l_last) return true;
-            if (debug_skip_layer >= 0 && !debug_skip_done && il == debug_skip_layer) return true;
-            return false;
-        }
         if (is_dbg) {
-            if (debug_initial_hit || il != debug_target_layer) return true;
+            if (ask) {
+                if (debug_edit_refreshing) return branch == debug_wait_branch && il == debug_stop_layer;
+                return branch == 0 && il == debug_stop_layer;
+            }
+            if (debug_edit_refreshing) {
+                if (branch != debug_wait_branch || il != debug_stop_layer) return true;
+                try {
+                    if (debug_hidden_t && debug_token_index >= 0) {
+                        size_t voff = (size_t) debug_token_index * (size_t) debug_hidden_nb[2];
+                        float vv = 0.0f;
+                        ggml_backend_tensor_get(debug_hidden_t, &vv, voff, sizeof(vv));
+                    }
+                    debug_capture_top_locked(t);
+                } catch (const std::exception & e) {
+                    debug_release_reason = std::string("error:") + e.what();
+                    debug_active = false; debug_armed = false; debug_finished = true;
+                    debug_edit_refreshing = false; debug_wait_branch = 0;
+                    debug_clear_top_locked("edit refresh failed");
+                    debug_cv.notify_all();
+                    return true;
+                }
+                debug_top_tokens_note.clear();
+                debug_edit_refreshing = false;
+                debug_wait_branch = 0;
+                debug_held_branch = branch;
+                return debug_hold_and_handle_locked(lock);
+            }
+            if (branch != 0 || il != debug_stop_layer) return true;
             if (debug_hidden_t == nullptr) {
                 debug_release_reason = "error:no_hidden_tensor";
                 debug_active = false; debug_armed = false; debug_finished = true;
+                debug_clear_top_locked("no held hidden tensor");
                 return true;
             }
             try {
@@ -3169,37 +3235,30 @@ struct server_live_weights::impl {
             } catch (const std::exception & e) {
                 debug_release_reason = std::string("error:") + e.what();
                 debug_active = false; debug_armed = false; debug_finished = true;
+                debug_clear_top_locked("capture failed");
                 return true;
             }
-            debug_initial_hit = true;
-            debug_hold_l_last = -1;
-            debug_stop_layer = il;
+            debug_top_tokens_note.clear();
+            debug_held_branch = 0;
             return debug_hold_and_handle_locked(lock);
         }
-        if (debug_skip_layer >= 0 && !debug_skip_done && il == debug_skip_layer) {
-            if (!debug_hidden_raw.empty()) {
-                const size_t n_bytes = debug_hidden_raw.size() * sizeof(float);
-                if (n_bytes == ggml_nbytes(t)) {
-                    ggml_backend_tensor_set(t, debug_hidden_raw.data(), 0, n_bytes);
-                }
-            }
-            debug_skip_done = true; debug_skip_layer = -1;
-            debug_release_reason = "skip_layer";
-            debug_active = false; debug_armed = false; debug_finished = true;
-            debug_top_tokens_current = false;
-            return true;
+        if (ask) {
+            debug_hidden_t = t;
+            if (il + 1 == debug_stop_layer && t->ne[2] == 0 && !debug_edit_refreshing) return true;
+            return false;
         }
-        if (debug_hold_l_last >= 0 && il == debug_hold_l_last) {
+        if (il + 1 == debug_stop_layer && t->ne[2] == 0 && !debug_edit_refreshing) {
             try {
                 debug_capture_hidden_locked(t);
+                debug_capture_top_locked(nullptr);
             } catch (const std::exception & e) {
                 debug_release_reason = std::string("error:") + e.what();
                 debug_active = false; debug_armed = false; debug_finished = true;
+                debug_clear_top_locked("capture failed");
                 return true;
             }
-            debug_hold_l_last = -1;
-            debug_stop_layer = il + 1;
-            debug_top_tokens_current = false;
+            debug_top_tokens_note = "last layer cropped to 0 output rows in this pass; there is no output-token hidden vector to hold or score";
+            debug_held_branch = 0;
             return debug_hold_and_handle_locked(lock);
         }
         return true;
@@ -3268,6 +3327,12 @@ struct server_live_weights::impl {
         if (!debug_held || !debug_active || !debug_hidden_t) {
             throw std::runtime_error("debug: no held pass to edit");
         }
+        if (debug_n_tokens <= 0 || debug_token_index < 0 || debug_hidden_raw.empty()) {
+            throw std::runtime_error("debug: this held point has no output-token hidden vector to edit");
+        }
+        if (debug_held_branch + 1 >= 3) {
+            throw std::runtime_error("debug: no fresh head branch left at this stop; step to the next layer before editing again");
+        }
         if (!std::isfinite(value)) throw std::runtime_error("debug: value must be finite");
         if (index < 0 || index >= debug_n_embd) {
             throw std::runtime_error("debug: index out of range for dim " + std::to_string(debug_n_embd));
@@ -3289,13 +3354,19 @@ struct server_live_weights::impl {
             debug_hidden_raw[idx] = (float) ((double) debug_hidden_raw[idx] + delta);
         }
         debug_edit_count++;
-        debug_top_tokens_current = false;
         debug_compute_hidden_stats_locked();
         debug_edit_pending = true;
+        debug_top_tokens = json::array();
+        debug_top_tokens_current = false;
+        debug_top_tokens_note = "recomputing top tokens for the edited hidden...";
         debug_cv.notify_all();
-        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        debug_cv.wait_until(lock, wait_deadline, [&]() { return !debug_edit_pending; });
-        if (debug_edit_pending) throw std::runtime_error("debug: timed out applying the edit to the held tensor");
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        debug_cv.wait_until(lock, wait_deadline, [&]() {
+            return !debug_edit_pending && !debug_edit_refreshing && debug_held;
+        });
+        if (debug_edit_pending || debug_edit_refreshing || !debug_held) {
+            throw std::runtime_error("debug: timed out refreshing top tokens for the edited hidden");
+        }
         return debug_snapshot_locked();
     }
 
@@ -3308,7 +3379,12 @@ struct server_live_weights::impl {
             throw std::runtime_error("debug: another action is already pending");
         }
         debug_pending_action = action;
+        debug_held = false;
+        debug_clear_top_locked(action == "step" ? "waiting for the next stop..." :
+            action == "skip" ? "skipping the next layer; pass releasing..." :
+            "pass releasing; top tokens are shown only while held");
         debug_cv.notify_all();
+
         return debug_snapshot_locked();
     }
 

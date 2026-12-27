@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { serverUrl } from '#lib/utils/server-config.ts';
 
 	type LwTensor = {
@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -190,6 +190,21 @@
     let dbgEditIndex = $state(0);
     let dbgEditValue = $state(50);
     let dbgPoll = null as any;
+
+    // layer residency
+    let resState = $state<any>(null);
+    let resWant = $state<boolean[]>([]);
+    let resBusy = $state(false);
+    let resStatus = $state('');
+    let resError = $state('');
+    let resLastChange = $state<any>(null);
+    let resBeforeVram = $state<number | null>(null);
+    let resAfterVram = $state<number | null>(null);
+    let resQuestion = $state('What is the capital of France? Answer with one word.');
+    let resCompareBusy = $state(false);
+    let resCompareStatus = $state('');
+    let resCompare = $state<any>(null);
+    let resPoll = null as any;
 
 	let filteredTensors = $derived.by(() => {
 		const needle = filter.trim().toLowerCase();
@@ -399,7 +414,8 @@
 		if (Array.isArray(content)) content = content.map((p: any) => p.text ?? '').join('');
 		const firstLog = choice?.logprobs?.content?.[0];
 		const topId = firstLog?.top_logprobs?.[0]?.id ?? firstLog?.id ?? null;
-		return { content: String(content).trim(), topId, raw: data };
+		const tokenIds = (choice?.logprobs?.content ?? []).map((x: any) => x?.id).filter((x: any) => typeof x === 'number');
+		return { content: String(content).trim(), topId, tokenIds, raw: data };
 	}
 
 	async function runTargetedEdit() {
@@ -569,6 +585,126 @@
 		return api('/live-weights/action', { action, ...body });
 	}
 
+	function resStopPoll() {
+		if (resPoll) { clearInterval(resPoll); resPoll = null; }
+	}
+	function resStartPoll() {
+		resStopPoll();
+		resPoll = setInterval(async () => {
+			if (resBusy || resCompareBusy || tab !== 'residency') return;
+			try {
+				const st = await lwAction('residency');
+				resState = st;
+				if (resWant.length !== (st.layers?.length ?? 0)) resWant = (st.layers ?? []).map((l: any) => l.resident === true);
+			} catch {}
+		}, 1500);
+	}
+	async function fetchResidency(syncWant = false) {
+		const st = await lwAction('residency');
+		resState = st;
+		if (syncWant || resWant.length !== (st.layers?.length ?? 0)) {
+			resWant = (st.layers ?? []).map((l: any) => l.resident === true);
+		}
+		return st;
+	}
+	async function refreshResidency(syncWant = true) {
+		resBusy = true;
+		resError = '';
+		try {
+			const st = await fetchResidency(syncWant);
+			resStatus = `Residency state read: ${st.resident_layers}/${st.n_layer} layers resident in VRAM, ${fmtBytes(st.weights_vram_bytes)} held in VRAM (includes ${fmtBytes(st.staging_bytes)} staging), ${fmtBytes(st.weights_ram_bytes)} kept in host RAM.`;
+		} catch (e: any) {
+			resError = `Residency state failed: ${e.message}`;
+		} finally {
+			resBusy = false;
+		}
+	}
+	function resSetLayer(i: number, on: boolean) {
+		const next = [...resWant];
+		while (next.length <= i) next.push(false);
+		next[i] = on;
+		resWant = next;
+		resStatus = `Checkbox changed locally: layer ${i} ${on ? 'resident' : 'in RAM'}. Click Apply to change the live model.`;
+	}
+	function resPreset(kind: 'all' | 'first' | 'last') {
+		const n = resState?.n_layer ?? resWant.length;
+		const half = Math.floor(n / 2);
+		if (kind === 'all') resWant = Array.from({ length: n }, () => true);
+		else if (kind === 'first') resWant = Array.from({ length: n }, (_, i) => i < half);
+		else resWant = Array.from({ length: n }, (_, i) => i >= half);
+		resStatus = `Preset selected locally (${kind === 'all' ? 'all resident' : kind === 'first' ? `first ${half} resident` : `last ${n - half} resident`}). Click Apply to change the live model.`;
+	}
+	async function applyResidency() {
+		if (resWant.length !== (resState?.n_layer ?? 0)) {
+			resError = 'Resident set is not loaded yet. Refresh first.';
+			return;
+		}
+		resBusy = true;
+		resError = '';
+		try {
+			const r = await lwAction('residency_set', { resident: resWant.map((x) => x === true) });
+			resLastChange = r;
+			resBeforeVram = r.before?.weights_vram_bytes ?? null;
+			resAfterVram = r.after?.weights_vram_bytes ?? null;
+			resState = r;
+			resWant = (r.layers ?? []).map((l: any) => l.resident === true);
+			resStatus = `Applied live with no reload: resident layers ${r.before?.resident_layers} -> ${r.after?.resident_layers}; layer-weight VRAM ${fmtBytes(r.before?.weights_vram_bytes ?? 0)} -> ${fmtBytes(r.after?.weights_vram_bytes ?? 0)}; device VRAM used ${fmtBytes(r.before?.vram_used_bytes ?? 0)} -> ${fmtBytes(r.after?.vram_used_bytes ?? 0)}.`;
+		} catch (e: any) {
+			resError = `Apply failed: ${e.message}`;
+			try { await fetchResidency(true); } catch {}
+		} finally {
+			resBusy = false;
+		}
+	}
+
+	async function runResidencyCompare() {
+		const q = resQuestion.trim();
+		if (!q) { resError = 'Question is required for the answer comparison.'; return; }
+		const n = resState?.n_layer ?? resWant.length;
+		if (!n) { resError = 'Residency state is not loaded yet.'; return; }
+		const chosen = resWant.slice();
+		const chosenCount = chosen.filter(Boolean).length;
+		resCompareBusy = true;
+		resError = '';
+		resCompare = null;
+		resCompareStatus = 'Step 1/4: making all layers resident in VRAM (full-load baseline)...';
+		try {
+			await lwAction('residency_set', { resident: Array.from({ length: n }, () => true) });
+			const fullState = await fetchResidency(false);
+			resCompareStatus = 'Step 2/4: asking the question with all layers resident...';
+			const full = await askModel(q, 24, true);
+			resCompareStatus = `Step 3/4: applying the selected partial set (${chosenCount}/${n} resident) live...`;
+			const setPartial = await lwAction('residency_set', { resident: chosen });
+			const partialState = await fetchResidency(false);
+			resCompareStatus = 'Step 4/4: asking the same question with the partial resident set...';
+			const partial = await askModel(q, 24, true);
+			const sameContent = full.content === partial.content;
+			const sameIds = JSON.stringify(full.tokenIds) === JSON.stringify(partial.tokenIds);
+			const same = sameContent && sameIds && full.tokenIds.length > 0;
+			resCompare = {
+				question: q,
+				full: { content: full.content, tokenIds: full.tokenIds, residentLayers: fullState.resident_layers, nLayer: fullState.n_layer, weightsVram: fullState.weights_vram_bytes, weightsRam: fullState.weights_ram_bytes, vramUsed: fullState.vram_used_bytes },
+				partial: { content: partial.content, tokenIds: partial.tokenIds, residentLayers: partialState.resident_layers, nLayer: partialState.n_layer, weightsVram: partialState.weights_vram_bytes, weightsRam: partialState.weights_ram_bytes, vramUsed: partialState.vram_used_bytes, pullsTotal: (partialState.layers ?? []).reduce((a: number, l: any) => a + (l.pulls ?? 0), 0) },
+				sameContent,
+				sameIds,
+				same
+			};
+			resLastChange = setPartial;
+			resBeforeVram = setPartial.before?.weights_vram_bytes ?? null;
+			resAfterVram = setPartial.after?.weights_vram_bytes ?? null;
+			resWant = chosen;
+			resState = partialState;
+			resCompareStatus = same
+				? `Same answer: full load and ${partialState.resident_layers}/${n} resident layers gave identical content and identical token IDs.`
+				: `Answers differ (content same=${sameContent}, token IDs same=${sameIds}).`;
+		} catch (e: any) {
+			resCompareStatus = `Comparison failed: ${e.message}`;
+			resError = resCompareStatus;
+			try { await fetchResidency(true); } catch {}
+		} finally {
+			resCompareBusy = false;
+		}
+	}
 	async function refreshExperts() {
 		expertBusy = true;
 		try {
@@ -1305,7 +1441,7 @@
 		} catch (e: any) { ggufStatus = `Save GGUF failed: ${e.message}`; }
 		finally { ggufBusy = false; }
 	}
-	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug') {
+	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency') {
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
@@ -1314,7 +1450,9 @@
 	if (t === 'tensor_names') { void refreshTensorNames(); void refreshAll(); }
 	if (t === 'validation') void refreshValidation();
 		if (t === 'layer_debug') { void api('/live-weights/debug/state').then((d) => { dbgState = d; }).catch(() => null); }
+		if (t === 'residency') { void refreshResidency(true).then(() => resStartPoll()); } else { resStopPoll(); }
 	}
+	onDestroy(() => { resStopPoll(); });
 
     function dbgStopPoll() {
         if (dbgPoll) { clearInterval(dbgPoll); dbgPoll = null; }
@@ -1446,6 +1584,7 @@
 			<button class:active={tab === 'tensor_names'} onclick={() => selectTab('tensor_names')}>Tensor names</button>
 			<button class:active={tab === 'validation'} onclick={() => selectTab('validation')}>Validation</button>
 			<button class:active={tab === 'layer_debug'} onclick={() => selectTab('layer_debug')}>Layer stop debugger</button>
+			<button class:active={tab === 'residency'} onclick={() => selectTab('residency')} data-tab-residency>Layer residency</button>
 			<button disabled={loading} onclick={() => refreshAll()}>{loading ? 'Refreshing...' : 'Refresh'}</button>
 		</div>
 	</div>
@@ -2464,6 +2603,104 @@
 				<div class="lw-meta" data-debug-stopped-answer><b>Stopped / stepped / continued run</b><div>{dbgStopped || "(not finished yet)"}</div></div>
 			</div>
 		</div>
+	{:else if tab === 'residency'}
+		<div class="lw-panel lw-answer-panel" data-residency>
+			<h2>Layer residency</h2>
+			<p class="lw-hint">Shows where each layer's weights live right now. Resident layers stay in Vulkan VRAM. Non-resident layers stay in host RAM and are copied into the Vulkan staging buffer when that layer runs. All compute stays on Vulkan; there is no CPU inference.</p>
+			<div class="lw-status" data-res-expert-note>
+				<b>Expert use is not measured.</b>
+				{#if resState}{resState.expert_usage_note}{:else}No MoE routing counter exists in this build, so no expert-use counts are shown.{/if}
+			</div>
+			{#if resState}
+				<div class="lw-status" data-res-summary>
+					<b>Partial residency: {resState.enabled ? 'ON' : 'OFF'}</b> &middot;
+					<b><span data-res-resident-count>{resState.resident_layers}</span>/<span data-res-n-layer>{resState.n_layer}</span></b> layers resident in VRAM &middot;
+					Layer-weight VRAM held: <b data-res-total-vram>{fmtBytes(resState.weights_vram_bytes)}</b> ({resState.weights_vram_bytes} bytes, includes staging {fmtBytes(resState.staging_bytes)}) &middot;
+					Host RAM kept: <b data-res-total-ram>{fmtBytes(resState.weights_ram_bytes)}</b> ({resState.weights_ram_bytes} bytes) &middot;
+					Device {resState.device}: used {fmtBytes(resState.vram_used_bytes)} / {fmtBytes(resState.vram_total_bytes)}, free {fmtBytes(resState.vram_free_bytes)} &middot;
+					passes: {resState.pass_id}
+				</div>
+				<div class="lw-form-row">
+					<button onclick={() => resPreset('all')} disabled={resBusy || resCompareBusy} data-res-preset-all>All resident</button>
+					<button onclick={() => resPreset('first')} disabled={resBusy || resCompareBusy} data-res-preset-first>First half resident</button>
+					<button onclick={() => resPreset('last')} disabled={resBusy || resCompareBusy} data-res-preset-last>Last half resident</button>
+					<button onclick={() => refreshResidency(true)} disabled={resBusy || resCompareBusy} data-res-refresh>Refresh state</button>
+					<button class="primary" onclick={applyResidency} disabled={resBusy || resCompareBusy} data-res-apply>Apply resident set live</button>
+				</div>
+				{#if resStatus}<div class="lw-status" data-res-status>{resStatus}</div>{/if}
+				{#if resError}<div class="lw-status lw-error" data-res-error>{resError}</div>{/if}
+				{#if resLastChange}
+					<div class="lw-status" data-res-vram-change>
+						<b>VRAM held before change:</b> <span data-res-before>{fmtBytes(resBeforeVram ?? 0)}</span> ({(resBeforeVram ?? 0)} bytes, {resLastChange.before?.resident_layers} resident layers)
+						&rarr; <b>VRAM held after change:</b> <span data-res-after>{fmtBytes(resAfterVram ?? 0)}</span> ({(resAfterVram ?? 0)} bytes, {resLastChange.after?.resident_layers} resident layers).
+						Device VRAM used before {fmtBytes(resLastChange.before?.vram_used_bytes ?? 0)} &rarr; after {fmtBytes(resLastChange.after?.vram_used_bytes ?? 0)}.
+					</div>
+				{/if}
+				<h3>Per-layer weights: where they live and what they did when the model ran</h3>
+				<table class="lw-table" data-res-table>
+					<thead><tr><th>Layer</th><th>Resident</th><th>Where weights live now</th><th>Weight bytes</th><th>VRAM bytes</th><th>RAM bytes</th><th>Runs</th><th>Resident runs</th><th>Pulled runs</th><th>Pulls</th><th>Pull bytes</th><th>Pull time ms</th></tr></thead>
+					<tbody>
+						{#each resState.layers as l (l.layer)}
+							<tr data-res-layer={l.layer}>
+								<td>{l.layer}</td>
+								<td><input type="checkbox" checked={resWant[l.layer] === true} onchange={(e) => resSetLayer(l.layer, (e.currentTarget as any).checked)} disabled={resBusy || resCompareBusy} data-res-checkbox={l.layer} /></td>
+								<td><span class:res-vram={l.resident} class:res-ram={!l.resident} data-res-location={l.layer}>{l.location}</span>{#if !l.resident} <span class="lw-muted">pulled into {l.backend} staging when run</span>{/if}</td>
+								<td>{fmtBytes(l.bytes)}</td>
+								<td>{fmtBytes(l.vram_bytes)}</td>
+								<td>{fmtBytes(l.ram_bytes)}</td>
+								<td>{l.runs}</td>
+								<td>{l.resident_runs}</td>
+								<td>{l.pulled_runs}</td>
+								<td>{l.pulls}</td>
+								<td>{fmtBytes(l.pull_bytes)}</td>
+								<td>{Number(l.pull_time_ms).toFixed(2)}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				<h3>Answer comparison: partial resident set against full load</h3>
+				<p class="lw-hint">Makes all layers resident (full-load baseline), asks the question on the running model, applies the current checkbox set live, asks the same fixed-seed question again, and compares exact content and token IDs.</p>
+				<div class="lw-form-row">
+					<label class="wide">Question <input bind:value={resQuestion} data-res-question /></label>
+					<button class="primary" onclick={runResidencyCompare} disabled={resBusy || resCompareBusy} data-res-compare-run>{resCompareBusy ? 'Comparing...' : 'Compare current resident set against full load'}</button>
+				</div>
+				{#if resCompareStatus}<div class="lw-status" data-res-compare-status>{resCompareStatus}</div>{/if}
+				{#if resCompare}
+					<div class="lw-status" class:verdict-pass={resCompare.same} class:verdict-fail={!resCompare.same} data-res-compare-result data-res-same={resCompare.same}>
+						<b>Result: {resCompare.same ? 'SAME ANSWER' : 'DIFFERENT ANSWER'}</b>
+						&middot; content identical: {resCompare.sameContent ? 'yes' : 'no'}
+						&middot; token IDs identical: {resCompare.sameIds ? 'yes' : 'no'}
+						&middot; resident layers compared: full {resCompare.full.residentLayers}/{resCompare.full.nLayer} vs partial {resCompare.partial.residentLayers}/{resCompare.partial.nLayer}
+					</div>
+					<table class="lw-table" data-res-compare-table>
+						<thead><tr><th>Run</th><th>Answer content</th><th>Token IDs</th><th>Resident layers</th><th>Layer-weight VRAM</th><th>Host RAM kept</th><th>Device VRAM used</th></tr></thead>
+						<tbody>
+							<tr data-res-compare-row="full">
+								<td>Full load (all layers resident)</td>
+								<td data-res-full-answer>{JSON.stringify(resCompare.full.content)}</td>
+								<td><code data-res-full-ids>{JSON.stringify(resCompare.full.tokenIds)}</code></td>
+								<td>{resCompare.full.residentLayers}/{resCompare.full.nLayer}</td>
+								<td>{fmtBytes(resCompare.full.weightsVram)}</td>
+								<td>{fmtBytes(resCompare.full.weightsRam)}</td>
+								<td>{fmtBytes(resCompare.full.vramUsed)}</td>
+							</tr>
+							<tr data-res-compare-row="partial">
+								<td>Partial set ({resCompare.partial.residentLayers} layers resident)</td>
+								<td data-res-partial-answer>{JSON.stringify(resCompare.partial.content)}</td>
+								<td><code data-res-partial-ids>{JSON.stringify(resCompare.partial.tokenIds)}</code></td>
+								<td>{resCompare.partial.residentLayers}/{resCompare.partial.nLayer}</td>
+								<td>{fmtBytes(resCompare.partial.weightsVram)}</td>
+								<td>{fmtBytes(resCompare.partial.weightsRam)}</td>
+								<td>{fmtBytes(resCompare.partial.vramUsed)}</td>
+							</tr>
+						</tbody>
+					</table>
+					<p class="lw-hint">Question: {resCompare.question} &middot; generated token IDs are compared exactly; resident vs pulled runs and pull timings for the partial run are in the table above after the comparison finishes.</p>
+				{/if}
+			{:else}
+				<p class="lw-muted">Residency state is not loaded yet. Use Refresh state.</p>
+			{/if}
+		</div>
 	{/if}
 </div>
 
@@ -2714,6 +2951,10 @@
 		margin: 0.5rem 0 0 0;
 		line-height: 1.35;
 	}
+	.res-vram { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; background: #dcfce7; color: #166534; font-weight: 600; }
+	.res-ram { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; background: #fef3c7; color: #92400e; font-weight: 600; }
+	.lw-status.verdict-pass { background: #dcfce7; border-color: #86efac; color: #166534; }
+	.lw-status.verdict-fail { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
 	.lw-status {
 		margin-top: 0.65rem;
 		padding: 0.5rem 0.65rem;

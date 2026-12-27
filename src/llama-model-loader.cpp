@@ -1381,9 +1381,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    // one ggml context (and one backend buffer) per repeating layer for partial residency
+    const int cur_layer = tn.bid >= 0 ? tn.bid : -1;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, cur_layer };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1661,6 +1663,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         if (is_matmul_weight) {
             matmul_weight_bufts[tn.str()] = buft;
+        }
+
+        // fork: partial layer residency. Non-resident repeating layers are stored in host RAM by the loader;
+        // the residency manager repoints their tensors to a Vulkan staging buffer before any graph is built.
+        // Compute stays on the GPU device selected above.
+        if (lw_resident_layers > 0 && info.layer == LLM_TENSOR_LAYER_REPEATING &&
+                tn.bid >= lw_resident_layers && tn.bid < (int) hparams.n_layer()) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!cpu_dev) {
+                throw std::runtime_error("no CPU backend found for partial layer residency storage");
+            }
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
 
         return buft;

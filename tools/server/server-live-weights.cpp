@@ -3388,6 +3388,101 @@ struct server_live_weights::impl {
         return debug_snapshot_locked();
     }
 
+    json residency_to_json(const llama_lw_state_info & st) {
+        json layers = json::array();
+        int n_resident = 0;
+        for (const auto & li : st.layers) {
+            if (li.resident) n_resident++;
+            layers.push_back(json {
+                {"layer", li.layer},
+                {"resident", li.resident},
+                {"location", li.resident ? "VRAM" : "RAM"},
+                {"storage", li.resident ? "vulkan_vram_resident" : "host_ram_staged_to_vulkan"},
+                {"backend", st.device_name},
+                {"bytes", li.bytes},
+                {"vram_bytes", li.vram_bytes},
+                {"ram_bytes", li.ram_bytes},
+                {"runs", li.runs},
+                {"resident_runs", li.resident_runs},
+                {"pulled_runs", li.pulled_runs},
+                {"pulls", li.pulls},
+                {"pull_bytes", li.pull_bytes},
+                {"pull_time_ms", (double) li.pull_time_us / 1000.0},
+                {"last_pull_pass", li.last_pull_pass},
+            });
+        }
+        return json {
+            {"enabled", st.enabled},
+            {"partial", st.enabled},
+            {"n_layer", st.n_layer},
+            {"resident_layers", n_resident},
+            {"weights_vram_bytes", st.weights_vram_bytes},
+            {"weights_ram_bytes", st.weights_ram_bytes},
+            {"staging_bytes", st.staging_bytes},
+            {"vram_total_bytes", st.vram_total_bytes},
+            {"vram_free_bytes", st.vram_free_bytes},
+            {"vram_used_bytes", st.vram_used_bytes},
+            {"device", st.device_name},
+            {"pass_id", st.pass_id},
+            {"layers", layers},
+            {"expert_usage_measured", false},
+            {"expert_usage_note", "Expert-use counts are not measured: this build has no routing counter attached to MoE top-k expert selection, so this page shows only measured layer residency, transfers and runs."},
+            {"note", "Non-resident layer weights are kept in host RAM and copied into the Vulkan staging buffer when that layer runs. Compute is always Vulkan; no CPU inference."},
+        };
+    }
+
+    json action_residency_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        llama_lw_state_info st;
+        model->lw_get_state(st);
+        return residency_to_json(st);
+    }
+
+    json action_residency_set(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        llama_lw_state_info before;
+        model->lw_get_state(before);
+        if (!req.contains("resident") || !req.at("resident").is_array()) {
+            throw std::runtime_error("residency_set requires a boolean \"resident\" array with one entry per layer");
+        }
+        const json & arr = req.at("resident");
+        if ((int) arr.size() != before.n_layer) {
+            throw std::runtime_error("resident array length must match layer count " + std::to_string(before.n_layer));
+        }
+        std::vector<bool> want;
+        want.reserve(arr.size());
+        for (const auto & v : arr) {
+            if (!v.is_boolean()) {
+                throw std::runtime_error("resident array must contain only booleans");
+            }
+            want.push_back(v.get<bool>());
+        }
+        std::string err;
+        if (!model->lw_set_resident(want, err)) {
+            throw std::runtime_error(err);
+        }
+        llama_lw_state_info after;
+        model->lw_get_state(after);
+        json out = residency_to_json(after);
+        out["changed"] = false;
+        out["residency_changed"] = true;
+        out["before"] = {
+            {"resident_layers", residency_to_json(before)["resident_layers"]},
+            {"weights_vram_bytes", before.weights_vram_bytes},
+            {"weights_ram_bytes", before.weights_ram_bytes},
+            {"vram_used_bytes", before.vram_used_bytes},
+            {"vram_free_bytes", before.vram_free_bytes},
+        };
+        out["after"] = {
+            {"resident_layers", out["resident_layers"]},
+            {"weights_vram_bytes", after.weights_vram_bytes},
+            {"weights_ram_bytes", after.weights_ram_bytes},
+            {"vram_used_bytes", after.vram_used_bytes},
+            {"vram_free_bytes", after.vram_free_bytes},
+        };
+        return out;
+    }
+
     json handle(const json & request, llama_model * model, const std::string & model_path) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!request.is_object()) {
@@ -3396,6 +3491,12 @@ struct server_live_weights::impl {
         const std::string action = json_string(request, "action");
         if (action == "state") {
             return action_state(model, model_path);
+        }
+        if (action == "residency" || action == "residency_state") {
+            return action_residency_state(model, model_path);
+        }
+        if (action == "residency_set") {
+            return action_residency_set(model, model_path, request);
         }
         if (action == "tensors") {
             return action_tensors(model, model_path);

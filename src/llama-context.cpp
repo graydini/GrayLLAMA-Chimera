@@ -35,6 +35,20 @@ extern "C" {
 GGML_API bool ggml_backend_sched_reserve_existing(ggml_backend_sched_t, struct ggml_cgraph *);
 }
 
+bool llama_context::lw_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    const bool lw_need = lctx->model.lw_eval_callback(t, ask);
+    if (lctx->cparams.cb_eval) {
+        const bool user_need = lctx->cparams.cb_eval(t, ask, lctx->cparams.cb_eval_user_data);
+        if (ask) {
+            return lw_need || user_need;
+        }
+        // the user callback (layer-stop debugger) returns false when it is not interested; it does not abort
+        return lw_need;
+    }
+    return lw_need;
+}
+
 struct llama_kv_tail_config {
     struct group {
         std::string id;
@@ -2478,7 +2492,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (model.lw_partial_enabled()) {
+            ggml_backend_sched_set_eval_callback(sched.get(), &llama_context::lw_eval_cb, this);
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3893,6 +3911,10 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+
+    if (model.lw_partial_enabled()) {
+        model.lw_begin_pass();
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {

@@ -32,7 +32,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -1544,6 +1547,547 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+struct llama_lw_residency {
+    struct tensor_rec {
+        ggml_tensor * t = nullptr;
+        size_t bytes = 0;
+        size_t layout_off = 0;
+        size_t ram_off = 0;
+    };
+
+    struct layer_rec {
+        int il = 0;
+        size_t bytes = 0;
+        size_t layout_size = 0;
+        int staging_slot = 0;
+        bool resident = false;
+        std::vector<tensor_rec> tensors;
+        ggml_backend_buffer_ptr gpu_buf;
+        ggml_backend_buffer_ptr ram_buf;
+        size_t gpu_buf_size = 0;
+        size_t ram_buf_size = 0;
+        uint64_t runs = 0;
+        uint64_t resident_runs = 0;
+        uint64_t pulled_runs = 0;
+        uint64_t pulls = 0;
+        uint64_t pull_bytes = 0;
+        uint64_t pull_time_us = 0;
+        uint64_t last_pull_pass = 0;
+        uint64_t last_run_pass = 0;
+    };
+
+    bool enabled = false;
+    int n_layer = 0;
+    size_t alignment = 256;
+    ggml_backend_dev_t dev = nullptr;
+    ggml_backend_buffer_type_t gpu_buft = nullptr;
+    ggml_backend_buffer_type_t cpu_buft = nullptr;
+    ggml_backend_buffer_ptr staging_buf;
+    size_t staging_size = 0;
+    size_t n_staging_slots = 1;
+    std::vector<layer_rec> layers;
+    uint64_t pass_id = 0;
+    uint64_t version = 0;
+    std::string device_name;
+    std::string last_error;
+    mutable std::mutex mutex;
+
+    static size_t align_up(size_t x, size_t a) {
+        return a ? ((x + a - 1) / a) * a : x;
+    }
+
+    static int parse_l_last_layer(const char * name) {
+        if (!name || strncmp(name, "l_last-", 7) != 0) {
+            return -1;
+        }
+        const char * p = name + 7;
+        if (*p < '0' || *p > '9') {
+            return -1;
+        }
+        while (*p >= '0' && *p <= '9') {
+            ++p;
+        }
+        if (*p != 0) {
+            return -1;
+        }
+        return atoi(name + 7);
+    }
+
+    bool ensure_staging(std::string & err) {
+        if (staging_buf) {
+            return true;
+        }
+        if (staging_size == 0) {
+            return true;
+        }
+        try {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(gpu_buft, staging_size * n_staging_slots);
+            if (!buf) {
+                err = "could not allocate Vulkan staging buffer";
+                return false;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            staging_buf.reset(buf);
+        } catch (const std::exception & e) {
+            err = std::string("could not allocate Vulkan staging buffer: ") + e.what();
+            return false;
+        }
+        return true;
+    }
+
+    void free_staging() {
+        staging_buf.reset();
+    }
+
+    void repoint_to_staging(layer_rec & L) {
+        if (!staging_buf) {
+            return;
+        }
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
+        const size_t slot = (size_t) L.staging_slot * staging_size;
+        for (auto & tr : L.tensors) {
+            tr.t->buffer = staging_buf.get();
+            tr.t->data   = base + slot + tr.layout_off;
+        }
+    }
+
+    bool init(int n_layer_, int initial_resident,
+              std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs,
+              const std::vector<std::pair<std::string, ggml_tensor *>> & tbn,
+              ggml_backend_dev_t dev_, std::string & err) {
+        n_layer = n_layer_;
+        dev = dev_;
+        if (n_layer <= 0 || !dev) {
+            err = "partial residency needs layers and a GPU device";
+            return false;
+        }
+        gpu_buft = ggml_backend_dev_buffer_type(dev);
+        cpu_buft = ggml_backend_cpu_buffer_type();
+        if (!gpu_buft || !cpu_buft) {
+            err = "partial residency needs GPU and CPU buffer types";
+            return false;
+        }
+        device_name = ggml_backend_dev_name(dev) ? ggml_backend_dev_name(dev) : "";
+        layers.resize(n_layer);
+        for (int il = 0; il < n_layer; ++il) {
+            layers[il].il = il;
+        }
+
+        for (const auto & kv : tbn) {
+            const std::string & name = kv.first;
+            ggml_tensor * t = kv.second;
+            if (!t || name.rfind("blk.", 0) != 0) {
+                continue;
+            }
+            int il = -1;
+            if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= n_layer) {
+                continue;
+            }
+            if (t->view_src != nullptr) {
+                err = "partial residency does not support view weight tensor " + name;
+                return false;
+            }
+            layer_rec & L = layers[il];
+            tensor_rec tr;
+            tr.t = t;
+            tr.bytes = ggml_nbytes(t);
+            L.tensors.push_back(tr);
+            L.bytes += tr.bytes;
+        }
+
+        alignment = std::max<size_t>(ggml_backend_buft_get_alignment(gpu_buft), 256);
+        staging_size = 0;
+        for (auto & L : layers) {
+            if (L.tensors.empty()) {
+                err = "partial residency: layer " + std::to_string(L.il) + " has no weight tensors";
+                return false;
+            }
+            ggml_backend_buffer_t buf0 = L.tensors.front().t->buffer;
+            if (!buf0) {
+                err = "partial residency: layer " + std::to_string(L.il) + " has no buffer";
+                return false;
+            }
+            uint8_t * base0 = (uint8_t *) ggml_backend_buffer_get_base(buf0);
+            const size_t buf0_size = ggml_backend_buffer_get_size(buf0);
+            size_t off_max = 0;
+            for (auto & tr : L.tensors) {
+                if (tr.t->buffer != buf0) {
+                    err = "partial residency: layer " + std::to_string(L.il) + " is split over several buffers";
+                    return false;
+                }
+                const uint8_t * d = (const uint8_t *) tr.t->data;
+                if (!d || d < base0 || d + tr.bytes > base0 + buf0_size) {
+                    err = "partial residency: tensor " + std::string(tr.t->name) + " is outside its layer buffer";
+                    return false;
+                }
+                tr.layout_off = (size_t) (d - base0);
+                tr.ram_off = tr.layout_off;
+                off_max = std::max(off_max, tr.layout_off + tr.bytes);
+            }
+            L.layout_size = align_up(off_max, alignment);
+            staging_size = std::max(staging_size, L.layout_size);
+        }
+
+        // A layer whose graph reads its weights in a PLE side branch can still need them after a later
+        // boundary, so PLE layers get a private staging slot; all other non-resident layers share slot 0.
+        size_t extra_slots = 0;
+        for (auto & L : layers) {
+            bool ple = false;
+            for (const auto & tr : L.tensors) {
+                if (tr.t && strstr(tr.t->name, ".ple_") != nullptr) {
+                    ple = true;
+                    break;
+                }
+            }
+            L.staging_slot = ple ? (int) (1 + extra_slots++) : 0;
+        }
+        n_staging_slots = 1 + extra_slots;
+
+        for (auto & L : layers) {
+            ggml_backend_buffer_t buf = L.tensors.front().t->buffer;
+            if (!buf) {
+                err = "partial residency: layer " + std::to_string(L.il) + " has no buffer";
+                return false;
+            }
+            for (const auto & tr : L.tensors) {
+                if (tr.t->buffer != buf) {
+                    err = "partial residency: layer " + std::to_string(L.il) + " is split over several buffers";
+                    return false;
+                }
+            }
+            const bool is_gpu = !ggml_backend_buffer_is_host(buf);
+            const bool want_resident = L.il < initial_resident;
+            if (is_gpu != want_resident) {
+                err = "partial residency: layer " + std::to_string(L.il) + " storage does not match the requested resident set";
+                return false;
+            }
+            ggml_backend_buffer_ptr moved;
+            for (auto & entry : ctxs_bufs) {
+                for (auto & bp : entry.second) {
+                    if (bp && bp.get() == buf) {
+                        moved = std::move(bp);
+                        break;
+                    }
+                }
+                if (moved) {
+                    break;
+                }
+            }
+            if (!moved) {
+                err = "partial residency: layer " + std::to_string(L.il) + " buffer is not owned by the model";
+                return false;
+            }
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+            if (is_gpu) {
+                L.resident = true;
+                L.gpu_buf_size = ggml_backend_buffer_get_size(buf);
+                L.gpu_buf = std::move(moved);
+                for (auto & tr : L.tensors) {
+                    if ((uint8_t *) tr.t->data < base || (uint8_t *) tr.t->data + tr.bytes > base + L.gpu_buf_size) {
+                        err = "partial residency: resident tensor is outside its layer buffer";
+                        return false;
+                    }
+                }
+            } else {
+                L.resident = false;
+                L.ram_buf_size = ggml_backend_buffer_get_size(buf);
+                L.ram_buf = std::move(moved);
+                for (auto & tr : L.tensors) {
+                    tr.ram_off = (uint8_t *) tr.t->data - base;
+                    if (tr.ram_off + tr.bytes > L.ram_buf_size) {
+                        err = "partial residency: host tensor is outside its layer buffer";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        for (auto & entry : ctxs_bufs) {
+            auto & v = entry.second;
+            v.erase(std::remove_if(v.begin(), v.end(), [](const ggml_backend_buffer_ptr & bp) { return !bp; }), v.end());
+        }
+
+        bool have_nonresident = false;
+        for (const auto & L : layers) {
+            have_nonresident = have_nonresident || !L.resident;
+        }
+        if (have_nonresident) {
+            if (!ensure_staging(err)) {
+                return false;
+            }
+            for (auto & L : layers) {
+                if (!L.resident) {
+                    repoint_to_staging(L);
+                }
+            }
+        }
+
+        for (const auto & L : layers) {
+            for (const auto & tr : L.tensors) {
+                if (!tr.t->buffer || ggml_backend_buffer_is_host(tr.t->buffer)) {
+                    err = "partial residency: layer tensor is not on the GPU: " + std::string(tr.t->name);
+                    return false;
+                }
+            }
+        }
+
+        enabled = true;
+        size_t n_res = 0, vram = 0, ram = 0;
+        for (const auto & L : layers) {
+            if (L.resident) { ++n_res; vram += L.gpu_buf_size; }
+            else { ram += L.ram_buf_size; }
+        }
+        LLAMA_LOG_INFO("%s: partial layer residency enabled: %zu/%d resident layers in VRAM, %zu in host RAM; weights VRAM %zu MiB, RAM %zu MiB, staging %zu MiB\n",
+            __func__, n_res, n_layer, (size_t) n_layer - n_res, vram / 1024 / 1024, ram / 1024 / 1024, staging_size / 1024 / 1024);
+        return true;
+    }
+
+    bool de_resident(layer_rec & L, std::string & err) {
+        ggml_backend_buffer_t ram = nullptr;
+        try {
+            ram = ggml_backend_buft_alloc_buffer(cpu_buft, L.layout_size);
+        } catch (const std::exception & e) {
+            err = std::string("could not allocate host RAM buffer for layer ") + std::to_string(L.il) + ": " + e.what();
+            return false;
+        }
+        if (!ram) {
+            err = "could not allocate host RAM buffer for layer " + std::to_string(L.il);
+            return false;
+        }
+        ggml_backend_buffer_ptr ram_ptr(ram);
+        uint8_t * ram_base = (uint8_t *) ggml_backend_buffer_get_base(ram);
+        for (auto & tr : L.tensors) {
+            ggml_backend_tensor_get(tr.t, ram_base + tr.layout_off, 0, tr.bytes);
+            tr.ram_off = tr.layout_off;
+        }
+        L.gpu_buf.reset();
+        L.gpu_buf_size = 0;
+        L.ram_buf = std::move(ram_ptr);
+        L.ram_buf_size = L.layout_size;
+        L.resident = false;
+        return true;
+    }
+
+    bool make_resident(layer_rec & L, std::string & err) {
+        ggml_backend_buffer_t gpu = nullptr;
+        try {
+            gpu = ggml_backend_buft_alloc_buffer(gpu_buft, L.layout_size);
+        } catch (const std::exception & e) {
+            err = std::string("could not allocate VRAM buffer for layer ") + std::to_string(L.il) + ": " + e.what();
+            return false;
+        }
+        if (!gpu) {
+            err = "could not allocate VRAM buffer for layer " + std::to_string(L.il);
+            return false;
+        }
+        ggml_backend_buffer_ptr gpu_ptr(gpu);
+        ggml_backend_buffer_set_usage(gpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (!L.ram_buf) {
+            err = "partial residency: layer has no host RAM backing";
+            return false;
+        }
+        uint8_t * gpu_base = (uint8_t *) ggml_backend_buffer_get_base(gpu);
+        uint8_t * ram_base = (uint8_t *) ggml_backend_buffer_get_base(L.ram_buf.get());
+        for (auto & tr : L.tensors) {
+            tr.t->buffer = gpu;
+            tr.t->data   = gpu_base + tr.layout_off;
+        }
+        for (auto & tr : L.tensors) {
+            ggml_backend_tensor_set(tr.t, ram_base + tr.ram_off, 0, tr.bytes);
+        }
+        L.ram_buf.reset();
+        L.ram_buf_size = 0;
+        L.gpu_buf = std::move(gpu_ptr);
+        L.gpu_buf_size = L.layout_size;
+        L.resident = true;
+        return true;
+    }
+
+    bool pull_layer(int il) {
+        if (il < 0 || il >= n_layer) {
+            return false;
+        }
+        layer_rec & L = layers[il];
+        if (L.resident) {
+            return true;
+        }
+        std::string err;
+        if (!staging_buf && !ensure_staging(err)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            last_error = err;
+            return false;
+        }
+        if (!L.ram_buf) {
+            std::lock_guard<std::mutex> lock(mutex);
+            last_error = "partial residency: layer " + std::to_string(il) + " has no host RAM backing";
+            return false;
+        }
+        uint8_t * ram_base = (uint8_t *) ggml_backend_buffer_get_base(L.ram_buf.get());
+        const auto t0 = std::chrono::steady_clock::now();
+        for (auto & tr : L.tensors) {
+            ggml_backend_tensor_set(tr.t, ram_base + tr.ram_off, 0, tr.bytes);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        std::lock_guard<std::mutex> lock(mutex);
+        L.pulls++;
+        L.pull_bytes += L.bytes;
+        L.pull_time_us += us;
+        L.last_pull_pass = pass_id;
+        return true;
+    }
+
+    void begin_pass() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pass_id++;
+        }
+        if (n_layer > 0 && !layers[0].resident) {
+            pull_layer(0);
+        }
+    }
+
+    bool eval_callback(ggml_tensor * t, bool ask) {
+        const int il = parse_l_last_layer(ggml_get_name(t));
+        if (il < 0 || il >= n_layer) {
+            return false;
+        }
+        const bool next_nonresident = (il + 1 < n_layer) && !layers[il + 1].resident;
+        if (ask) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                layer_rec & L = layers[il];
+                if (L.last_run_pass != pass_id) {
+                    L.last_run_pass = pass_id;
+                    L.runs++;
+                    if (L.resident) {
+                        L.resident_runs++;
+                    } else if (L.last_pull_pass == pass_id) {
+                        L.pulled_runs++;
+                    }
+                }
+            }
+            return next_nonresident;
+        }
+        if (next_nonresident) {
+            if (!pull_layer(il + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void restore_staging_after_error() {
+        std::string err2;
+        bool any_nonresident = false;
+        for (const auto & L : layers) {
+            any_nonresident = any_nonresident || !L.resident;
+        }
+        if (any_nonresident && ensure_staging(err2)) {
+            for (auto & L : layers) {
+                if (!L.resident) {
+                    repoint_to_staging(L);
+                }
+            }
+        }
+    }
+
+    bool set_resident(const std::vector<bool> & want, std::string & err) {
+        if (!enabled) {
+            err = "partial layer residency is not enabled on this model";
+            return false;
+        }
+        if ((int) want.size() != n_layer) {
+            err = "resident set must have one entry per layer (" + std::to_string(n_layer) + ")";
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        bool changed = false;
+        bool any_to_make = false;
+        for (int il = 0; il < n_layer; ++il) {
+            if (!layers[il].resident && want[il]) {
+                any_to_make = true;
+            }
+            if (layers[il].resident && !want[il]) {
+                if (!de_resident(layers[il], err)) {
+                    restore_staging_after_error();
+                    return false;
+                }
+                changed = true;
+            }
+        }
+        if (any_to_make && staging_buf) {
+            free_staging();
+        }
+        for (int il = 0; il < n_layer; ++il) {
+            if (!layers[il].resident && want[il]) {
+                if (!make_resident(layers[il], err)) {
+                    restore_staging_after_error();
+                    return false;
+                }
+                changed = true;
+            }
+        }
+        bool any_nonresident = false;
+        for (const auto & L : layers) {
+            any_nonresident = any_nonresident || !L.resident;
+        }
+        if (any_nonresident) {
+            if (!ensure_staging(err)) {
+                return false;
+            }
+            for (auto & L : layers) {
+                if (!L.resident) {
+                    repoint_to_staging(L);
+                }
+            }
+        }
+        if (changed) {
+            version++;
+        }
+        last_error.clear();
+        return true;
+    }
+
+    void get_state(llama_lw_state_info & out) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        out = llama_lw_state_info{};
+        out.enabled = enabled;
+        out.n_layer = n_layer;
+        out.device_name = device_name;
+        out.pass_id = pass_id;
+        out.staging_bytes = staging_buf ? staging_size : 0;
+        out.layers.reserve(layers.size());
+        for (const auto & L : layers) {
+            llama_lw_layer_info li;
+            li.layer = L.il;
+            li.resident = L.resident;
+            li.bytes = L.bytes;
+            li.vram_bytes = L.resident ? L.gpu_buf_size : 0;
+            li.ram_bytes = L.resident ? 0 : L.ram_buf_size;
+            li.runs = L.runs;
+            li.resident_runs = L.resident_runs;
+            li.pulled_runs = L.pulled_runs;
+            li.pulls = L.pulls;
+            li.pull_bytes = L.pull_bytes;
+            li.pull_time_us = L.pull_time_us;
+            li.last_pull_pass = L.last_pull_pass;
+            out.weights_vram_bytes += li.vram_bytes;
+            out.weights_ram_bytes += li.ram_bytes;
+            out.layers.push_back(li);
+        }
+        out.weights_vram_bytes += out.staging_bytes;
+        if (dev) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            out.vram_total_bytes = total_b;
+            out.vram_free_bytes = free_b;
+            out.vram_used_bytes = total_b >= free_b ? total_b - free_b : 0;
+        }
+    }
+};
+
+
 struct llama_model::impl {
     impl() = default;
     ~impl() = default;
@@ -1581,6 +2125,8 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    std::unique_ptr<llama_lw_residency> lw;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -1663,6 +2209,39 @@ llama_model::~llama_model() {
     if (file_rows_fd >= 0) {
         llama_file_close_dup(file_rows_fd);
     }
+}
+
+bool llama_model::lw_partial_enabled() const {
+    return pimpl->lw && pimpl->lw->enabled;
+}
+
+void llama_model::lw_get_state(llama_lw_state_info & out) const {
+    if (!pimpl->lw) {
+        out = llama_lw_state_info{};
+        return;
+    }
+    pimpl->lw->get_state(out);
+}
+
+bool llama_model::lw_set_resident(const std::vector<bool> & want, std::string & err) {
+    if (!pimpl->lw) {
+        err = "partial layer residency is not enabled on this model";
+        return false;
+    }
+    return pimpl->lw->set_resident(want, err);
+}
+
+void llama_model::lw_begin_pass() const {
+    if (pimpl->lw && pimpl->lw->enabled) {
+        pimpl->lw->begin_pass();
+    }
+}
+
+bool llama_model::lw_eval_callback(ggml_tensor * t, bool ask) const {
+    if (!pimpl->lw || !pimpl->lw->enabled) {
+        return false;
+    }
+    return pimpl->lw->eval_callback(t, ask);
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -2538,6 +3117,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     validate_tier_maps();
+
+    if (params.lw_resident_layers > 0 && !ml.no_alloc) {
+        std::string lw_err;
+        pimpl->lw = std::make_unique<llama_lw_residency>();
+        if (!pimpl->lw->init((int) hparams.n_layer(), params.lw_resident_layers, pimpl->ctxs_bufs,
+                tensors_by_name, pimpl->dev_layer.empty() ? nullptr : pimpl->dev_layer[0].dev, lw_err)) {
+            pimpl->lw.reset();
+            throw std::runtime_error(lw_err);
+        }
+    }
 
     return true;
 }
@@ -4431,7 +5020,16 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.lw_resident_layers          =*/ 0,
     };
+
+    if (const char * env = getenv("GRAYLLAMA_LW_RESIDENT_LAYERS")) {
+        char * end = nullptr;
+        const long v = strtol(env, &end, 10);
+        if (end != env && v > 0) {
+            result.lw_resident_layers = (int32_t) v;
+        }
+    }
 
     return result;
 }

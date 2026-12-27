@@ -883,6 +883,35 @@ struct llama_tb_exps {
     ggml_tensor * rot_q    = nullptr;
 };
 
+struct llama_lw_layer_info {
+    int32_t  layer = 0;
+    bool     resident = false;
+    size_t   bytes = 0;
+    size_t   vram_bytes = 0;
+    size_t   ram_bytes = 0;
+    uint64_t runs = 0;
+    uint64_t resident_runs = 0;
+    uint64_t pulled_runs = 0;
+    uint64_t pulls = 0;
+    uint64_t pull_bytes = 0;
+    uint64_t pull_time_us = 0;
+    uint64_t last_pull_pass = 0;
+};
+
+struct llama_lw_state_info {
+    bool     enabled = false;
+    int32_t  n_layer = 0;
+    size_t   staging_bytes = 0;
+    size_t   weights_vram_bytes = 0;
+    size_t   weights_ram_bytes = 0;
+    size_t   vram_total_bytes = 0;
+    size_t   vram_free_bytes = 0;
+    size_t   vram_used_bytes = 0;
+    uint64_t pass_id = 0;
+    std::string device_name;
+    std::vector<llama_lw_layer_info> layers;
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -1124,6 +1153,13 @@ struct llama_model {
     bool self_attention_uses_explicit_bias(uint32_t il) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // fork: live partial layer residency (VRAM resident layers + host-RAM layers pulled into a Vulkan staging buffer)
+    bool lw_partial_enabled() const;
+    void lw_get_state(llama_lw_state_info & out) const;
+    bool lw_set_resident(const std::vector<bool> & want, std::string & err);
+    void lw_begin_pass() const;
+    bool lw_eval_callback(ggml_tensor * t, bool ask) const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;

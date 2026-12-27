@@ -80,6 +80,10 @@ struct llama_model_loader {
     bool use_mmap = false;
     bool use_direct_io = false;
 
+    // fork: live partial layer residency. >0 enables partial loading, with layers [0, lw_resident_layers)
+    // stored in VRAM and the remaining repeating layers stored in host RAM.
+    int lw_resident_layers = 0;
+
     // LLAMA_FILE_BUFFERS: for a device whose address space is smaller than the file (an iPad or iPhone app)
     // nothing is mapped: a GPU device that can read a file by itself (Metal) takes its weights as file buffers,
     // host tensors are read into memory, and the graph input reads the rows of a lazy tensor from the file
@@ -162,10 +166,14 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        int layer;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.layer != rhs.layer) {
+                return lhs.layer < rhs.layer;
+            }
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }

@@ -416,6 +416,9 @@ extern "C" {
         int32_t      loop_start;        // first trunk block re-executed (loop window)
         int32_t      loop_end;          // one past the last trunk block re-executed
         int32_t      loop_count;        // how many times the window runs (<= 1 disables)
+
+        // fork: live partial layer residency (0 = disabled, N = first N repeating layers resident in VRAM at load)
+        int32_t      lw_resident_layers;
     };
 
     struct llama_sampler_seq_config {

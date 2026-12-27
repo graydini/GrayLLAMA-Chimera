@@ -201,8 +201,8 @@ void llama_model_saver::add_kv_from_model() {
     }
     add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer_all);
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
-    add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
-    add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp_arr, true);
+    add_kv(LLM_KV_FEED_FORWARD_LENGTH,               std::vector<uint32_t>(hparams.n_ff_arr.begin(), hparams.n_ff_arr.begin() + hparams.n_layer_all));
+    add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        std::vector<uint32_t>(hparams.n_ff_exp_arr.begin(), hparams.n_ff_exp_arr.begin() + hparams.n_layer_all));
     add_kv(LLM_KV_EXPERT_LATENT_LENGTH,              hparams.n_expert_latent);
     add_kv(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size);
     add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
@@ -265,8 +265,8 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         hparams.n_moe_layer_step);
     // add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,           ???); // saved as LLM_KV_ATTENTION_RECURRENT_LAYERS instead
 
-    add_kv(LLM_KV_ATTENTION_HEAD_COUNT,              hparams.n_head_arr, true);
-    add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,           hparams.n_head_kv_arr, true);
+    add_kv(LLM_KV_ATTENTION_HEAD_COUNT,              std::vector<uint32_t>(hparams.n_head_arr.begin(), hparams.n_head_arr.begin() + hparams.n_layer_all));
+    add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,           std::vector<uint32_t>(hparams.n_head_kv_arr.begin(), hparams.n_head_kv_arr.begin() + hparams.n_layer_all));
     add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS,          hparams.f_max_alibi_bias);
     add_kv(LLM_KV_ATTENTION_CLAMP_KQV,               hparams.f_clamp_kqv);
     add_kv(LLM_KV_ATTENTION_KEY_LENGTH,              hparams.n_embd_head_k_full);
@@ -325,7 +325,14 @@ void llama_model_saver::add_kv_from_model() {
             }
         }
     }
-    add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS,        hparams.is_recr_impl, true);
+    // the loader reads this as a bool array over all layers, including nextn layers
+    {
+        std::vector<int8_t> recr(hparams.n_layer_all, 0);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            recr[il] = hparams.is_recr_impl[il] ? 1 : 0;
+        }
+        gguf_set_arr_data(gguf_ctx, llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_BOOL, recr.data(), recr.size());
+    }
     if (hparams.n_relative > 0) {
         add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
         add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);

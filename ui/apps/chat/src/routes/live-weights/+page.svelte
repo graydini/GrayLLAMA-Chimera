@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'outliers' | 'state_map' | 'tensor_names' | 'validation'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -134,8 +134,8 @@
     let tensorNameMaxTokens = $state(16);
 
     // validation
-    const VALIDATION_TARGET_MIN_PCT = 75;
-    const VALIDATION_CONTROL_MAX_CHANGE_PCT = 25;
+    let validationTargetMinPct = $state(75);
+    let validationControlMaxPct = $state(25);
     let validationDirections = $state<any[]>([]);
     let validationDirection = $state('');
     let validationTargets = $state(
@@ -148,6 +148,33 @@
     let validationStatus = $state('');
     let validationResult = $state<any>(null);
     let validationRecords = $state<any[]>([]);
+
+    // persistent edit profiles and GGUF save
+    let profilesState = $state<any>(null);
+    let profileName = $state('Flip France to London');
+    let profileStatus = $state('');
+    let profileBusy = $state(false);
+    let profileQuestion = $state('What is the capital of France? Answer with one word.');
+    let profileAnswer = $state('');
+    let profileAskBusy = $state(false);
+    let profileSteps = $state<any[]>([]);
+    let profilePresetIds = $state<string[]>([]);
+    let profileExperts = $state<any[]>([]);
+    let profileSteeringIds = $state<string[]>([]);
+    let profileBuilderName = $state('');
+    let profilePresetId = $state('');
+    let profileSteeringId = $state('');
+    let profileTensor = $state('output.weight');
+    let profileScope = $state('row');
+    let profileRow = $state(0);
+    let profileBlock = $state(0);
+    let profileOp = $state('scale');
+    let profileValue = $state(0);
+    let profileExpertLayer = $state(0);
+    let profileExpertNum = $state(0);
+    let ggufBusy = $state(false);
+    let ggufStatus = $state('');
+    let ggufResult = $state<any>(null);
 
 
 	let filteredTensors = $derived.by(() => {
@@ -201,9 +228,10 @@
 	async function refreshAll(pickDefault = false) {
 		loading = true;
 		try {
-			const [st, ts] = await Promise.all([api('/live-weights/state'), api('/live-weights/tensors')]);
+			const [st, ts, ps] = await Promise.all([api('/live-weights/state'), api('/live-weights/tensors'), lwAction('profiles_state')]);
 			state = st;
 			tensors = ts.tensors ?? [];
+			profilesState = ps;
 			if (pickDefault || !selected) {
 				const preferred = tensors.find((t) => t.name === 'output.weight' && t.editable);
 				const firstSmall = tensors.find((t) => t.editable && t.n_elements <= 16384);
@@ -1153,15 +1181,15 @@
             const targetPct = validTargets.length ? Math.round(1000 * targetOk / validTargets.length) / 10 : null;
             const controlChanged = controls.filter((r) => r.changed).length;
             const controlPct = controls.length ? Math.round(1000 * controlChanged / controls.length) / 10 : null;
-            const targetPass = validTargets.length > 0 && targetPct !== null && targetPct >= VALIDATION_TARGET_MIN_PCT;
-            const controlPass = controls.length > 0 && controlPct !== null && controlPct <= VALIDATION_CONTROL_MAX_CHANGE_PCT;
+            const targetPass = validTargets.length > 0 && targetPct !== null && targetPct >= Number(validationTargetMinPct);
+            const controlPass = controls.length > 0 && controlPct !== null && controlPct <= Number(validationControlMaxPct);
             const passed = targetPass && controlPass;
-            result = { direction_id: dir.id, name: dir.name, when: new Date().toISOString(), rule: { target_min_pct: VALIDATION_TARGET_MIN_PCT, control_max_change_pct: VALIDATION_CONTROL_MAX_CHANGE_PCT }, build_questions: dir.questions ?? [], excluded: { target: ts.excluded.length, control: cs.excluded.length }, targets, controls, valid_targets: validTargets.length, target_ok: targetOk, target_pct: targetPct, already_target: targets.length - validTargets.length, control_changed: controlChanged, control_pct: controlPct, target_pass: targetPass, control_pass: controlPass, passed };
+            result = { direction_id: dir.id, name: dir.name, when: new Date().toISOString(), rule: { target_min_pct: Number(validationTargetMinPct), control_max_change_pct: Number(validationControlMaxPct) }, build_questions: dir.questions ?? [], excluded: { target: ts.excluded.length, control: cs.excluded.length }, targets, controls, valid_targets: validTargets.length, target_ok: targetOk, target_pct: targetPct, already_target: targets.length - validTargets.length, control_changed: controlChanged, control_pct: controlPct, target_pass: targetPass, control_pass: controlPass, passed };
             validationResult = result;
             const saved = await lwAction('validation_note', { record: result }); validationRecords = saved.results ?? [];
             validationStatus = passed
                 ? `CHECK PASSED THE RULE: target ${targetOk}/${validTargets.length} (${targetPct}%) with the switch ON, control changed ${controlChanged}/${controls.length} (${controlPct}%).`
-                : `CHECK FAILED THE RULE: target ${targetOk}/${validTargets.length} (${targetPct}%) needs >= ${VALIDATION_TARGET_MIN_PCT}%; control changed ${controlChanged}/${controls.length} (${controlPct}%) must be <= ${VALIDATION_CONTROL_MAX_CHANGE_PCT}%.`;
+                : `CHECK FAILED THE RULE: target ${targetOk}/${validTargets.length} (${targetPct}%) needs >= ${Number(validationTargetMinPct)}%; control changed ${controlChanged}/${controls.length} (${controlPct}%) must be <= ${Number(validationControlMaxPct)}%.`;
         } catch (e: any) { firstErr = e; validationStatus = `Validation failed: ${e.message}`; }
         finally {
             if (toggled && dir) {
@@ -1176,11 +1204,99 @@
         }
     }
 
-	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering') {
+	async function refreshProfiles() {
+		try {
+			profilesState = await lwAction('profiles_state');
+			const [pr, st] = await Promise.all([lwAction('presets'), lwAction('steering_state')]);
+			presetState = pr;
+			steeringState = st;
+			const presets = pr.presets ?? [];
+			if (!presets.some((p: any) => p.id === profilePresetId) && presets.length) profilePresetId = presets[0].id;
+			const dirs = (st.directions ?? []).filter((d: any) => d.ready);
+			if (!dirs.some((d: any) => d.id === profileSteeringId) && dirs.length) profileSteeringId = dirs[dirs.length - 1].id;
+		} catch (e: any) { profileStatus = `Profile list failed: ${e.message}`; }
+	}
+	async function saveCurrentProfile() {
+		profileBusy = true;
+		try {
+			if (!profileName.trim()) throw new Error('profile name is required');
+			if (editedList.length === 0) throw new Error('no active edits to capture');
+			const r = await lwAction('profile_save', { name: profileName.trim(), capture_current: true });
+			profilesState = r.profiles;
+			profileStatus = `Saved profile ${r.profile.id} "${r.profile.name}" from current edits: ${r.profile.step_count} weight step(s), ${r.profile.expert_count} expert off, ${r.profile.steering_count} steering direction(s).`;
+		} catch (e: any) { profileStatus = `Save profile failed: ${e.message}`; }
+		finally { profileBusy = false; }
+	}
+	function addProfileStep() {
+		profileSteps = [...profileSteps, { tensor: profileTensor.trim(), scope: profileScope, row: Number(profileRow), block: Number(profileBlock), op: profileOp, value: Number(profileValue) }];
+		profileStatus = `Added profile step ${profileSteps.length}: ${profileOp} ${profileValue} on ${profileTensor} (${profileScope})`;
+	}
+	function addProfilePreset() {
+		if (!profilePresetId) return;
+		if (!profilePresetIds.includes(profilePresetId)) profilePresetIds = [...profilePresetIds, profilePresetId];
+		profileStatus = `Added preset ${profilePresetId} to profile builder`;
+	}
+	function addProfileExpert() {
+		const e = { layer: Number(profileExpertLayer), expert: Number(profileExpertNum) };
+		if (!profileExperts.some((x: any) => x.layer === e.layer && x.expert === e.expert)) profileExperts = [...profileExperts, e];
+		profileStatus = `Added expert off layer ${e.layer} expert ${e.expert} to profile builder`;
+	}
+	function addProfileSteering() {
+		if (!profileSteeringId) return;
+		if (!profileSteeringIds.includes(profileSteeringId)) profileSteeringIds = [...profileSteeringIds, profileSteeringId];
+		profileStatus = `Added steering direction ${profileSteeringId} to profile builder`;
+	}
+	async function saveBuiltProfile() {
+		profileBusy = true;
+		try {
+			const name = profileBuilderName.trim() || profileName.trim();
+			if (!name) throw new Error('profile name is required');
+			if (profileSteps.length === 0 && profilePresetIds.length === 0 && profileExperts.length === 0 && profileSteeringIds.length === 0) throw new Error('add at least one operation to the profile builder');
+			const r = await lwAction('profile_save', { name, steps: profileSteps, preset_ids: profilePresetIds, experts_off: profileExperts, steering_ids: profileSteeringIds });
+			profilesState = r.profiles;
+			profileStatus = `Saved profile ${r.profile.id} "${r.profile.name}": ${r.profile.step_count} weight step(s), ${r.profile.expert_count} expert off, ${r.profile.steering_count} steering direction(s).`;
+			profileSteps = []; profilePresetIds = []; profileExperts = []; profileSteeringIds = [];
+		} catch (e: any) { profileStatus = `Save profile failed: ${e.message}`; }
+		finally { profileBusy = false; }
+	}
+	async function applyProfile(id: string, enabled: boolean) {
+		profileBusy = true;
+		try {
+			const r = await lwAction('profile_apply', { id, enabled });
+			if (r.profiles) profilesState = r.profiles;
+			await refreshAll();
+			profileAnswer = '';
+			profileStatus = enabled
+				? `Persistent profile ${id} is ON; it was applied now and will be re-applied when the model loads. Edited tensors: ${(state?.edited ?? []).join(', ') || 'none'}.`
+				: `Persistent profile ${id} is OFF; live edits restored from the source GGUF. Edited tensors: ${(state?.edited ?? []).join(', ') || 'none'}.`;
+		} catch (e: any) { profileStatus = `Profile switch failed: ${e.message}`; }
+		finally { profileBusy = false; }
+	}
+	async function askProfile() {
+		profileAskBusy = true; profileStatus = '';
+		try {
+			const r = await askModel(profileQuestion, 2, false);
+			profileAnswer = r.content || '(empty)';
+			profileStatus = `Asked current model (${state?.model ?? 'unknown model'}): ${JSON.stringify(profileAnswer)}`;
+		} catch (e: any) { profileStatus = `Ask failed: ${e.message}`; }
+		finally { profileAskBusy = false; }
+	}
+	async function saveGguf() {
+		ggufBusy = true; ggufStatus = 'Saving edited weights to a new GGUF file beside the source model (full-size copy)...'; ggufResult = null;
+		try {
+			const r = await lwAction('save_gguf');
+			ggufResult = r;
+			ggufStatus = `Saved new GGUF file: ${r.path} (${fmtBytes(r.size_bytes)}, ${r.size_bytes} bytes). Source unchanged: ${r.source_unchanged ? 'yes' : 'NO'}.`;
+			await refreshAll();
+		} catch (e: any) { ggufStatus = `Save GGUF failed: ${e.message}`; }
+		finally { ggufBusy = false; }
+	}
+	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation') {
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
 		if (t === 'steering') void refreshSteering();
+		if (t === 'profiles') void refreshProfiles();
 	if (t === 'tensor_names') { void refreshTensorNames(); void refreshAll(); }
 	if (t === 'validation') void refreshValidation();
 	}
@@ -1220,6 +1336,7 @@
 			<button class:active={tab === 'answer'} onclick={() => selectTab('answer')}>Targeted answer edit</button>
 			<button class:active={tab === 'experts'} onclick={() => selectTab('experts')}>Expert pruning</button>
 			<button class:active={tab === 'presets'} onclick={() => selectTab('presets')}>Edit presets</button>
+			<button class:active={tab === 'profiles'} onclick={() => selectTab('profiles')}>Persistent edits</button>
 			<button class:active={tab === 'steering'} onclick={() => selectTab('steering')}>Steering directions</button>
 			<button class:active={tab === 'outliers'} onclick={() => selectTab('outliers')}>Outlier scan</button>
 			<button class:active={tab === 'state_map'} onclick={() => selectTab('state_map')}>State map</button>
@@ -1233,6 +1350,17 @@
 		<div class="lw-state">
 			<span><b>Model:</b> {state.model}</span>
 			<span><b>Backends:</b> {(state.backends ?? []).join(', ')}</span>
+			<span class="lw-basis"><b>Model file path:</b> <code>{state.model_path}</code> &middot; <b>File size:</b> {fmtBytes(state.model_file_bytes ?? 0)} ({state.model_file_bytes ?? 0} bytes)</span>
+			<span class="lw-basis lw-profile-banner" class:on={state.profile_enabled} data-profile-banner>
+				<b>Persistent edits: {state.profile_enabled ? 'ON' : 'OFF'}</b>
+				{#if state.profile_enabled}
+					&mdash; profile <b>"{profilesState?.active_name || state.active_profile || '(unknown)'}"</b>
+					{state.profile_applied_on_load ? '(re-applied automatically when this model loaded)' : '(applied now; will be re-applied when the model loads)'}
+				{:else}
+					(default: no profile is re-applied when the model loads)
+				{/if}
+			{#if state.profile_error}<span class="lw-error">Profile error: {state.profile_error}</span>{/if}
+			</span>
 			<span><b>Tensors:</b> {state.tensor_count} ({state.editable_tensor_count} editable)</span>
 			<span><b>GPU-mapped:</b> {state.dev_dri_tensor_count}/{state.tensor_count} tensors, {fmtBytes(state.dev_dri_tensor_bytes)}</span>
 			<span><b>Edited:</b> {editedList.length ? editedList.join(', ') : 'none'}</span>
@@ -1579,6 +1707,148 @@
 			{#if measureProgress}<div class="lw-status">Measurement: {measureProgress}</div>{/if}
 			{#if presetStatus}<div class="lw-status">{presetStatus}</div>{/if}
 		</div>
+	{:else if tab === 'profiles'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Persistent edits</h2>
+			<p class="lw-hint">
+				Save the live edit operations in use (weight row/tensor operations, expert off, preset steps, steering directions) as a
+				named profile. Profiles are OFF by default. When a profile is ON, the server saves that choice beside the model and applies
+				the same edit operations automatically the next time the model loads. Turn it OFF to reload the original weights.
+			</p>
+			<div class="lw-read" data-profile-panel-status>
+				<div class="lw-read-head">
+					<b>Persistent edits: {profilesState?.enabled ? 'ON' : 'OFF'}</b>
+					<span>{profilesState?.enabled ? `active profile: ${profilesState?.active_name || profilesState?.active_profile}${profilesState?.applied_on_load ? ' (applied on model load)' : ''}` : 'default: off, no profile re-applied on load'}</span>
+				</div>
+				{#if profilesState?.error}<div class="lw-error">Profile error: {profilesState.error}</div>{/if}
+				{#if profilesState?.store_path}<div class="lw-dims">Profile store: <code>{profilesState.store_path}</code></div>{/if}
+			</div>
+			<h3>Save current edits as a profile</h3>
+			<div class="lw-form-row">
+				<label>Profile name
+					<input type="text" bind:value={profileName} placeholder="Profile name" data-profile-name />
+				</label>
+				<button class="primary" onclick={saveCurrentProfile} disabled={profileBusy || editedList.length === 0} data-save-current-profile>
+					Save current edits as profile
+				</button>
+				<span class="lw-dims">current edited tensors: {editedList.length ? editedList.join(', ') : 'none'}</span>
+			</div>
+			<h3>Build a profile from operations</h3>
+			<div class="lw-form-row">
+				<label>Profile name
+					<input type="text" bind:value={profileBuilderName} placeholder="Built profile name" data-builder-name />
+				</label>
+				<label>Tensor
+					<input type="text" bind:value={profileTensor} />
+				</label>
+				<label>Scope
+					<select bind:value={profileScope}>
+						<option value="tensor">tensor</option>
+						<option value="row">row (dim 1)</option>
+						<option value="block">block (dim 2)</option>
+					</select>
+				</label>
+				<label>Row <input type="number" min="0" bind:value={profileRow} /></label>
+				<label>Block <input type="number" min="0" bind:value={profileBlock} /></label>
+				<label>Operation
+					<select bind:value={profileOp}>
+						<option value="scale">multiply (scale)</option>
+						<option value="add">add</option>
+						<option value="set">set value</option>
+						<option value="zero">zero</option>
+						<option value="noise">add noise</option>
+					</select>
+				</label>
+				<label>Value <input type="number" step="any" bind:value={profileValue} /></label>
+				<button onclick={addProfileStep}>Add weight step</button>
+				<label>Preset
+					<select bind:value={profilePresetId}>
+						{#if !(presetState?.presets ?? []).length}<option value="">No saved presets</option>{/if}
+						{#each presetState?.presets ?? [] as p}<option value={p.id}>{p.id}: {p.name}</option>{/each}
+					</select>
+				</label>
+				<button onclick={addProfilePreset} disabled={!profilePresetId}>Add preset steps</button>
+				<label>Expert layer <input type="number" min="0" bind:value={profileExpertLayer} /></label>
+				<label>Expert <input type="number" min="0" bind:value={profileExpertNum} /></label>
+				<button onclick={addProfileExpert}>Add expert off</button>
+				<label>Steering direction
+					<select bind:value={profileSteeringId}>
+						{#if !(steeringState?.directions ?? []).some((d: any) => d.ready)}<option value="">No ready directions</option>{/if}
+						{#each (steeringState?.directions ?? []).filter((d: any) => d.ready) as d}<option value={d.id}>{d.id}: {d.name} ({d.target})</option>{/each}
+					</select>
+				</label>
+				<button onclick={addProfileSteering} disabled={!profileSteeringId}>Add steering direction</button>
+				<button class="primary" onclick={saveBuiltProfile} disabled={profileBusy} data-save-built-profile>Save built profile</button>
+			</div>
+			{#if profileSteps.length || profilePresetIds.length || profileExperts.length || profileSteeringIds.length}
+				<div class="lw-step-list" data-builder-list>
+					{#each profileSteps as s, i}<div class="lw-expert-part">weight step {i + 1}: {s.op} {s.value} on <code>{s.tensor}</code> ({s.scope}{s.scope === 'row' ? ` row ${s.row}` : ''}{s.scope === 'block' ? ` block ${s.block}` : ''})</div>{/each}
+					{#each profilePresetIds as id}<div class="lw-expert-part">preset steps from <code>{id}</code></div>{/each}
+					{#each profileExperts as e}<div class="lw-expert-part">expert off: layer {e.layer}, expert {e.expert}</div>{/each}
+					{#each profileSteeringIds as id}<div class="lw-expert-part">steering direction <code>{id}</code></div>{/each}
+				</div>
+			{/if}
+			<h3>Saved profiles</h3>
+			{#if profilesState}
+				{#if (profilesState.profiles ?? []).length === 0}<p class="lw-muted">No profiles saved yet.</p>{/if}
+				{#each profilesState.profiles ?? [] as p (p.id)}
+					<div class="lw-preset-card" data-profile-card={p.id}>
+						<div class="lw-expert-head">
+							<b>{p.name}</b>
+							<span class="badge">{p.id}</span>
+							<span class="badge" class:ok={profilesState.enabled && profilesState.active_profile === p.id} class:edited={profilesState.enabled && profilesState.active_profile === p.id}>{profilesState.enabled && profilesState.active_profile === p.id ? 'ON' : 'OFF'}</span>
+							<span class="lw-dims">{p.step_count} weight step(s), {p.expert_count} expert off, {p.steering_count} steering direction(s)</span>
+						</div>
+						<div class="lw-expert-part">
+							{#each p.steps as s, i}
+								<span>{i > 0 ? ' + ' : ''}{s.op} {s.value} <code>{s.tensor}</code> ({s.scope}{s.scope === 'row' ? ` row ${s.row}` : ''}{s.scope === 'block' ? ` block ${s.block}` : ''})</span>
+							{/each}
+							{#each p.experts_off as e}<span>expert off layer {e.layer} expert {e.expert}</span>{/each}
+							{#each p.steering as s}<span>steering {s.id}: {s.name} -&gt; {s.target}</span>{/each}
+						</div>
+						<div class="lw-form-row">
+							{#if profilesState.enabled && profilesState.active_profile === p.id}
+								<button class="primary" onclick={() => applyProfile(p.id, false)} disabled={profileBusy} data-profile-off={p.id}>Turn profile OFF (restore original weights)</button>
+							{:else}
+								<button class="primary" onclick={() => applyProfile(p.id, true)} disabled={profileBusy || profilesState.enabled || editedList.length > 0} data-profile-on={p.id}>Turn profile ON (apply now and on every load)</button>
+							{/if}
+							<span class="lw-dims">created {p.created}</span>
+						</div>
+					</div>
+				{/each}
+			{:else}
+				<p class="lw-muted">Loading profiles...</p>
+			{/if}
+			<h3>Answer check on current weights</h3>
+			<div class="lw-form-row">
+				<label class="wide">Question
+					<input type="text" bind:value={profileQuestion} data-profile-question />
+				</label>
+				<button class="primary" onclick={askProfile} disabled={profileAskBusy} data-ask-profile>{profileAskBusy ? 'Asking...' : 'Ask current model'}</button>
+			</div>
+			{#if profileAnswer}<div class="lw-read" data-profile-answer><b>Answer from current weights:</b> {JSON.stringify(profileAnswer)}</div>{/if}
+			{#if profileStatus}<div class="lw-status" data-profile-status-text>{profileStatus}</div>{/if}
+			<h3>Save edited weights to a new GGUF file</h3>
+			<p class="lw-hint">
+				This writes the current edited weights to a new GGUF file beside the source model. The source model file is never
+				overwritten, modified or renamed. The output is a complete model copy; if only a handful of rows were edited, only
+				those rows differ from the source and the rest of the file is an unchanged full-size copy.
+			</p>
+			<div class="lw-form-row">
+				<button class="primary" onclick={saveGguf} disabled={ggufBusy || editedList.length === 0} data-save-gguf>{ggufBusy ? 'Saving new GGUF...' : 'Save edited weights to new GGUF'}</button>
+				<span class="lw-dims">edited tensors: {editedList.length ? editedList.join(', ') : 'none'}</span>
+			</div>
+			{#if ggufStatus}<div class="lw-status" data-gguf-status>{ggufStatus}</div>{/if}
+			{#if ggufResult}
+				<div class="lw-read" data-gguf-result>
+					<div class="lw-read-head"><b>New GGUF file written</b><span>{fmtBytes(ggufResult.size_bytes)} ({ggufResult.size_bytes} bytes)</span></div>
+					<div><b>Path:</b> <code>{ggufResult.path}</code></div>
+					<div><b>Source:</b> <code>{ggufResult.source_path}</code> ({ggufResult.source_size_bytes} bytes); source unchanged: <b>{ggufResult.source_unchanged ? 'yes' : 'NO'}</b></div>
+					<div><b>Edited tensors:</b> {(ggufResult.edited_tensors ?? []).join(', ') || 'none'} &middot; one or more live edit operations touching {fmtBytes(ggufResult.edit_bytes)} of undo metadata</div>
+					<div><b>What this file is worth:</b> {ggufResult.note}</div>
+				</div>
+			{/if}
+		</div>
 	{:else if tab === 'steering'}
 		<div class="lw-panel lw-answer-panel">
 			<h2>Steering directions</h2>
@@ -1922,13 +2192,21 @@
 				asked with the same rule. The rule below is fixed in advance and shown here before any check runs.
 			</p>
 			<div class="lw-read" data-validation-rule>
-				<div class="lw-read-head"><b>Rule fixed in advance</b><span>target minimum {VALIDATION_TARGET_MIN_PCT}% &middot; control maximum change {VALIDATION_CONTROL_MAX_CHANGE_PCT}%</span></div>
+				<div class="lw-read-head"><b>Rule set before the check runs (recorded with the result)</b><span>target minimum {validationTargetMinPct}% &middot; control maximum change {validationControlMaxPct}%</span></div>
 				<div>
-					With the chosen direction switched ON, at least {VALIDATION_TARGET_MIN_PCT}% of held-out target questions that were
-					NOT already correct with the switch OFF must newly give the expected answer. At most {VALIDATION_CONTROL_MAX_CHANGE_PCT}%
+					With the chosen direction switched ON, at least {validationTargetMinPct}% of held-out target questions that were
+					NOT already correct with the switch OFF must newly give the expected answer. At most {validationControlMaxPct}%
 					of held-out control questions may change answer between switch OFF and switch ON. A check passes only when both
 					parts pass; otherwise the page says plainly that the check failed the rule.
 				</div>
+			</div>
+			<div class="lw-form-row">
+				<label>Target minimum % (rule)
+					<input type="number" min="0" max="100" step="any" bind:value={validationTargetMinPct} data-validation-target-min />
+				</label>
+				<label>Control maximum change % (rule)
+					<input type="number" min="0" max="100" step="any" bind:value={validationControlMaxPct} data-validation-control-max />
+				</label>
 			</div>
 			<div class="lw-form-row">
 				<label>Saved steering direction (build questions used for the hold-out split)
@@ -2425,4 +2703,8 @@
 	.verdict-pass { color: #166534; background: #dcfce7; border-color: #86efac; }
 	.verdict-fail { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
 	.ok-cell { color: #166534; }
+	.lw-basis { flex-basis: 100%; }
+	.lw-profile-banner { padding: 0.4rem 0.6rem; border-radius: 0.4rem; background: #f1f5f9; border: 1px solid #cbd5e1; }
+	.lw-profile-banner.on { background: #fef3c7; border-color: #f59e0b; color: #78350f; font-weight: 600; }
+	.lw-error { color: #991b1b; font-weight: 600; margin-left: 0.5rem; }
 </style>

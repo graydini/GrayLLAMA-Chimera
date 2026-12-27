@@ -11,7 +11,13 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cerrno>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -57,16 +63,6 @@ struct undo_part {
     std::vector<uint8_t> old_bytes;
 };
 
-struct undo_op {
-    std::string description;
-    std::vector<undo_part> parts;
-    size_t bytes = 0;
-    std::string kind;      // "" | "preset" | "random" | "steering" | "expert"
-    std::string preset_id;
-    int expert_layer = -1;
-    int expert_index = -1;
-};
-
 struct preset_step {
     std::string tensor;
     std::string scope = "tensor";
@@ -76,6 +72,17 @@ struct preset_step {
     double value = 1.0;
     bool seeded = false;
     int64_t seed = 0;
+};
+
+struct undo_op {
+    std::string description;
+    std::vector<undo_part> parts;
+    size_t bytes = 0;
+    std::string kind;      // "" | "preset" | "random" | "steering" | "expert"
+    std::string preset_id;
+    int expert_layer = -1;
+    int expert_index = -1;
+    std::vector<preset_step> ops;
 };
 
 struct preset_def {
@@ -98,6 +105,15 @@ struct steering_def {
     json test = json::object();
     std::vector<std::string> questions;
     bool ready = false;
+};
+
+struct profile_def {
+    std::string id;
+    std::string name;
+    std::string created;
+    std::vector<preset_step> steps;
+    std::vector<std::pair<int, int>> experts_off;
+    std::vector<steering_def> steering;
 };
 
 struct expert_part {
@@ -253,6 +269,15 @@ struct server_live_weights::impl {
     json tensor_name_results = json::array();
     json validation_results = json::array();
 
+    // persistent edit profiles: saved definitions and the one active switch
+    std::vector<profile_def> profiles;
+    int profile_seq = 0;
+    bool profile_enabled = false;
+    std::string active_profile;
+    bool profile_applied_on_load = false;
+    bool profile_loaded = false;
+    std::string profile_error;
+
     static constexpr size_t MAX_UNDO_BYTES = 512ull * 1024ull * 1024ull;
 
     void reset_state() {
@@ -276,6 +301,13 @@ struct server_live_weights::impl {
         steering_enabled.clear();
         tensor_name_results = json::array();
         validation_results = json::array();
+        profiles.clear();
+        profile_seq = 0;
+        profile_enabled = false;
+        active_profile.clear();
+        profile_applied_on_load = false;
+        profile_loaded = false;
+        profile_error.clear();
     }
 
     void ensure_model(llama_model * model, const std::string & model_path) {
@@ -301,6 +333,7 @@ struct server_live_weights::impl {
         if (tensor_order.empty()) {
             throw std::runtime_error("the loaded model has no tensors");
         }
+        load_profiles_for_model(model, model_path);
     }
 
     void ensure_disk() {
@@ -660,9 +693,16 @@ struct server_live_weights::impl {
         for (const auto & b : backends) {
             backend_arr.push_back(b);
         }
+        std::error_code fsec;
+        const auto model_file_bytes = std::filesystem::file_size(cached_path, fsec);
         return json {
             {"model_path", model_path},
             {"model", std::filesystem::path(model_path).filename().string()},
+            {"model_file_bytes", fsec ? 0 : (uint64_t) model_file_bytes},
+            {"profile_enabled", profile_enabled},
+            {"active_profile", active_profile},
+            {"profile_applied_on_load", profile_applied_on_load},
+            {"profile_error", profile_error},
             {"tensor_count", tensor_order.size()},
             {"editable_tensor_count", n_editable},
             {"total_tensor_bytes", total_bytes},
@@ -1102,6 +1142,15 @@ struct server_live_weights::impl {
             undo_op u;
             u.description = op + " " + name + " (" + json_string(req, "scope", "tensor") + ")";
             u.bytes = sel.byte_count;
+            preset_step st;
+            st.tensor = name;
+            st.scope = json_string(req, "scope", "tensor");
+            st.row = json_int(req, "row", 0);
+            st.block = json_int(req, "block", 0);
+            st.op = op;
+            st.value = value;
+            if (op == "noise") { st.seeded = true; st.seed = (int64_t) seed; }
+            u.ops.push_back(st);
             undo_part part;
             part.name = name;
             part.byte_offset = sel.byte_start;
@@ -1506,6 +1555,7 @@ struct server_live_weights::impl {
         u.description = description;
         u.kind = kind;
         u.preset_id = preset_id;
+        u.ops = steps;
         for (const auto & r : rs) {
             undo_part part;
             part.name = r.s.tensor;
@@ -2414,6 +2464,328 @@ struct server_live_weights::impl {
         return json {{"ok", true}, {"results", validation_results}};
     }
 
+    static std::string profile_now_utc() {
+        std::time_t t = std::time(nullptr);
+        char buf[64];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S UTC", std::gmtime(&t));
+        return std::string(buf);
+    }
+    std::string profile_store_path() const {
+        if (cached_path.empty()) return "";
+        return cached_path + ".lw-profiles.json";
+    }
+    json steering_persist_json(const steering_def & s) const {
+        json a = json::array();
+        for (double d : s.a) a.push_back(d);
+        return json {{"id",s.id},{"name",s.name},{"inside",s.inside},{"outside",s.outside},
+            {"target",s.target},{"target_token",s.target_token},{"a",a},{"beta",s.beta},
+            {"measures",s.measures},{"test",s.test},{"questions",s.questions},{"ready",s.ready}};
+    }
+    steering_def steering_from_persist(const json & j) const {
+        steering_def s;
+        s.id = json_string(j, "id"); s.name = json_string(j, "name");
+        s.inside = json_string(j, "inside"); s.outside = json_string(j, "outside");
+        s.target = json_string(j, "target"); s.target_token = json_int(j, "target_token", -1);
+        s.beta = json_num(j, "beta", 0.0);
+        if (j.contains("measures")) s.measures = j.at("measures");
+        if (j.contains("test")) s.test = j.at("test");
+        if (j.contains("questions") && j.at("questions").is_array())
+            for (const auto & q : j.at("questions")) if (q.is_string()) s.questions.push_back(q.get<std::string>());
+        if (j.contains("a") && j.at("a").is_array())
+            for (const auto & x : j.at("a")) if (x.is_number()) s.a.push_back(x.get<double>());
+        s.ready = json_bool(j, "ready", true) && !s.a.empty();
+        return s;
+    }
+
+    profile_def profile_from_persist(const json & j) {
+        profile_def p;
+        p.id = json_string(j, "id"); p.name = json_string(j, "name"); p.created = json_string(j, "created");
+        if (j.contains("steps") && j.at("steps").is_array())
+            for (const auto & sj : j.at("steps")) p.steps.push_back(parse_step(sj));
+        if (j.contains("experts_off") && j.at("experts_off").is_array())
+            for (const auto & ej : j.at("experts_off")) p.experts_off.push_back({(int) json_int(ej, "layer", -1), (int) json_int(ej, "expert", -1)});
+        if (j.contains("steering") && j.at("steering").is_array())
+            for (const auto & sj : j.at("steering")) {
+                steering_def sd = steering_from_persist(sj);
+                if (sd.ready) p.steering.push_back(std::move(sd));
+            }
+        return p;
+    }
+    json profile_json(const profile_def & p) const {
+        json steps = json::array();
+        for (const auto & st : p.steps) steps.push_back(step_to_json(st));
+        json experts = json::array();
+        for (const auto & e : p.experts_off) experts.push_back(json {{"layer", e.first}, {"expert", e.second}});
+        json steer = json::array();
+        for (const auto & sd : p.steering)
+            steer.push_back(json {{"id", sd.id}, {"name", sd.name}, {"target", sd.target}, {"target_token", sd.target_token}, {"beta", sd.beta}, {"ready", sd.ready}});
+        return json {{"id", p.id}, {"name", p.name}, {"created", p.created}, {"steps", steps}, {"experts_off", experts}, {"steering", steer},
+            {"step_count", p.steps.size()}, {"expert_count", p.experts_off.size()}, {"steering_count", p.steering.size()}};
+    }
+    void save_profile_store() {
+        if (cached_path.empty()) return;
+        json arr = json::array();
+        for (const auto & p : profiles) {
+            json steps = json::array();
+            for (const auto & st : p.steps) steps.push_back(step_to_json(st));
+            json experts = json::array();
+            for (const auto & e : p.experts_off) experts.push_back(json {{"layer", e.first}, {"expert", e.second}});
+            json steer = json::array();
+            for (const auto & sd : p.steering) steer.push_back(steering_persist_json(sd));
+            arr.push_back(json {{"id", p.id}, {"name", p.name}, {"created", p.created}, {"steps", steps}, {"experts_off", experts}, {"steering", steer}});
+        }
+        const json root = json {{"version", 1}, {"enabled", profile_enabled}, {"active_profile", active_profile}, {"profiles", arr}};
+        const std::string path = profile_store_path();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) throw std::runtime_error("failed to write profile store: " + path);
+        f << root.dump(1);
+        f.close();
+        if (!f) throw std::runtime_error("failed to finish writing profile store: " + path);
+    }
+
+    void apply_profile_ops(llama_model * model, const std::string & model_path, const profile_def & p) {
+        if (!edited.empty() || !experts_off.empty() || !steering_enabled.empty() || !history.empty()) {
+            throw std::runtime_error("edited weights are present; turn all edits off before applying a persistent profile");
+        }
+        for (const auto & sd : p.steering) {
+            bool found = false;
+            for (auto & ex : steerings) if (ex.id == sd.id) { ex = sd; found = true; break; }
+            if (!found) steerings.push_back(sd);
+            if (sd.id.size() > 2 && sd.id[0] == 's') {
+                try { int n = std::stoi(sd.id.substr(1)); if (n > steering_seq) steering_seq = n; } catch (...) {}
+            }
+        }
+        if (!p.steps.empty()) {
+            size_t weights_out = 0;
+            apply_steps_tracked(p.steps, "profile: " + p.name, "profile", p.id, weights_out);
+        }
+        for (const auto & e : p.experts_off) action_expert_set(model, model_path, json {{"layer", e.first}, {"expert", e.second}, {"enabled", false}});
+        for (const auto & sd : p.steering) action_steering_toggle(model, model_path, json {{"id", sd.id}, {"enabled", true}});
+    }
+    void load_profiles_for_model(llama_model * model, const std::string & model_path) {
+        if (profile_loaded) return;
+        profile_loaded = true;
+        profile_applied_on_load = false;
+        profile_error.clear();
+        const std::string path = profile_store_path();
+        if (path.empty() || !std::filesystem::exists(path)) return;
+        try {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) throw std::runtime_error("cannot open profile store");
+            std::string text;
+            char buf[4096];
+            while (f.read(buf, sizeof(buf)) || f.gcount() > 0) text.append(buf, (size_t) f.gcount());
+            json root = json::parse(text);
+            if (!root.is_object()) throw std::runtime_error("profile store is not a JSON object");
+            profiles.clear();
+            if (root.contains("profiles") && root.at("profiles").is_array()) {
+                for (const auto & pj : root.at("profiles")) {
+                    profile_def p = profile_from_persist(pj);
+                    if (!p.id.empty() && !p.name.empty()) {
+                        profiles.push_back(std::move(p));
+                        const std::string & id = profiles.back().id;
+                        if (id.size() > 2 && id[0] == 'p' && id[1] == 'f') {
+                            try { int n = std::stoi(id.substr(2)); if (n > profile_seq) profile_seq = n; } catch (...) {}
+                        }
+                    }
+                }
+            }
+            profile_enabled = json_bool(root, "enabled", false);
+            active_profile = json_string(root, "active_profile");
+            if (profile_enabled && !active_profile.empty()) {
+                const profile_def * p = nullptr;
+                for (const auto & x : profiles) if (x.id == active_profile) { p = &x; break; }
+                if (!p) {
+                    profile_error = "saved active profile was not found; persistent edits are off";
+                    profile_enabled = false;
+                    active_profile.clear();
+                    save_profile_store();
+                } else {
+                    try {
+                        apply_profile_ops(model, model_path, *p);
+                        profile_applied_on_load = true;
+                    } catch (const std::exception & e) {
+                        profile_error = std::string("failed to apply saved profile on load: ") + e.what();
+                    }
+                }
+            }
+        } catch (const std::exception & e) {
+            profile_error = std::string("failed to read profile store: ") + e.what();
+        }
+    }
+
+    json action_profiles_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        json arr = json::array();
+        for (const auto & p : profiles) arr.push_back(profile_json(p));
+        std::string active_name;
+        for (const auto & p : profiles) if (p.id == active_profile) active_name = p.name;
+        return json {
+            {"profiles", arr}, {"enabled", profile_enabled}, {"active_profile", active_profile},
+            {"active_name", active_name}, {"applied_on_load", profile_applied_on_load},
+            {"error", profile_error}, {"store_path", profile_store_path()},
+        };
+    }
+    json action_profile_save(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string name = json_string(req, "name");
+        if (name.empty()) throw std::runtime_error("profile name is required");
+        profile_def p;
+        const std::string id = json_string(req, "id");
+        if (!id.empty()) {
+            bool found = false;
+            for (const auto & ex : profiles) if (ex.id == id) { found = true; p.created = ex.created; break; }
+            if (!found) throw std::runtime_error("unknown profile: " + id);
+            if (profile_enabled && active_profile == id) throw std::runtime_error("turn off the active profile before changing it");
+            p.id = id;
+        } else {
+            p.id = "pf" + std::to_string(++profile_seq);
+        }
+        p.name = name;
+        if (json_bool(req, "capture_current", false)) {
+            if (edited.empty()) throw std::runtime_error("no active edits to capture");
+            for (const auto & op : history) {
+                if (op.kind == "expert" && op.expert_layer >= 0 && op.expert_index >= 0) {
+                    p.experts_off.push_back({op.expert_layer, op.expert_index});
+                } else if (op.kind != "steering") {
+                    for (const auto & st : op.ops) p.steps.push_back(st);
+                }
+            }
+            for (const auto & sd : steerings) if (steering_enabled.count(sd.id)) p.steering.push_back(sd);
+        } else {
+            if (req.contains("steps") && req.at("steps").is_array()) {
+                for (const auto & sj : req.at("steps")) {
+                    preset_step st = parse_step(sj);
+                    if (st.op != "scale" && st.op != "add" && st.op != "set" && st.op != "zero" && st.op != "noise") throw std::runtime_error("unknown profile step op: " + st.op);
+                    ggml_tensor * t = find_tensor(st.tensor);
+                    if (!is_gpu_tensor(t)) throw std::runtime_error("profile step tensor is not on the GPU: " + st.tensor);
+                    double v = 0.0; uint64_t sd = 0;
+                    step_selection(t, st, &v, &sd);
+                    p.steps.push_back(std::move(st));
+                }
+            }
+            if (req.contains("preset_ids") && req.at("preset_ids").is_array()) {
+                for (const auto & pidj : req.at("preset_ids")) {
+                    if (!pidj.is_string()) continue;
+                    const std::string pid = pidj.get<std::string>();
+                    preset_def * pr = find_preset(pid);
+                    if (!pr) throw std::runtime_error("unknown preset: " + pid);
+                    for (const auto & st : pr->steps) p.steps.push_back(st);
+                }
+            }
+            if (req.contains("experts_off") && req.at("experts_off").is_array()) {
+                for (const auto & ej : req.at("experts_off")) p.experts_off.push_back({(int) json_int(ej, "layer", -1), (int) json_int(ej, "expert", -1)});
+            }
+            if (req.contains("steering_ids") && req.at("steering_ids").is_array()) {
+                for (const auto & sidj : req.at("steering_ids")) {
+                    if (!sidj.is_string()) continue;
+                    const std::string sid = sidj.get<std::string>();
+                    bool found = false;
+                    for (const auto & sd : steerings) if (sd.id == sid) { p.steering.push_back(sd); found = true; break; }
+                    if (!found) throw std::runtime_error("unknown steering direction: " + sid);
+                }
+            }
+        }
+        if (p.steps.empty() && p.experts_off.empty() && p.steering.empty()) throw std::runtime_error("profile has no edit operations");
+        if (p.created.empty()) p.created = profile_now_utc();
+        profile_def * existing = nullptr;
+        for (auto & ex : profiles) if (ex.id == p.id) { existing = &ex; break; }
+        if (existing) *existing = p; else profiles.push_back(p);
+        save_profile_store();
+        json pj = profile_json(p);
+        return json {{"profile", pj}, {"profiles", action_profiles_state(model, model_path)}};
+    }
+
+    json action_profile_apply(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        const bool enabled = json_bool(req, "enabled", true);
+        if (enabled) {
+            if (profile_enabled) throw std::runtime_error("a persistent edit profile is already ON; turn it off first");
+            const profile_def * p = nullptr;
+            for (const auto & x : profiles) if (x.id == id) { p = &x; break; }
+            if (!p) throw std::runtime_error("unknown profile: " + id);
+            apply_profile_ops(model, model_path, *p);
+            profile_enabled = true;
+            active_profile = p->id;
+            profile_applied_on_load = false;
+            profile_error.clear();
+            save_profile_store();
+            json st = action_profiles_state(model, model_path);
+            return json {{"changed", true}, {"enabled", true}, {"profile", profile_json(*p)}, {"profiles", st}};
+        }
+        const bool was_enabled = profile_enabled || !active_profile.empty();
+        json res = action_restore(model, model_path, json {{"all", true}});
+        profile_enabled = false;
+        active_profile.clear();
+        profile_applied_on_load = false;
+        profile_error.clear();
+        save_profile_store();
+        json st = action_profiles_state(model, model_path);
+        return json {{"changed", was_enabled || json_value(res, "changed", false)}, {"enabled", false}, {"profiles", st}};
+    }
+
+    json action_save_gguf(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        if (edited.empty()) throw std::runtime_error("there are no edited weights to save");
+        const std::filesystem::path src(cached_path);
+        struct stat st_before;
+        if (stat(src.c_str(), &st_before) != 0) throw std::runtime_error("cannot stat source model: " + cached_path);
+        std::time_t tt = std::time(nullptr);
+        char ts[32];
+        std::strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", std::gmtime(&tt));
+        const std::filesystem::path dir = src.parent_path();
+        const std::string stem = src.stem().string();
+        std::filesystem::path out;
+        int fd = -1;
+        for (int i = 0; i < 1000; i++) {
+            std::string fname = stem + "-live-edit-" + ts + (i ? ("-" + std::to_string(i)) : "") + ".gguf";
+            out = dir / fname;
+            if (std::filesystem::exists(out)) continue;
+            fd = open(out.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+            if (fd >= 0) { close(fd); break; }
+            if (errno == EEXIST) continue;
+            throw std::runtime_error("failed to create new output file: " + out.string());
+        }
+        if (fd < 0) throw std::runtime_error("could not choose a new output file name beside the source model");
+        // The model mmap is marked MADV_RANDOM for lazy loading. Stream host-mapped source tensor ranges
+        // sequentially so a full GGUF save reads with kernel readahead instead of one page fault at a time.
+        for (const auto & name : tensor_order) {
+            ggml_tensor * t = find_tensor(name);
+            if (!t || !t->data) continue;
+            if (t->buffer && ggml_backend_buffer_is_host(t->buffer)) {
+                const uintptr_t addr = (uintptr_t) t->data;
+                const uintptr_t base = addr & ~(uintptr_t) 4095;
+                size_t len = (size_t) (addr - base) + ggml_nbytes(t);
+                len = (len + 4095) & ~(size_t) 4095;
+                (void) madvise((void *) base, len, MADV_SEQUENTIAL);
+            }
+        }
+        try {
+            llama_model_save_to_file(model, out.c_str());
+        } catch (const std::exception & e) {
+            throw std::runtime_error("saving GGUF failed: " + std::string(e.what()) + " (new file path: " + out.string() + ")");
+        }
+        if (!std::filesystem::exists(out)) throw std::runtime_error("saving GGUF did not produce a file: " + out.string());
+        const uint64_t size_bytes = (uint64_t) std::filesystem::file_size(out);
+        if (size_bytes == 0) throw std::runtime_error("saved GGUF file is empty: " + out.string());
+        struct stat st_after;
+        bool source_unchanged = false;
+        if (stat(src.c_str(), &st_after) == 0) {
+            source_unchanged = st_before.st_size == st_after.st_size &&
+                st_before.st_mtim.tv_sec == st_after.st_mtim.tv_sec && st_before.st_mtim.tv_nsec == st_after.st_mtim.tv_nsec;
+        }
+        json tensors = json::array();
+        for (const auto & n : edited) tensors.push_back(n);
+        return json {
+            {"ok", true}, {"changed", false}, {"path", out.string()}, {"size_bytes", size_bytes},
+            {"source_path", cached_path}, {"source_size_bytes", (uint64_t) st_after.st_size},
+            {"source_unchanged", source_unchanged}, {"edited_tensors", tensors},
+            {"edited_tensor_count", edited.size()}, {"edit_bytes", history_bytes},
+            {"note", "This is a complete new model GGUF copied from the loaded model with the live edits baked in. If the edit is only a handful of rows, only those rows differ from the source; the rest of the file is a full-size copy."},
+        };
+    }
+
     json action_restore(llama_model * model, const std::string & model_path, const json & req) {
         ensure_model(model, model_path);
         const bool all = json_bool(req, "all", false);
@@ -2433,8 +2805,14 @@ struct server_live_weights::impl {
             active_random = false;
             active_random_steps.clear();
             steering_enabled.clear();
+            const bool had_profile = profile_enabled || !active_profile.empty();
+            profile_enabled = false;
+            active_profile.clear();
+            profile_applied_on_load = false;
+            profile_error.clear();
+            save_profile_store();
             return json {
-                {"changed", !names.empty()},
+                {"changed", !names.empty() || had_profile},
                 {"restored", names},
                 {"scope", "all"},
                 {"edited", edited.size()},
@@ -2450,6 +2828,7 @@ struct server_live_weights::impl {
             copy_disk_range_to_live(t, name, sel.byte_start, sel.byte_count);
             if (name == "output.weight") steering_enabled.clear();
             if (name.find("_exps.") != std::string::npos) experts_off.clear();
+            if (profile_enabled && edited.empty()) { profile_enabled = false; active_profile.clear(); profile_applied_on_load = false; save_profile_store(); }
             return json {
                 {"changed", true},
                 {"tensor", name},
@@ -2464,6 +2843,7 @@ struct server_live_weights::impl {
         edited.erase(name);
         if (name == "output.weight") steering_enabled.clear();
         if (name.find("_exps.") != std::string::npos) experts_off.clear();
+        if (profile_enabled && edited.empty()) { profile_enabled = false; active_profile.clear(); profile_applied_on_load = false; save_profile_store(); }
         return json {
             {"changed", true},
             {"tensor", name},
@@ -2514,6 +2894,12 @@ struct server_live_weights::impl {
             if (!still) {
                 edited.erase(part.name);
             }
+        }
+        if (profile_enabled && history.empty() && edited.empty()) {
+            profile_enabled = false;
+            active_profile.clear();
+            profile_applied_on_load = false;
+            save_profile_store();
         }
         return json {
             {"changed", true},
@@ -2605,6 +2991,18 @@ struct server_live_weights::impl {
         }
         if (action == "validation_note") {
             return action_validation_note(model, model_path, request);
+        }
+        if (action == "profiles_state") {
+            return action_profiles_state(model, model_path);
+        }
+        if (action == "profile_save") {
+            return action_profile_save(model, model_path, request);
+        }
+        if (action == "profile_apply") {
+            return action_profile_apply(model, model_path, request);
+        }
+        if (action == "save_gguf") {
+            return action_save_gguf(model, model_path, request);
         }
         throw std::runtime_error("unknown live-weights action: " + action);
     }

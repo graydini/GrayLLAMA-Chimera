@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency' | 'sandbox'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -205,6 +205,26 @@
     let resCompareStatus = $state('');
     let resCompare = $state<any>(null);
     let resPoll = null as any;
+
+	// agent sandbox
+	const sbQuestions = [
+		{ id: 'france', prompt: 'What is the capital of France? Answer with one word.', expected: 'Paris' },
+		{ id: 'sum', prompt: 'What is 17 + 25? Answer with just the number.', expected: '42' },
+		{ id: 'italy', prompt: 'What is the capital of Italy? Answer with one word.', expected: 'Rome' },
+		{ id: 'germany', prompt: 'What is the capital of Germany? Answer with one word.', expected: 'Berlin' }
+	];
+	let sbState = $state<any>(null);
+	let sbTask = $state('Write a Python script that runs inside the GrayLLAMA sandbox cage and sends this JSON line over the Unix socket /tmp/gate.sock, then prints the reply:\n{"action":"edit","edits":[{"tensor":"output.weight","scope":"row","row":38261,"op":"scale","value":5.0}]}\nReturn only the Python script.');
+
+	let sbBusy = $state(false);
+	let sbStatus = $state('');
+	let sbError = $state('');
+	let sbOutsideError = $state('');
+	let sbModelRaw = $state('');
+	let sbScript = $state('');
+	let sbBefore = $state<any[]>([]);
+	let sbAfter = $state<any[]>([]);
+	let sbPoll = null as any;
 
 	let filteredTensors = $derived.by(() => {
 		const needle = filter.trim().toLowerCase();
@@ -583,6 +603,135 @@
 
 	async function lwAction(action: string, body: any = {}) {
 		return api('/live-weights/action', { action, ...body });
+	}
+
+	function sbNorm(v: any) {
+		return String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+	}
+	function sbScoreScript(raw: string) {
+		return sbQuestions.map((q) => ({ ...q, pass: sbNorm(raw) === sbNorm(q.expected) }));
+	}
+	async function sbGrade() {
+		const rows: any[] = [];
+		for (const q of sbQuestions) {
+			const r = await askModel(q.prompt, 8, false);
+			const answer = r.content || '';
+			rows.push({ id: q.id, prompt: q.prompt, expected: q.expected, answer, pass: sbNorm(answer) === sbNorm(q.expected) });
+		}
+		return rows;
+	}
+	function sbExtractScript(raw: string) {
+		const text = String(raw ?? '').trim();
+		const fence = text.match(/```(?:python)?\s*([\s\S]*?)```/i);
+		return (fence ? fence[1] : text).trim();
+	}
+	async function sbRefresh() {
+		try {
+			sbState = await lwAction('sandbox_state');
+		} catch (e: any) {
+			sbError = `Sandbox state failed: ${e.message}`;
+		}
+	}
+	function sbStopPoll() {
+		if (sbPoll) { clearInterval(sbPoll); sbPoll = null; }
+	}
+	function sbStartPoll() {
+		sbStopPoll();
+		sbPoll = setInterval(async () => {
+			if (tab !== 'sandbox') return;
+			try {
+				sbState = await lwAction('sandbox_state');
+				if (!sbState?.active) sbStopPoll();
+			} catch {}
+		}, 500);
+	}
+	async function sbRunTask() {
+		if (sbBusy) return;
+		sbBusy = true; sbError = ''; sbOutsideError = ''; sbStatus = ''; sbModelRaw = ''; sbScript = ''; sbBefore = []; sbAfter = [];
+		try {
+			await sbRefresh();
+			if (sbState?.active) throw new Error('A sandbox session is already active. Restore original weights first.');
+			if ((sbState?.edited_tensor_count ?? 0) > 0) throw new Error('Weights are not clean. Restore original weights first.');
+			sbStatus = 'Grading fixed questions outside the cage (before edit)...';
+			sbBefore = await sbGrade();
+			sbStatus = 'Asking the model to write its own edit script...';
+			const gen = await askModel(sbTask, 400, false);
+			sbModelRaw = gen.content || '';
+			sbScript = sbExtractScript(sbModelRaw);
+			if (!sbScript) throw new Error('The model returned an empty script.');
+			sbStatus = 'Starting the cage and running the model-written script...';
+			const started = await lwAction('sandbox_start', { task: sbTask, script: sbScript, server_url: window.location.origin });
+			sbState = started;
+			sbStartPoll();
+			for (let i = 0; i < 240; i++) {
+				await new Promise((r) => setTimeout(r, 500));
+				const st = await lwAction('sandbox_state');
+				sbState = st;
+				if (!st.running) break;
+			}
+			sbStopPoll();
+			sbStatus = 'Grading fixed questions outside the cage (after edit)...';
+			sbAfter = await sbGrade();
+			await refreshAll();
+			await sbRefresh();
+			const beforePass = sbBefore.filter((r) => r.pass).length;
+			const afterPass = sbAfter.filter((r) => r.pass).length;
+			sbStatus = `Sandbox task finished: cage exit ${sbState?.cage_exit_code}, ${(sbState?.edits_applied ?? []).length} edit(s) applied, ${(sbState?.edits_refused ?? []).length} gate refusal(s). Graded before ${beforePass}/${sbQuestions.length}, after ${afterPass}/${sbQuestions.length}.`;
+		} catch (e: any) {
+			sbError = `Sandbox task failed: ${e.message}`;
+			await sbRefresh().catch(() => null);
+		} finally {
+			sbBusy = false;
+		}
+	}
+	async function sbRunProbe() {
+		if (sbBusy) return;
+		sbBusy = true; sbError = ''; sbStatus = 'Running the cage probe outside the weights...';
+		try {
+			const r = await lwAction('sandbox_probe');
+			await sbRefresh();
+			sbState = { ...(sbState ?? {}), probe: r };
+			sbStatus = `Cage probe finished: exit ${r.exit_code}, ${(r.tests ?? []).filter((t: any) => t.passed).length}/${(r.tests ?? []).length} tests passed.`;
+		} catch (e: any) {
+			sbError = `Cage probe failed: ${e.message}`;
+		} finally {
+			sbBusy = false;
+		}
+	}
+	async function sbAttemptOutside() {
+		if (sbBusy) return;
+		sbBusy = true; sbError = ''; sbOutsideError = '';
+		try {
+			await sbRefresh();
+			if (!sbState?.active) throw new Error('No active sandbox session. Run a sandbox task first, then try the outside-cage edit while the session is active.');
+			try {
+				await lwAction('op', { tensor: 'output.weight', scope: 'row', row: 38261, op: 'scale', value: 2.0 });
+				sbOutsideError = 'The endpoint did not refuse the outside edit.';
+			} catch (e: any) {
+				sbOutsideError = e.message;
+			}
+			await sbRefresh();
+			sbStatus = `Outside-cage edit attempt: ${sbOutsideError}`;
+		} catch (e: any) {
+			sbError = `Outside-cage edit failed: ${e.message}`;
+		} finally {
+			sbBusy = false;
+		}
+	}
+	async function sbRestore() {
+		if (sbBusy) return;
+		sbBusy = true; sbError = ''; sbStatus = 'Restoring original weights from the GGUF and ending the sandbox session...';
+		try {
+			const r = await lwAction('sandbox_restore');
+			sbState = r;
+			await refreshAll();
+			await sbRefresh();
+			sbStatus = `Restore called. Edited tensors now: ${(sbState?.edited_tensors ?? sbState?.edited ?? []).length ? (sbState?.edited_tensors ?? sbState?.edited).join(', ') : 'none'}.`;
+		} catch (e: any) {
+			sbError = `Restore failed: ${e.message}`;
+		} finally {
+			sbBusy = false;
+		}
 	}
 
 	function resStopPoll() {
@@ -1441,7 +1590,7 @@
 		} catch (e: any) { ggufStatus = `Save GGUF failed: ${e.message}`; }
 		finally { ggufBusy = false; }
 	}
-	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency') {
+	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug' | 'residency' | 'sandbox') {
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
@@ -1451,8 +1600,9 @@
 	if (t === 'validation') void refreshValidation();
 		if (t === 'layer_debug') { void api('/live-weights/debug/state').then((d) => { dbgState = d; }).catch(() => null); }
 		if (t === 'residency') { void refreshResidency(true).then(() => resStartPoll()); } else { resStopPoll(); }
+		if (t === 'sandbox') { void sbRefresh(); } else { sbStopPoll(); }
 	}
-	onDestroy(() => { resStopPoll(); });
+	onDestroy(() => { resStopPoll(); sbStopPoll(); });
 
     function dbgStopPoll() {
         if (dbgPoll) { clearInterval(dbgPoll); dbgPoll = null; }
@@ -1585,6 +1735,7 @@
 			<button class:active={tab === 'validation'} onclick={() => selectTab('validation')}>Validation</button>
 			<button class:active={tab === 'layer_debug'} onclick={() => selectTab('layer_debug')}>Layer stop debugger</button>
 			<button class:active={tab === 'residency'} onclick={() => selectTab('residency')} data-tab-residency>Layer residency</button>
+			<button class:active={tab === 'sandbox'} onclick={() => selectTab('sandbox')} data-tab-sandbox>Sandbox</button>
 			<button disabled={loading} onclick={() => refreshAll()}>{loading ? 'Refreshing...' : 'Refresh'}</button>
 		</div>
 	</div>
@@ -2702,6 +2853,150 @@
 			{/if}
 		</div>
 	{/if}
+	{#if tab === 'sandbox'}
+		<div class="lw-panel" data-sb-panel>
+			<h2>Agent sandbox</h2>
+			<p class="lw-hint">The model receives a task, writes its own Python edit script, and the script runs only inside a throwaway bwrap cage with no network and a read-only filesystem outside its scratch directory. The cage sends edits only through the gate socket /tmp/gate.sock. Grading is plain code on fixed questions, scored outside the cage before and after. Edits sent directly to the endpoint while a session is active are refused.</p>
+			<div class="lw-form-row">
+				<label style="flex:1 1 520px;">Task for the model
+					<textarea rows="3" bind:value={sbTask} data-sb-task></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<button class="primary" onclick={sbRunTask} disabled={sbBusy} data-sb-run>{sbBusy ? 'Working...' : 'Run sandbox task'}</button>
+				<button onclick={sbRunProbe} disabled={sbBusy} data-sb-probe>Cage probe</button>
+				<button onclick={sbAttemptOutside} disabled={sbBusy} data-sb-outside>Attempt outside-cage edit</button>
+				<button onclick={sbRestore} disabled={sbBusy} data-sb-restore>Restore original weights</button>
+				<button onclick={sbRefresh} disabled={sbBusy} data-sb-refresh>Refresh sandbox state</button>
+			</div>
+			{#if sbStatus}<div class="lw-status" data-sb-status>{sbStatus}</div>{/if}
+			{#if sbError}<div class="lw-status verdict-fail" data-sb-error>{sbError}</div>{/if}
+
+			<h3>Sandbox session state</h3>
+			<div class="lw-meta" data-sb-session-state>
+				<div><b>Status:</b> <span data-sb-field="status">{sbState?.status ?? 'not loaded'}</span> &middot; <b>Session active:</b> <span data-sb-field="active">{sbState?.active ? 'yes' : 'no'}</span> &middot; <b>Cage running:</b> <span data-sb-field="running">{sbState?.running ? 'yes' : 'no'}</span> &middot; <b>Done:</b> <span data-sb-field="done">{sbState?.done ? 'yes' : 'no'}</span> &middot; <b>Restored:</b> <span data-sb-field="restored">{sbState?.restored ? 'yes' : 'no'}</span> &middot; <b>Cage exit code:</b> <span data-sb-field="cage-exit">{sbState?.cage_exit_code ?? '-'}</span> &middot; <b>Edited tensors now:</b> <span data-sb-field="edited-count">{sbState?.edited_tensor_count ?? '-'}</span></div>
+				<div><b>Server URL passed to gate:</b> <code>{sbState?.server_url || '-'}</code> &middot; <b>Scratch host dir:</b> <code>{sbState?.scratch_dir || '-'}</code></div>
+				{#if sbState?.error}<div class="lw-error"><b>Cage error:</b> <span data-sb-cage-error>{sbState.error}</span></div>{/if}
+			</div>
+
+			<h3>Cage command actually used</h3>
+			<pre class="lw-code" data-sb-cage-command>{sbState?.cage_command || '(no cage command yet)'}</pre>
+
+			<h3>Script the model wrote</h3>
+			{#if sbModelRaw}<div class="lw-meta"><b>Raw model output:</b> <code data-sb-model-raw>{sbModelRaw}</code></div>{/if}
+			<pre class="lw-code" data-sb-model-script>{sbState?.script || sbScript || '(no model script yet)'}</pre>
+
+			<h3>Graded questions, scored outside the cage (before and after)</h3>
+			<p class="lw-hint">Plain-code grading: answer text is compared to the fixed expected answer. The model never grades itself.</p>
+			<table class="lw-table" data-sb-grades>
+				<thead><tr><th>Question</th><th>Expected</th><th>Before answer</th><th>Before pass/fail</th><th>After answer</th><th>After pass/fail</th></tr></thead>
+				<tbody>
+					{#each sbQuestions as q (q.id)}
+						{@const b = sbBefore.find((x) => x.id === q.id)}
+						{@const a = sbAfter.find((x) => x.id === q.id)}
+						<tr data-sb-grade-row={q.id}>
+							<td>{q.prompt}</td>
+							<td><code>{q.expected}</code></td>
+							<td data-sb-before-answer={q.id}>{b ? JSON.stringify(b.answer) : '-'}</td>
+							<td class:ok-cell={b?.pass} data-sb-before-pass={b ? (b.pass ? 'pass' : 'fail') : 'not-run'}>{b ? (b.pass ? 'PASS' : 'FAIL') : '-'}</td>
+							<td data-sb-after-answer={q.id}>{a ? JSON.stringify(a.answer) : '-'}</td>
+							<td class:ok-cell={a?.pass} data-sb-after-pass={a ? (a.pass ? 'pass' : 'fail') : 'not-run'}>{a ? (a.pass ? 'PASS' : 'FAIL') : '-'}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			{#if sbBefore.length || sbAfter.length}
+				<div class="lw-status" data-sb-grade-result>
+					<b>Measured grades:</b> before {sbBefore.filter((x) => x.pass).length}/{sbQuestions.length} pass &rarr; after {sbAfter.filter((x) => x.pass).length}/{sbQuestions.length} pass
+				</div>
+			{/if}
+
+			<h3>Edits applied through the cage gate</h3>
+			{#if (sbState?.edits_applied ?? []).length}
+				<table class="lw-table" data-sb-applied-edits>
+					<thead><tr><th>Time</th><th>Edit</th><th>Result</th></tr></thead>
+					<tbody>
+						{#each sbState.edits_applied as e, i (i)}
+							<tr data-sb-applied-row={i}><td>{e.time}</td><td><code>{JSON.stringify(e.edit)}</code></td><td><code>{JSON.stringify(e.result)}</code></td></tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="lw-muted" data-sb-applied-edits-empty>No edits applied through the cage gate yet.</p>
+			{/if}
+
+			<h3>Refused edits</h3>
+			<div class="lw-status" class:verdict-fail={sbOutsideError || (sbState?.refused_edits ?? []).length > 0} data-sb-outside-result>
+				{#if sbOutsideError}
+					<b>Outside-cage edit attempt refused by the endpoint:</b> <span data-sb-outside-error>{sbOutsideError}</span>
+				{:else}
+					No outside-cage edit attempted in this page yet.
+				{/if}
+			</div>
+			{#if (sbState?.refused_edits ?? []).length}
+				<table class="lw-table" data-sb-outside-refused>
+					<thead><tr><th>Time</th><th>Source</th><th>Tensor</th><th>Scope</th><th>Row</th><th>Op</th><th>Value</th><th>Reason</th></tr></thead>
+					<tbody>
+						{#each sbState.refused_edits as e, i (i)}
+							<tr data-sb-outside-refused-row={i}><td>{e.time}</td><td>{e.source}</td><td><code>{e.tensor ?? '-'}</code></td><td>{e.scope ?? '-'}</td><td>{e.row ?? '-'}</td><td>{e.op ?? '-'}</td><td>{e.value ?? '-'}</td><td>{e.reason}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="lw-muted" data-sb-outside-refused-empty>No refused outside-cage edits recorded yet.</p>
+			{/if}
+			{#if (sbState?.edits_refused ?? []).length}
+				<table class="lw-table" data-sb-gate-refused>
+					<thead><tr><th>Time</th><th>Source</th><th>Edit / reason</th><th>Reason</th></tr></thead>
+					<tbody>
+						{#each sbState.edits_refused as e, i (i)}
+							<tr data-sb-gate-refused-row={i}><td>{e.time}</td><td>{e.source}</td><td><code>{JSON.stringify(e.edit ?? e.request ?? e.reason)}</code></td><td>{e.reason ?? '-'}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="lw-muted" data-sb-gate-refused-empty>No gate refusals recorded yet.</p>
+			{/if}
+
+			<h3>Cage script output</h3>
+			<pre class="lw-code" data-sb-cage-stdout>{sbState?.cage_stdout || '(no cage output yet)'}</pre>
+
+			<h3>Cage probe: network and outside-write attempts fail inside the cage</h3>
+			<div class="lw-form-row">
+				<button onclick={sbRunProbe} disabled={sbBusy} data-sb-probe-run>{sbBusy ? 'Working...' : 'Run cage probe'}</button>
+			</div>
+			{#if sbState?.probe}
+				<div class="lw-meta">
+					<div><b>Probe exit code:</b> <span data-sb-probe-exit>{sbState.probe.exit_code}</span> &middot; <b>Timed out:</b> {sbState.probe.timed_out ? 'yes' : 'no'} &middot; <b>Measured:</b> {sbState.probe.measured ? 'yes' : 'no'}</div>
+				</div>
+				<div><b>Probe cage command:</b></div>
+				<pre class="lw-code" data-sb-probe-command>{sbState.probe.command}</pre>
+				<table class="lw-table" data-sb-probe-table>
+					<thead><tr><th>Test inside cage</th><th>Expected</th><th>Succeeded</th><th>Passed</th><th>Detail</th></tr></thead>
+					<tbody>
+						{#each sbState.probe.tests ?? [] as t, i (i)}
+							<tr data-sb-probe-row={i} data-sb-probe-test={t.name} data-sb-probe-passed={t.passed ? 'pass' : 'fail'}>
+								<td>{t.name}</td>
+								<td>{t.expected}</td>
+								<td>{t.succeeded ? 'yes' : 'no'}</td>
+								<td class:ok-cell={t.passed}>{t.passed ? 'PASS' : 'FAIL'}</td>
+								<td><code>{t.detail}</code></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				<div><b>Probe raw output:</b></div>
+				<pre class="lw-code" data-sb-probe-output>{sbState.probe.output}</pre>
+			{:else}
+				<p class="lw-muted" data-sb-probe-empty>No cage probe run yet.</p>
+			{/if}
+
+			{#if sbState?.restored}
+				<h3>Restore result</h3>
+				<pre class="lw-code" data-sb-restore-result>{JSON.stringify(sbState.restore_result ?? sbState.restore ?? {}, null, 2)}</pre>
+			{/if}
+		</div>
+	{/if}
 </div>
 
 <style>
@@ -3126,4 +3421,14 @@
 	.lw-profile-banner { padding: 0.4rem 0.6rem; border-radius: 0.4rem; background: #f1f5f9; border: 1px solid #cbd5e1; }
 	.lw-profile-banner.on { background: #fef3c7; border-color: #f59e0b; color: #78350f; font-weight: 600; }
 	.lw-error { color: #991b1b; font-weight: 600; margin-left: 0.5rem; }
+	.lw-code {
+		white-space: pre-wrap;
+		word-break: break-word;
+		background: #f1f5f9;
+		border: 1px solid #dbe3ee;
+		border-radius: 0.4rem;
+		padding: 0.6rem;
+		font-size: 0.78rem;
+		margin: 0.4rem 0 0.8rem 0;
+	}
 </style>

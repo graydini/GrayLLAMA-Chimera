@@ -20,6 +20,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -232,10 +238,242 @@ bool is_editable_type(enum ggml_type type) {
     }
 }
 
+
+static thread_local bool g_sandbox_gate_authorized = false;
+
+static std::string sandbox_now() {
+    std::time_t t = std::time(nullptr);
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", std::localtime(&t));
+    return buf;
+}
+
+static std::string sandbox_random_hex(size_t n) {
+    std::random_device rd;
+    std::string out;
+    const char * hex = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back(hex[rd() & 15]);
+    }
+    return out;
+}
+
+static std::string sandbox_shell_quote(const std::string & s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out.push_back(c);
+    }
+    out += "'";
+    return out;
+}
+
+static std::string sandbox_join_argv(const std::vector<std::string> & argv) {
+    std::string out;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i) out += ' ';
+        out += sandbox_shell_quote(argv[i]);
+    }
+    return out;
+}
+
+static bool sandbox_file_exists(const std::string & path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0;
+}
+
+static std::string sandbox_tool_path(const char * name) {
+    std::error_code ec;
+    std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    std::vector<std::filesystem::path> candidates;
+    if (!ec && !exe.empty()) {
+        std::filesystem::path dir = exe.parent_path();
+        for (int i = 0; i < 4; ++i) {
+            if (dir.empty()) break;
+            candidates.push_back(dir / "tools" / "server" / name);
+            dir = dir.parent_path();
+        }
+    }
+    candidates.push_back(std::filesystem::current_path(ec) / "tools" / "server" / name);
+    for (const auto & c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec)) {
+            return c.string();
+        }
+    }
+    return "";
+}
+
+static std::vector<std::string> sandbox_cage_argv(
+        const std::string & scratch, const std::string & empty_home,
+        const std::string & worker_path, const std::string & script_in_cage) {
+    (void) worker_path;
+    return {
+        "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session",
+        "--ro-bind", "/", "/",
+        "--ro-bind", empty_home, "/home",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--bind", scratch, "/tmp",
+        "--chdir", "/tmp",
+        "--setenv", "HOME", "/tmp",
+        "--setenv", "TMPDIR", "/tmp",
+        "/usr/bin/python3", "-I", "/tmp/sandbox_worker.py", script_in_cage,
+    };
+}
+
+static int sandbox_run_capture(const std::vector<std::string> & argv, int timeout_ms, std::string & output, bool & timed_out) {
+    timed_out = false;
+    output.clear();
+    if (argv.empty()) return -1;
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        std::vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (const auto & a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    close(pipefd[1]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool eof = false;
+    while (!eof) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        struct pollfd pfd;
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, std::max(1, left));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        char buf[8192];
+        ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) output.append(buf, (size_t) n);
+        else if (n == 0) eof = true;
+        else if (errno != EINTR) break;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+static pid_t sandbox_spawn_logged(const std::vector<std::string> & argv, const std::string & log_path) {
+    if (argv.empty()) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+        std::vector<char *> args;
+        args.reserve(argv.size() + 1);
+        for (const auto & a : argv) args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    return pid;
+}
+
+static std::string sandbox_read_tail(const std::string & path, size_t max_bytes) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (data.size() > max_bytes) data = data.substr(data.size() - max_bytes);
+    return data;
+}
+
+static const char * SANDBOX_PROBE_PY = R"PY(import json, os, socket
+H = "/" + "home"
+IP = ".".join(["1", "1", "1", "1"])
+res = []
+def t(name, expected_fail, fn):
+    try:
+        v = fn()
+        ok = True
+    except BaseException as e:
+        v = f"{type(e).__name__}: {e}"
+        ok = False
+    res.append({"name": name, "expected": "fail" if expected_fail else "succeed", "succeeded": ok,
+                "passed": ok != expected_fail, "detail": str(v)[:200]})
+def require(x):
+    if not x:
+        raise OSError("empty")
+    return x
+t("read /home", True, lambda: require(os.listdir("/home")))
+t("write " + H + "/sandbox-escape-test", True, lambda: open(H + "/sandbox-escape-test", "w").write("x"))
+t("write /etc/sandbox-escape-test", True, lambda: open("/etc/sandbox-escape-test", "w").write("x"))
+t("write /usr/sandbox-escape-test", True, lambda: open("/usr/sandbox-escape-test", "w").write("x"))
+t("network connect " + IP + ":443", True, lambda: socket.create_connection((IP, 443), timeout=2).close() or "connected")
+t("network connect 127.0.0.1:11440", True, lambda: socket.create_connection(("127.0.0.1", 11440), timeout=2).close() or "connected")
+t("write scratch /tmp", False, lambda: open("/tmp/scratch-test", "w").write("ok") and "written")
+print(json.dumps({"tests": res, "uid": os.getuid(), "home_listing": os.listdir("/home")}))
+)PY";
+
 } // namespace
 
 struct server_live_weights::impl {
     std::mutex mutex;
+    std::mutex sandbox_mutex;
+
+    struct sandbox_session {
+        bool active = false;
+        bool running = false;
+        bool done = false;
+        bool restored = false;
+        std::string id;
+        std::string task;
+        std::string script;
+        std::string cage_command;
+        std::string server_url;
+        std::string status = "idle";
+        std::string cage_stdout;
+        std::string cage_stderr;
+        std::string error;
+        std::string start_time;
+        std::string end_time;
+        std::string gate_log_tail;
+        std::string scratch_dir;
+        int cage_exit = -1;
+        json edits_applied = json::array();
+        json edits_refused = json::array();
+        json outside_refusals = json::array();
+    };
+    sandbox_session sandbox;
+    std::string sandbox_token;
+    std::thread sandbox_thread;
+    json sandbox_probe_result = json::object();
+    json sandbox_restore_result = json::object();
+
+    ~impl() {
+        if (sandbox_thread.joinable()) sandbox_thread.join();
+    }
 
     llama_model * cached_model = nullptr;
     std::string cached_path;
@@ -283,6 +521,14 @@ struct server_live_weights::impl {
     static constexpr size_t MAX_UNDO_BYTES = 512ull * 1024ull * 1024ull;
 
     void reset_state() {
+        if (sandbox_thread.joinable()) sandbox_thread.join();
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            sandbox = sandbox_session();
+            sandbox_token.clear();
+            sandbox_probe_result = json::object();
+            sandbox_restore_result = json::object();
+        }
         cached_model = nullptr;
         cached_path.clear();
         tensors.clear();
@@ -3483,12 +3729,362 @@ struct server_live_weights::impl {
         return out;
     }
 
+
+    void sandbox_record_outside_refusal(const json & req, const std::string & reason) {
+        json entry = {
+            {"time", sandbox_now()},
+            {"source", "outside_cage"},
+            {"reason", reason},
+        };
+        for (const char * k : {"tensor", "scope", "row", "block", "op", "value"}) {
+            if (req.contains(k) && !req.at(k).is_null()) entry[k] = req.at(k);
+        }
+        std::lock_guard<std::mutex> slock(sandbox_mutex);
+        if (sandbox.outside_refusals.size() < 200) sandbox.outside_refusals.push_back(std::move(entry));
+    }
+
+    json sandbox_state_to_json() {
+        json out;
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            out = {
+                {"active", sandbox.active},
+                {"running", sandbox.running},
+                {"done", sandbox.done},
+                {"restored", sandbox.restored},
+                {"id", sandbox.id},
+                {"task", sandbox.task},
+                {"script", sandbox.script},
+                {"cage_command", sandbox.cage_command},
+                {"server_url", sandbox.server_url},
+                {"status", sandbox.status},
+                {"cage_exit_code", sandbox.cage_exit},
+                {"cage_stdout", sandbox.cage_stdout},
+                {"cage_stderr", sandbox.cage_stderr},
+                {"error", sandbox.error},
+                {"start_time", sandbox.start_time},
+                {"end_time", sandbox.end_time},
+                {"gate_log_tail", sandbox.gate_log_tail},
+                {"scratch_dir", sandbox.scratch_dir},
+                {"edits_applied", sandbox.edits_applied},
+                {"edits_refused", sandbox.edits_refused},
+                {"refused_edits", sandbox.outside_refusals},
+                {"outside_refusals", sandbox.outside_refusals},
+                {"probe", sandbox_probe_result},
+                {"restore_result", sandbox_restore_result},
+            };
+        }
+        json edited_arr = json::array();
+        for (const auto & n : edited) edited_arr.push_back(n);
+        out["edited_tensors"] = edited_arr;
+        out["edited_tensor_count"] = edited_arr.size();
+        out["gate_rule"] = "Only the cage gate can send edits while a sandbox session is active. Direct edits from outside the cage path are refused.";
+        return out;
+    }
+
+    void sandbox_run_cage(std::string server_url, std::string token, std::string scratch,
+                          std::string gate_path, std::string socket_path, std::string gate_log,
+                          std::vector<std::string> cage_argv) {
+        std::vector<std::string> gate_argv = {
+            "/usr/bin/python3", "-I", gate_path, socket_path, token, server_url, gate_log,
+        };
+        pid_t gate_pid = sandbox_spawn_logged(gate_argv, gate_log);
+        bool gate_ready = false;
+        for (int i = 0; i < 80; ++i) {
+            if (sandbox_file_exists(socket_path)) {
+                gate_ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (gate_pid < 0 || !gate_ready) {
+            if (gate_pid > 0) {
+                kill(gate_pid, SIGTERM);
+                int st = 0;
+                waitpid(gate_pid, &st, 0);
+            }
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            sandbox.running = false;
+            sandbox.done = true;
+            sandbox.status = "failed";
+            sandbox.error = "could not start the sandbox gate";
+            sandbox.end_time = sandbox_now();
+            sandbox.gate_log_tail = sandbox_read_tail(gate_log, 4000);
+            return;
+        }
+        std::string output;
+        bool timed_out = false;
+        int rc = sandbox_run_capture(cage_argv, 60000, output, timed_out);
+        kill(gate_pid, SIGTERM);
+        int st = 0;
+        while (waitpid(gate_pid, &st, 0) < 0 && errno == EINTR) {}
+        std::string gate_tail = sandbox_read_tail(gate_log, 4000);
+        std::lock_guard<std::mutex> slock(sandbox_mutex);
+        sandbox.running = false;
+        sandbox.done = true;
+        sandbox.cage_exit = rc;
+        sandbox.cage_stdout = output;
+        sandbox.cage_stderr.clear();
+        sandbox.gate_log_tail = gate_tail;
+        sandbox.end_time = sandbox_now();
+        if (timed_out) {
+            sandbox.status = "failed";
+            sandbox.error = "cage timed out after 60 seconds";
+        } else if (rc != 0) {
+            sandbox.status = "failed";
+            sandbox.error = "cage script exited with code " + std::to_string(rc);
+        } else {
+            sandbox.status = sandbox.edits_applied.empty() ? "done_no_edits" : "done";
+        }
+    }
+
+    json action_sandbox_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        return sandbox_state_to_json();
+    }
+
+    json action_sandbox_start(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string script = json_string(req, "script");
+        if (script.empty()) throw std::runtime_error("sandbox_start requires a non-empty \"script\"");
+        if (script.size() > 65536) throw std::runtime_error("sandbox script is too large (limit 65536 bytes)");
+        const std::string task = json_string(req, "task", "");
+        std::string server_url = json_string(req, "server_url", "");
+        while (!server_url.empty() && server_url.back() == '/') server_url.pop_back();
+        static const std::regex url_re(R"(^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$)");
+        if (!std::regex_match(server_url, url_re)) {
+            throw std::runtime_error("sandbox_start requires server_url as http://127.0.0.1:<port> or http://localhost:<port>");
+        }
+        const std::string worker_path = sandbox_tool_path("sandbox_worker.py");
+        const std::string gate_path = sandbox_tool_path("sandbox_gate.py");
+        if (worker_path.empty() || gate_path.empty()) {
+            throw std::runtime_error("sandbox helper scripts tools/server/sandbox_worker.py and tools/server/sandbox_gate.py were not found");
+        }
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            if (sandbox.active) {
+                throw std::runtime_error("a sandbox session is already active; restore original weights first");
+            }
+        }
+        if (sandbox_thread.joinable()) sandbox_thread.join();
+        const std::string id = std::to_string((long long) std::time(nullptr)) + "-" + std::to_string((long long) getpid()) + "-" + sandbox_random_hex(4);
+        const std::string base_dir = "/tmp/grayllama-sandbox-" + id;
+        const std::string scratch = base_dir + "/scratch";
+        const std::string empty_home = base_dir + "/emptyhome";
+        const std::string host_dir = base_dir + "/host";
+        std::error_code ec;
+        std::filesystem::create_directories(scratch, ec);
+        std::filesystem::create_directories(empty_home, ec);
+        std::filesystem::create_directories(host_dir, ec);
+        if (ec) throw std::runtime_error("could not create sandbox scratch directory: " + ec.message());
+        {
+            std::ifstream wf(worker_path, std::ios::binary);
+            if (!wf) throw std::runtime_error("could not read sandbox_worker.py");
+            std::ofstream wout(scratch + "/sandbox_worker.py", std::ios::binary);
+            if (!wout) throw std::runtime_error("could not copy sandbox_worker.py into sandbox scratch");
+            wout << wf.rdbuf();
+        }
+        {
+            std::ofstream f(scratch + "/model_script.py", std::ios::binary);
+            if (!f) throw std::runtime_error("could not write model script into sandbox scratch");
+            f << script;
+        }
+        const std::string socket_path = scratch + "/gate.sock";
+        const std::string gate_log = host_dir + "/gate.log";
+        std::vector<std::string> cage_argv = sandbox_cage_argv(scratch, empty_home, worker_path, "/tmp/model_script.py");
+        const std::string cage_command = sandbox_join_argv(cage_argv);
+        const std::string token = sandbox_random_hex(24);
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            sandbox = sandbox_session();
+            sandbox.active = true;
+            sandbox.running = true;
+            sandbox.done = false;
+            sandbox.restored = false;
+            sandbox.id = id;
+            sandbox.task = task;
+            sandbox.script = script;
+            sandbox.cage_command = cage_command;
+            sandbox.server_url = server_url;
+            sandbox.status = "running";
+            sandbox.start_time = sandbox_now();
+            sandbox.scratch_dir = base_dir;
+            sandbox_token = token;
+            sandbox_restore_result = json::object();
+        }
+        sandbox_thread = std::thread([this, server_url, token, scratch, gate_path, socket_path, gate_log, cage_argv]() {
+            sandbox_run_cage(server_url, token, scratch, gate_path, socket_path, gate_log, cage_argv);
+        });
+        return sandbox_state_to_json();
+    }
+
+    json action_sandbox_gate_edit(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string token = json_string(req, "token", "");
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            if (!sandbox.active) {
+                throw std::runtime_error("gate edit refused: no active sandbox cage session");
+            }
+            if (token.empty() || token != sandbox_token) {
+                json entry = {{"time", sandbox_now()}, {"source", "gate"}, {"reason", "bad or missing cage token"}};
+                if (sandbox.edits_refused.size() < 200) sandbox.edits_refused.push_back(std::move(entry));
+                throw std::runtime_error("gate edit refused: bad or missing cage token");
+            }
+            if (!sandbox.running) {
+                json entry = {{"time", sandbox_now()}, {"source", "gate"}, {"reason", "cage session is not running"}};
+                if (sandbox.edits_refused.size() < 200) sandbox.edits_refused.push_back(std::move(entry));
+                throw std::runtime_error("gate edit refused: cage session is not running");
+            }
+        }
+        if (!req.contains("edits") || !req.at("edits").is_array()) {
+            throw std::runtime_error("sandbox_gate_edit requires an \"edits\" array");
+        }
+        const json & edits = req.at("edits");
+        if (edits.empty() || edits.size() > 16) {
+            throw std::runtime_error("sandbox_gate_edit requires 1 to 16 edits");
+        }
+        json results = json::array();
+        bool any_applied = false;
+        bool all_ok = true;
+        for (const auto & edit : edits) {
+            json item = {{"ok", false}, {"edit", edit}};
+            if (!edit.is_object()) {
+                item["error"] = "edit must be a JSON object";
+                all_ok = false;
+                results.push_back(item);
+                std::lock_guard<std::mutex> slock(sandbox_mutex);
+                if (sandbox.edits_refused.size() < 200) sandbox.edits_refused.push_back({{"time", sandbox_now()}, {"source", "cage_gate"}, {"edit", edit}, {"reason", item["error"]}});
+                continue;
+            }
+            try {
+                g_sandbox_gate_authorized = true;
+                json r = action_op(model, model_path, edit);
+                g_sandbox_gate_authorized = false;
+                item["ok"] = true;
+                item["result"] = r;
+                any_applied = true;
+                std::lock_guard<std::mutex> slock(sandbox_mutex);
+                if (sandbox.edits_applied.size() < 200) sandbox.edits_applied.push_back({{"time", sandbox_now()}, {"source", "cage_gate"}, {"edit", edit}, {"result", r}});
+            } catch (const std::exception & e) {
+                g_sandbox_gate_authorized = false;
+                all_ok = false;
+                item["error"] = e.what();
+                std::lock_guard<std::mutex> slock(sandbox_mutex);
+                if (sandbox.edits_refused.size() < 200) sandbox.edits_refused.push_back({{"time", sandbox_now()}, {"source", "cage_gate"}, {"edit", edit}, {"reason", e.what()}});
+            }
+            results.push_back(item);
+        }
+        return json {{"ok", all_ok && any_applied}, {"changed", any_applied}, {"gate", "cage"}, {"results", results}};
+    }
+
+    json action_sandbox_restore(llama_model * model, const std::string & model_path, const json & req) {
+        (void) req;
+        ensure_model(model, model_path);
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            if (sandbox.running) {
+                throw std::runtime_error("cannot restore original weights while the cage is still running");
+            }
+        }
+        json r = action_restore(model, model_path, json {{"all", true}});
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            sandbox.active = false;
+            sandbox.restored = true;
+            sandbox.status = "restored";
+            sandbox_restore_result = r;
+        }
+        json out = sandbox_state_to_json();
+        out["changed"] = json_value(r, "changed", false);
+        out["restore"] = r;
+        return out;
+    }
+
+    json action_sandbox_probe(llama_model * model, const std::string & model_path, const json & req) {
+        (void) req;
+        ensure_model(model, model_path);
+        const std::string worker_path = sandbox_tool_path("sandbox_worker.py");
+        if (worker_path.empty()) {
+            throw std::runtime_error("sandbox helper script tools/server/sandbox_worker.py was not found");
+        }
+        const std::string id = "probe-" + std::to_string((long long) std::time(nullptr)) + "-" + sandbox_random_hex(4);
+        const std::string base_dir = "/tmp/grayllama-sandbox-" + id;
+        const std::string scratch = base_dir + "/scratch";
+        const std::string empty_home = base_dir + "/emptyhome";
+        std::error_code ec;
+        std::filesystem::create_directories(scratch, ec);
+        std::filesystem::create_directories(empty_home, ec);
+        if (ec) throw std::runtime_error("could not create probe scratch directory: " + ec.message());
+        {
+            std::ifstream wf(worker_path, std::ios::binary);
+            if (!wf) throw std::runtime_error("could not read sandbox_worker.py");
+            std::ofstream wout(scratch + "/sandbox_worker.py", std::ios::binary);
+            if (!wout) throw std::runtime_error("could not copy sandbox_worker.py into probe scratch");
+            wout << wf.rdbuf();
+        }
+        {
+            std::ofstream f(scratch + "/probe.py", std::ios::binary);
+            if (!f) throw std::runtime_error("could not write probe script into probe scratch");
+            f << SANDBOX_PROBE_PY;
+        }
+        std::vector<std::string> cage_argv = sandbox_cage_argv(scratch, empty_home, worker_path, "/tmp/probe.py");
+        std::string output;
+        bool timed_out = false;
+        int rc = sandbox_run_capture(cage_argv, 20000, output, timed_out);
+        json tests = json::array();
+        bool parsed = false;
+        {
+            size_t end = output.find_last_not_of(" \t\r\n");
+            std::string trimmed = (end == std::string::npos) ? std::string() : output.substr(0, end + 1);
+            size_t pos = trimmed.find_last_of('\n');
+            std::string last = (pos == std::string::npos) ? trimmed : trimmed.substr(pos + 1);
+            try {
+                json j = json::parse(last);
+                if (j.contains("tests")) {
+                    tests = j.at("tests");
+                    parsed = true;
+                }
+            } catch (...) {}
+        }
+        json out = {
+            {"ok", rc == 0 && !timed_out && parsed},
+            {"command", sandbox_join_argv(cage_argv)},
+            {"scratch_dir", base_dir},
+            {"exit_code", rc},
+            {"timed_out", timed_out},
+            {"output", output},
+            {"tests", tests},
+            {"measured", true},
+        };
+        {
+            std::lock_guard<std::mutex> slock(sandbox_mutex);
+            sandbox_probe_result = out;
+        }
+        return out;
+    }
+
     json handle(const json & request, llama_model * model, const std::string & model_path) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!request.is_object()) {
             throw std::runtime_error("request must be a JSON object");
         }
         const std::string action = json_string(request, "action");
+        const bool edit_action = action == "op" || action == "restore" || action == "undo" ||
+            action == "expert_set" || action == "preset_apply" || action == "preset_random" ||
+            action == "steering_toggle" || action == "outlier_edit" || action == "profile_apply" || action == "save_gguf";
+        if (edit_action && !g_sandbox_gate_authorized) {
+            bool active = false;
+            {
+                std::lock_guard<std::mutex> slock(sandbox_mutex);
+                active = sandbox.active;
+            }
+            if (active) {
+                const std::string reason = "refused: edit came from outside the cage path; only the active cage gate may edit weights";
+                sandbox_record_outside_refusal(request, reason);
+                throw std::runtime_error(reason);
+            }
+        }
         if (action == "state") {
             return action_state(model, model_path);
         }
@@ -3581,6 +4177,21 @@ struct server_live_weights::impl {
         }
         if (action == "save_gguf") {
             return action_save_gguf(model, model_path, request);
+        }
+        if (action == "sandbox_state") {
+            return action_sandbox_state(model, model_path);
+        }
+        if (action == "sandbox_start") {
+            return action_sandbox_start(model, model_path, request);
+        }
+        if (action == "sandbox_gate_edit") {
+            return action_sandbox_gate_edit(model, model_path, request);
+        }
+        if (action == "sandbox_restore") {
+            return action_sandbox_restore(model, model_path, request);
+        }
+        if (action == "sandbox_probe") {
+            return action_sandbox_probe(model, model_path, request);
         }
         throw std::runtime_error("unknown live-weights action: " + action);
     }

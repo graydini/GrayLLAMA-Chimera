@@ -4579,7 +4579,7 @@ private:
                     const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo" ||
                         lw_action == "expert_set" || lw_action == "preset_apply" || lw_action == "preset_random" || lw_action == "steering_toggle" ||
                         lw_action == "outlier_edit" || lw_action == "profile_apply" || lw_action == "save_gguf" ||
-                        lw_action == "residency_set";
+                        lw_action == "residency_set" || lw_action == "sandbox_gate_edit" || lw_action == "sandbox_restore";
                     bool any_busy = false;
                     if (lw_mutates) {
                         for (auto & slot : slots) {

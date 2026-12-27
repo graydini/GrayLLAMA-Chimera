@@ -35,14 +35,23 @@
 	let value = $state(2);
 	let seed = $state('');
 
-	let question = $state('What is the capital of France? Answer with one word.');
-	let newAnswer = $state('London');
+	let question = $state('Which food comes from a chicken? Answer with one word.');
+	let newAnswer = $state('House');
+	let answerTensor = $state('output.weight');
 	let baselineAnswer = $state('');
 	let currentAnswer = $state('');
 	let answerLog = $state<string[]>([]);
 	let answerBusy = $state(false);
 	let answerStatus = $state('');
 	let answerUndoCount = $state(0);
+	let targetProbes = $state<any[]>([]);
+	let targetSummary = $state<any>(null);
+	let probeQuestions = $state(`What is the capital of France? Answer with one word. => Paris
+What is 17 + 25? Answer with just the number. => 42
+What is the capital of Italy? Answer with one word. => Rome
+What is the capital of Germany? Answer with one word. => Berlin
+What is the capital of Spain? Answer with one word. => Madrid
+What is 2 + 2? Answer with just the number. => 4`);
 	let modelId = $state('');
 
 	// expert pruning
@@ -87,6 +96,36 @@
 	let steerBefore = $state('');
 	let steerAfter = $state('');
 	let steerCurrent = $state('');
+
+	// orthogonalized hidden-state steering
+	let orthoAName = $state('UK sentences');
+	let orthoBName = $state('France sentences');
+	let orthoA = $state(`You are in the United Kingdom. The capital is London.
+You are in the United Kingdom. The River Thames is in London.
+You are in the United Kingdom. London is in England.`);
+	let orthoB = $state(`You are in France. The capital is Paris.
+You are in France. The River Seine is in Paris.
+You are in France. Paris is in France.`);
+	let orthoOtherA = $state(`You are in Italy. The capital is Rome.
+You are in Italy. The Colosseum is in Rome.`);
+	let orthoOtherB = $state(`You are in Germany. The capital is Berlin.
+You are in Germany. The Brandenburg Gate is in Berlin.`);
+	let orthoTarget = $state('London');
+	let orthoLow = $state(2);
+	let orthoHigh = $state(4);
+	let orthoStrength = $state(2);
+	let orthoProbeQuestions = $state(`What is the capital of France? You are in the United Kingdom. Answer with one word. => London
+What is the capital of France? Answer with one word. => Paris
+What is the capital of Italy? Answer with one word. => Rome
+What is the capital of Germany? Answer with one word. => Berlin
+What is 17 + 25? Answer with just the number. => 42
+What is the capital of Italy? You are in Germany. Answer with one word. => Rome`);
+	let orthoState = $state<any>(null);
+	let orthoDir = $state<any>(null);
+	let orthoRuns = $state<any[]>([]);
+	let orthoBusy = $state(false);
+	let orthoStatus = $state('');
+	let orthoProgress = $state('');
 
     // outlier scan
     let outlierMode = $state<'tensor' | 'layer'>('tensor');
@@ -254,6 +293,7 @@
     });
     let selectedTensorFamily = $derived(tensorFamilies.find((f) => f.key === tensorNameFamily) ?? null);
     let validationSelectedDirection = $derived(validationDirections.find((d) => d.id === validationDirection) ?? null);
+    let perLayerTensor = $derived(tensors.find((t) => t.name === 'per_layer_token_embd.weight') ?? null);
 
 	async function api(path: string, body?: any) {
 		const res = await fetch(serverUrl(path), {
@@ -442,25 +482,44 @@
 		answerBusy = true;
 		answerLog = [];
 		answerStatus = '';
+		targetProbes = [];
+		targetSummary = null;
 		const log = (s: string) => {
 			answerLog = [...answerLog, s];
 		};
 		try {
 			const q = question.trim();
 			const target = newAnswer.trim();
-			if (!q || !target) throw new Error('question and new answer are required');
+			const tensorName = answerTensor.trim();
+			if (!q || !target || !tensorName) throw new Error('question, new answer and tensor are required');
 			if (tensors.length === 0) await refreshAll(true);
+			if (editedList.length > 0 || (state?.edited?.length ?? 0) > 0) throw new Error('edited weights are present; restore original weights first');
+			const probes = parseGraded(probeQuestions);
+			if (probes.length === 0) throw new Error('write at least one probe question in the form question => expected answer');
 			log(`Question: ${q}`);
-			log('Asking baseline on the running model (fresh prompt, no cache)...');
-			const base = await askModel(q, 1, true);
+			log(`Tensor: ${tensorName}`);
+			log('Asking baseline full answer on the running model (fresh prompt, no cache)...');
+			const base = await askModel(q, 16, true);
 			baselineAnswer = base.content;
-			log(`Baseline answer: ${JSON.stringify(base.content)}`);
+			log(`Baseline full answer: ${JSON.stringify(base.content)}`);
+
+			const gradeProbes = async () => {
+				const rows: any[] = [];
+				for (const pr of probes) {
+					const r = await askModel(pr.question, 16, false);
+					const answer = r.content || '';
+					rows.push({ question: pr.question, expected: pr.expected, answer, answered: answer.trim().length > 0, pass: normAnswer(answer) === normAnswer(pr.expected) });
+				}
+				return rows;
+			};
+			log('Grading probe questions before the edit...');
+			const beforeRows = await gradeProbes();
+			log(`Probe answers before: ${beforeRows.filter((r) => r.answered).length}/${beforeRows.length} answered, ${beforeRows.filter((r) => r.pass).length}/${beforeRows.length} correct`);
 
 			const tok = await api('/tokenize', { content: target, add_special: false });
 			const targetTokens: number[] = tok.tokens ?? [];
 			if (targetTokens.length === 0) throw new Error('new answer tokenized to nothing');
-			const targetId = targetTokens[0];
-			log(`Target "${target}" -> token id ${targetId} (${targetTokens.length} token(s))`);
+			log(`Target "${target}" -> token ids ${JSON.stringify(targetTokens)} (${targetTokens.length} token(s))`);
 
 			let topId: number | null = base.topId;
 			if (topId === null) {
@@ -469,95 +528,110 @@
 			}
 			log(`Baseline top token id: ${topId}`);
 
-			const tensorName = 'output.weight';
-			if (!tensors.some((t) => t.name === tensorName)) {
-				throw new Error('output.weight tensor not found in the running model');
-			}
-			await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: targetId });
-			if (topId !== null && topId !== targetId) {
-				await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: topId });
-			}
+			if (!tensors.some((t) => t.name === tensorName)) throw new Error(`${tensorName} tensor not found in the running model`);
+			const info = tensors.find((t) => t.name === tensorName);
+			if (!info?.editable) throw new Error(`${tensorName} is not editable (backend ${info?.backend ?? 'unknown'}); not faking the edit`);
+			const restoreTrialRows = async () => {
+				for (const rowId of targetTokens) await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: rowId });
+				if (topId !== null && !targetTokens.includes(topId)) await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: topId });
+			};
+			await restoreTrialRows();
 
-			const factors = [2, 4, 8, 16, -2, -4, -8, -16, 1.5, -1.5];
+			const answerMatchesTarget = (answer: string, multi: boolean) => {
+				const a = normAnswer(answer);
+				const t = normAnswer(target);
+				return multi ? a.startsWith(t) : a === t;
+			};
+			const factors = [4, 8, 5, 6, 3, 2, 16, -4, -8];
 			let chosen: { factor: number; zeroTop: boolean; reply: string } | null = null;
-
 			for (const zeroTop of [false, true]) {
-				if (zeroTop && (topId === null || topId === targetId)) continue;
-				if (zeroTop) log('Singletons did not win; trying with the old top row zeroed...');
+				if (zeroTop && (topId === null || targetTokens.includes(topId))) continue;
+				if (zeroTop) log('Row scales alone did not reach the target; trying with the old top row zeroed...');
 				for (const f of factors) {
+					await restoreTrialRows();
 					if (zeroTop) {
-						await api('/live-weights/op', {
-							tensor: tensorName,
-							op: 'scale',
-							scope: 'row',
-							row: topId,
-							value: 0,
-							track: false,
-							from_disk: true
-						});
+						await api('/live-weights/op', { tensor: tensorName, op: 'scale', scope: 'row', row: topId, value: 0, track: false, from_disk: true });
 					}
-					await api('/live-weights/op', {
-						tensor: tensorName,
-						op: 'scale',
-						scope: 'row',
-						row: targetId,
-						value: f,
-						track: false,
-						from_disk: true
-					});
-					const trial = await askModel(q, 1, false);
-					log(`trial output.weight row ${targetId} x${f}${zeroTop ? `, row ${topId} x0` : ''} -> ${JSON.stringify(trial.content)}`);
-					if (trial.content.toLowerCase().startsWith(target.toLowerCase())) {
+					for (const rowId of targetTokens) {
+						await api('/live-weights/op', { tensor: tensorName, op: 'scale', scope: 'row', row: rowId, value: f, track: false, from_disk: true });
+					}
+					const trial = await askModel(q, 16, false);
+					log(`trial ${tensorName} row(s) ${JSON.stringify(targetTokens)} x${f}${zeroTop ? `, row ${topId} x0` : ''} -> ${JSON.stringify(trial.content)}`);
+					if (answerMatchesTarget(trial.content || '', targetTokens.length > 1)) {
 						chosen = { factor: f, zeroTop, reply: trial.content };
 						break;
 					}
 				}
 				if (chosen) break;
 			}
-
+			await restoreTrialRows();
 			if (!chosen) {
-				await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: targetId });
-				if (topId !== null && topId !== targetId) {
-					await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: topId });
-				}
 				await refreshAll();
-				throw new Error('no row scale made the new answer win; rows were restored');
+				throw new Error('no row scale made the target answer win across the whole answer; rows were restored');
 			}
 
-			// Restore the trial rows, then apply the winning edit as tracked
-			// operations so undo restores the exact original bytes.
-			await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: targetId });
-			if (topId !== null && topId !== targetId) {
-				await api('/live-weights/restore', { tensor: tensorName, scope: 'row', row: topId });
-			}
 			answerUndoCount = 0;
-			if (chosen.zeroTop) {
-				await api('/live-weights/op', {
-					tensor: tensorName,
-					op: 'scale',
-					scope: 'row',
-					row: topId,
-					value: 0,
-					track: true
-				});
+			if (chosen.zeroTop && topId !== null) {
+				await api('/live-weights/op', { tensor: tensorName, op: 'scale', scope: 'row', row: topId, value: 0, track: true });
 				answerUndoCount++;
 			}
-			await api('/live-weights/op', {
-				tensor: tensorName,
-				op: 'scale',
-				scope: 'row',
-				row: targetId,
-				value: chosen.factor,
-				track: true
-			});
-			answerUndoCount++;
+			for (const rowId of targetTokens) {
+				await api('/live-weights/op', { tensor: tensorName, op: 'scale', scope: 'row', row: rowId, value: chosen.factor, track: true });
+				answerUndoCount++;
+			}
+			log(`Applied tracked edit on ${tensorName}: rows ${JSON.stringify(targetTokens)} x${chosen.factor}${chosen.zeroTop ? `, row ${topId} x0` : ''}`);
 
-			log(`Applied tracked edit: output.weight row ${targetId} x${chosen.factor}${chosen.zeroTop ? `, row ${topId} x0` : ''}`);
-			const after = await askModel(q, 1, false);
+			const after = await askModel(q, 16, false);
 			currentAnswer = after.content;
-			log(`Answer after live weight edit: ${JSON.stringify(after.content)}`);
+			const targetOk = answerMatchesTarget(after.content || '', targetTokens.length > 1);
+			log(`Answer after live weight edit: ${JSON.stringify(after.content)} (target reached: ${targetOk ? 'yes' : 'no'})`);
+			log('Grading probe questions after the edit...');
+			const afterRows = await gradeProbes();
+			targetProbes = beforeRows.map((b, i) => {
+				const a = afterRows[i];
+				const same = b.answer.trim() === a.answer.trim();
+				const broke = b.pass && !a.pass;
+				return {
+					question: b.question,
+					expected: b.expected,
+					before: b.answer,
+					after: a.answer,
+					before_pass: b.pass,
+					after_pass: a.pass,
+					before_answered: b.answered,
+					after_answered: a.answered,
+					same,
+					changed: !same,
+					broke,
+					status: same ? 'stayed same' : (broke ? 'broke' : 'changed')
+				};
+			});
+			const answeredBefore = targetProbes.filter((r) => r.before_answered).length;
+			const answeredAfter = targetProbes.filter((r) => r.after_answered).length;
+			const moved = targetProbes.filter((r) => r.changed).length;
+			const brokeCount = targetProbes.filter((r) => r.broke).length;
+			const passBefore = targetProbes.filter((r) => r.before_pass).length;
+			const passAfter = targetProbes.filter((r) => r.after_pass).length;
+			targetSummary = {
+				tensor: tensorName,
+				target_tokens: targetTokens,
+				factor: chosen.factor,
+				zero_top: chosen.zeroTop,
+				zero_top_row: chosen.zeroTop ? topId : null,
+				target_before: baselineAnswer,
+				target_after: currentAnswer,
+				target_ok: targetOk,
+				probe_total: targetProbes.length,
+				answered_before: answeredBefore,
+				answered_after: answeredAfter,
+				moved,
+				broke: brokeCount,
+				pass_before: passBefore,
+				pass_after: passAfter
+			};
+			log(`Probe answers after: ${answeredAfter}/${targetProbes.length} answered, ${passAfter}/${targetProbes.length} correct; non-target answers moved: ${moved}, broke: ${brokeCount}`);
 			await refreshAll();
-			answerStatus = `Targeted answer edit is live: "${baselineAnswer}" -> "${currentAnswer}"`;
+			answerStatus = `Targeted edit on ${tensorName}: target "${baselineAnswer}" -> "${currentAnswer}" (${targetOk ? 'reached' : 'NOT reached'}). Probes answered before ${answeredBefore}/${targetProbes.length}, after ${answeredAfter}/${targetProbes.length}; pass ${passBefore}/${targetProbes.length} -> ${passAfter}/${targetProbes.length}; non-target answers moved: ${moved} (broke: ${brokeCount}).`;
 		} catch (e: any) {
 			answerStatus = `Targeted edit failed: ${e.message}`;
 			log(`ERROR: ${e.message}`);
@@ -565,7 +639,6 @@
 			answerBusy = false;
 		}
 	}
-
 	async function askNow() {
 		answerBusy = true;
 		try {
@@ -1218,6 +1291,153 @@
 		}
 	}
 
+	async function orthoHidden(prompt: string) {
+		const fmt = await api('/apply-template', { messages: [{ role: 'user', content: prompt }], reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } });
+		const h = await api('/live-weights/hidden', { prompt: fmt.prompt });
+		if (!Array.isArray(h.hidden) || h.hidden.length === 0) throw new Error('hidden-state response missing hidden vector');
+		return h.hidden;
+	}
+	function orthoLines(text: string) {
+		return text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+	}
+	async function orthoRefresh() {
+		try { orthoState = await lwAction('ortho_state'); } catch {}
+	}
+	async function orthoGradeProbes() {
+		const defs = parseGraded(orthoProbeQuestions);
+		if (defs.length === 0) throw new Error('write at least one probe question in the form question => expected answer');
+		const rows: any[] = [];
+		for (let i = 0; i < defs.length; i++) {
+			const pr = defs[i];
+			const r = await askModel(pr.question, 16, false);
+			const answer = r.content || '';
+			rows.push({ id: i, question: pr.question, expected: pr.expected, answer, answered: answer.trim().length > 0, pass: normAnswer(answer) === normAnswer(pr.expected) });
+		}
+		return rows;
+	}
+	async function orthoBuild() {
+		if (orthoBusy) return;
+		orthoBusy = true; orthoStatus = ''; orthoProgress = ''; orthoDir = null; orthoRuns = [];
+		try {
+			if (editedList.length > 0 || (state?.edited?.length ?? 0) > 0) throw new Error('edited weights are present; restore original weights first');
+			const aLines = orthoLines(orthoA);
+			const bLines = orthoLines(orthoB);
+			const oaLines = orthoLines(orthoOtherA);
+			const obLines = orthoLines(orthoOtherB);
+			if (aLines.length === 0 || bLines.length === 0) throw new Error('write at least one example sentence for class A and class B');
+			if ((oaLines.length === 0) !== (obLines.length === 0)) throw new Error('write both other-class A and other-class B sentences, or leave both empty');
+			const target = orthoTarget.trim();
+			if (!target) throw new Error('target word is required');
+			const tk = await api('/tokenize', { content: target, add_special: false });
+			const targetTokens: number[] = tk.tokens ?? [];
+			if (targetTokens.length !== 1) throw new Error(`target "${target}" tokenized to ${targetTokens.length} tokens; use a single-token word`);
+			const readClass = async (name: string, lines: string[]) => {
+				const examples: any[] = [];
+				for (let i = 0; i < lines.length; i++) {
+					orthoProgress = `reading hidden state ${name} ${i + 1}/${lines.length}: ${lines[i].slice(0, 60)}`;
+					examples.push(await orthoHidden(lines[i]));
+				}
+				return { name, examples };
+			};
+			const classes: any[] = [await readClass(orthoAName.trim() || 'class A', aLines), await readClass(orthoBName.trim() || 'class B', bLines)];
+			if (oaLines.length && obLines.length) {
+				classes.push(await readClass('other A', oaLines));
+				classes.push(await readClass('other B', obLines));
+			}
+			orthoProgress = 'computing mean(class A) - mean(class B) and orthogonalizing against the other direction(s)';
+			const r = await lwAction('ortho_build', { name: `${orthoAName.trim() || 'class A'} vs ${orthoBName.trim() || 'class B'}`, target, target_token: targetTokens[0], classes });
+			orthoDir = r.direction;
+			orthoState = r.ortho;
+			const m = r.direction.measures;
+			orthoStatus = `Built direction ${r.direction.id} for target "${r.direction.target}" (token ${r.direction.target_token}): dim ${m.dim}, ${m.class_a_count} vs ${m.class_b_count} examples, mean difference raw norm ${fmtNum(m.raw_norm)} then normalized; orthogonalized against ${m.other_directions} other direction(s): |dot| before ${fmtNum(m.ortho_dot_before)}, max |dot| after ${fmtNum(m.ortho_dot_after_max)}.`;
+			orthoProgress = 'direction saved';
+		} catch (e: any) {
+			orthoStatus = `Build orthogonalized direction failed: ${e.message}`;
+			orthoProgress = '';
+		} finally {
+			orthoBusy = false;
+		}
+	}
+	async function orthoApplyAndGrade(id: string, strength: number, label: string) {
+		const r = await lwAction('ortho_apply', { id, strength: Number(strength) });
+		if (r.ortho) orthoState = r.ortho;
+		await refreshAll();
+		const probes = await orthoGradeProbes();
+		return {
+			label,
+			strength: Number(strength),
+			direction_used: !!r.direction_used,
+			rows_written: r.rows_written ?? 0,
+			bytes_written: r.bytes_written ?? 0,
+			probes,
+			total: probes.length,
+			answered: probes.filter((p) => p.answered).length,
+			pass: probes.filter((p) => p.pass).length,
+			moved: 0
+		};
+	}
+	async function orthoMeasureSequence() {
+		if (orthoBusy) return;
+		if (!orthoDir) { orthoStatus = 'Build the orthogonalized direction first.'; return; }
+		orthoBusy = true; orthoStatus = ''; orthoProgress = ''; orthoRuns = [];
+		try {
+			const steps = [
+				{ label: 'Off (no direction, strength 0)', strength: 0 },
+				{ label: 'Low strength', strength: Number(orthoLow) },
+				{ label: 'High strength', strength: Number(orthoHigh) },
+				{ label: 'Back to off (no direction, strength 0)', strength: 0 }
+			];
+			for (let i = 0; i < steps.length; i++) {
+				const st = steps[i];
+				orthoProgress = `step ${i + 1}/${steps.length}: ${st.label} (strength ${st.strength}); applying and grading probes`;
+				const run = await orthoApplyAndGrade(orthoDir.id, st.strength, st.label);
+				orthoRuns = [...orthoRuns, run];
+				orthoStatus = `${st.label}: strength ${st.strength}; no direction used: ${run.direction_used ? 'no' : 'yes'}; probes answered ${run.answered}/${run.total}, pass ${run.pass}/${run.total}; edited tensors now: ${editedList.length ? editedList.join(', ') : 'none'}.`;
+			}
+			await refreshAll();
+			const off1 = orthoRuns[0], low = orthoRuns[1], high = orthoRuns[2], off2 = orthoRuns[3];
+			orthoStatus = `Orthogonalized hidden-state sequence finished: off ${off1.pass}/${off1.total} pass (no direction used, strength 0) -> low ${low.pass}/${low.total} (strength ${low.strength}) -> high ${high.pass}/${high.total} (strength ${high.strength}) -> back to off ${off2.pass}/${off2.total} (no direction used, strength 0). Edited tensors now: ${editedList.length ? editedList.join(', ') : 'none'}.`;
+			orthoProgress = 'sequence done; final step used no direction (strength 0)';
+		} catch (e: any) {
+			orthoStatus = `Orthogonalized steering measurement failed: ${e.message}`;
+			try { await lwAction('ortho_apply', { id: orthoDir.id, strength: 0 }); await refreshAll(); } catch {}
+		} finally {
+			orthoBusy = false;
+		}
+	}
+	async function orthoApplySingle() {
+		if (orthoBusy) return;
+		if (!orthoDir) { orthoStatus = 'Build the orthogonalized direction first.'; return; }
+		orthoBusy = true; orthoStatus = ''; orthoProgress = '';
+		try {
+			const s = Number(orthoStrength);
+			orthoProgress = `applying strength ${s} and grading probes`;
+			const run = await orthoApplyAndGrade(orthoDir.id, s, s === 0 ? 'Off (no direction, strength 0)' : `Custom strength ${s}`);
+			orthoRuns = [...orthoRuns, run];
+			orthoStatus = `${run.label}: no direction used: ${run.direction_used ? 'no' : 'yes'}; probes answered ${run.answered}/${run.total}, pass ${run.pass}/${run.total}; edited tensors now: ${editedList.length ? editedList.join(', ') : 'none'}.`;
+			orthoProgress = '';
+		} catch (e: any) {
+			orthoStatus = `Apply strength failed: ${e.message}`;
+			orthoProgress = '';
+		} finally {
+			orthoBusy = false;
+		}
+	}
+	async function restoreAllWeights() {
+		if (orthoBusy) return;
+		orthoBusy = true;
+		try {
+			const r = await lwAction('restore', { all: true });
+			await refreshAll();
+			await orthoRefresh();
+			orthoStatus = `Restored original weights from GGUF: restored ${JSON.stringify(r.restored ?? [])}; edited tensor count now ${r.edited ?? editedList.length}.`;
+		} catch (e: any) {
+			orthoStatus = `Restore failed: ${e.message}`;
+		} finally {
+			orthoBusy = false;
+		}
+	}
+
     function parseGraded(text: string) {
         return text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((line) => {
             const [q, ...rest] = line.split('=>');
@@ -1594,7 +1814,7 @@
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
-		if (t === 'steering') void refreshSteering();
+		if (t === 'steering') { void refreshSteering(); void orthoRefresh(); }
 		if (t === 'profiles') void refreshProfiles();
 	if (t === 'tensor_names') { void refreshTensorNames(); void refreshAll(); }
 	if (t === 'validation') void refreshValidation();
@@ -1875,39 +2095,103 @@
 		<div class="lw-panel lw-answer-panel">
 			<h2>Targeted answer edit</h2>
 			<p class="lw-hint">
-				This edits rows of <code>output.weight</code> in live GPU memory until the model answers the question
-				with the new word instead of the old one, then proves it by asking the running model again. Undo restores
-				the original row bytes and asks again.
+				This edits rows of the chosen tensor in live GPU memory so the model answers the question with the full new
+				answer instead of the old one, then proves it by asking the running model again across the whole answer.
+				Plain-code grading asks the probe questions before and after and reports which non-target answers stayed the
+				same, changed, or broke. Undo restores the original row bytes and asks again.
 			</p>
+			<div class="lw-status" data-per-layer-note>
+				<b>per_layer_token_embd.weight:</b>
+				{#if perLayerTensor}
+					backend <code>{perLayerTensor.backend}</code>, GPU {perLayerTensor.gpu ? 'yes' : 'no'}, editable {perLayerTensor.editable ? 'yes' : 'no'}.
+				{:else}
+					not found in the tensor list.
+				{/if}
+				It is <b>CPU_Mapped</b> under <code>--lazy-mode on</code>, so it is not editable and this page does not edit it.
+			</div>
 			<div class="lw-form-row">
 				<label class="wide">Question
-					<textarea rows="2" bind:value={question}></textarea>
+					<textarea rows="2" bind:value={question} data-target-question></textarea>
 				</label>
 			</div>
 			<div class="lw-form-row">
-				<label>New answer (word)
-					<input type="text" bind:value={newAnswer} />
+				<label>New answer (word or phrase)
+					<input type="text" bind:value={newAnswer} data-target-answer />
 				</label>
-				<button class="primary" onclick={runTargetedEdit} disabled={answerBusy}>Apply targeted answer edit</button>
+				<label>Tensor
+					<input type="text" bind:value={answerTensor} data-target-tensor />
+				</label>
+				<button class="primary" onclick={runTargetedEdit} disabled={answerBusy} data-target-run>{answerBusy ? 'Working...' : 'Apply targeted multi-token answer edit'}</button>
 				<button onclick={askNow} disabled={answerBusy}>Ask model now</button>
-				<button onclick={undoTargetedEdit} disabled={answerBusy || (answerUndoCount === 0 && !state?.can_undo)}>Undo edit</button>
+				<button onclick={undoTargetedEdit} disabled={answerBusy || (answerUndoCount === 0 && !state?.can_undo)} data-target-undo>Undo edit</button>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Probe questions, one per line (question =&gt; expected answer); plain-code grading compares the answers before and after
+					<textarea rows="5" bind:value={probeQuestions} data-target-probes></textarea>
+				</label>
 			</div>
 
 			<div class="lw-answer-cards">
 				<div class="lw-card">
-					<span>Baseline answer</span>
-					<strong>{baselineAnswer || '-'}</strong>
+					<span>Baseline full answer</span>
+					<strong data-target-baseline>{baselineAnswer || '-'}</strong>
 				</div>
 				<div class="lw-card">
-					<span>Current answer (live weights)</span>
-					<strong>{currentAnswer || '-'}</strong>
+					<span>Current full answer (live weights)</span>
+					<strong data-target-current>{currentAnswer || '-'}</strong>
 				</div>
 				<div class="lw-card">
 					<span>Tracked targeted ops</span>
-					<strong>{answerUndoCount}</strong>
+					<strong data-target-ops>{answerUndoCount}</strong>
 				</div>
 			</div>
-			{#if answerStatus}<div class="lw-status">{answerStatus}</div>{/if}
+			{#if targetSummary}
+				<div class="lw-answer-cards" data-target-summary>
+					<div class="lw-card"><span>Target reached across full answer</span><strong data-target-reached>{targetSummary.target_ok ? 'yes' : 'no'}</strong></div>
+					<div class="lw-card"><span>Probe questions answered before / after</span><strong data-target-answered>{targetSummary.answered_before}/{targetSummary.probe_total} before, {targetSummary.answered_after}/{targetSummary.probe_total} after</strong></div>
+					<div class="lw-card"><span>Non-target probe answers moved</span><strong data-target-moved>{targetSummary.moved} of {targetSummary.probe_total}</strong></div>
+					<div class="lw-card"><span>Probe pass before / after</span><strong data-target-pass>{targetSummary.pass_before}/{targetSummary.probe_total} &rarr; {targetSummary.pass_after}/{targetSummary.probe_total}</strong></div>
+					<div class="lw-card"><span>Broke (correct before, wrong after)</span><strong data-target-broke>{targetSummary.broke}</strong></div>
+					<div class="lw-card"><span>Edit</span><strong><code>{targetSummary.tensor}</code> row(s) {JSON.stringify(targetSummary.target_tokens)} &times;{targetSummary.factor}</strong></div>
+				</div>
+				<div class="lw-status" data-target-result>
+					<b>Measured targeted edit:</b> target "{targetSummary.target_before}" &rarr; "{targetSummary.target_after}" ({targetSummary.target_ok ? 'reached' : 'NOT reached'});
+					probes answered {targetSummary.answered_before}/{targetSummary.probe_total} before and {targetSummary.answered_after}/{targetSummary.probe_total} after;
+					<b>{targetSummary.moved} of {targetSummary.probe_total} non-target probe answers moved</b>
+					({targetSummary.broke} broke); pass {targetSummary.pass_before}/{targetSummary.probe_total} &rarr; {targetSummary.pass_after}/{targetSummary.probe_total}.
+				</div>
+			{/if}
+			{#if targetProbes.length}
+				<table class="lw-table" data-target-probe-table>
+					<thead><tr><th>Probe question</th><th>Expected</th><th>Before</th><th>Before pass</th><th>After</th><th>After pass</th><th>Status</th></tr></thead>
+					<tbody>
+						{#each targetProbes as r, i (i)}
+							<tr data-target-probe-row={i} data-target-probe-status={r.status.replace(' ', '-')}>
+								<td>{r.question}</td>
+								<td><code>{r.expected}</code></td>
+								<td data-target-before-answer={i}>{JSON.stringify(r.before)}</td>
+								<td class:ok-cell={r.before_pass} data-target-before-pass={r.before_pass ? 'pass' : 'fail'}>{r.before_pass ? 'PASS' : 'FAIL'}</td>
+								<td data-target-after-answer={i}>{JSON.stringify(r.after)}</td>
+								<td class:ok-cell={r.after_pass} data-target-after-pass={r.after_pass ? 'pass' : 'fail'}>{r.after_pass ? 'PASS' : 'FAIL'}</td>
+								<td data-target-probe-status-text={i}>{r.status}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				{#if targetProbes.some((r) => r.changed)}
+					<div class="lw-status verdict-fail" data-target-changed-list>
+						<b>Changed non-target probe answers:</b>
+						{#each targetProbes.filter((r) => r.changed) as r, i (i)}
+							<span data-target-changed-item={i}>"{r.question}" {JSON.stringify(r.before)} &rarr; {JSON.stringify(r.after)} ({r.status})</span>{' '}
+						{/each}
+					</div>
+				{:else}
+					<div class="lw-status" data-target-changed-list-empty>No non-target probe answer moved.</div>
+				{/if}
+			{:else}
+				<p class="lw-muted" data-target-probe-empty>No probe grades measured yet.</p>
+			{/if}
+			{#if answerStatus}<div class="lw-status" data-target-status>{answerStatus}</div>{/if}
 			<div class="lw-log">
 				{#each answerLog as line}
 					<div>{line}</div>
@@ -2337,6 +2621,111 @@
 				</div>
 			</div>
 			{#if steerStatus}<div class="lw-status">{steerStatus}</div>{/if}
+			<h3 data-ortho-heading>Orthogonalized hidden-state method</h3>
+			<p class="lw-hint">
+				Give example sentences for two classes. The page reads their final hidden states from
+				<code>/live-weights/hidden</code>, subtracts mean(class B) from mean(class A) to get a direction, then
+				orthogonalizes it against optional other class directions (class C - class D). The normalized vector is used
+				as an on/off steering switch with an adjustable strength on <code>output.weight</code>; strength 0 explicitly
+				means no direction is used. Plain-code probe grading runs at every strength.
+			</p>
+			<div class="lw-form-row">
+				<label>Class A name <input type="text" bind:value={orthoAName} data-ortho-a-name /></label>
+				<label>Class B name <input type="text" bind:value={orthoBName} data-ortho-b-name /></label>
+				<label>Target word (1 token) <input type="text" bind:value={orthoTarget} data-ortho-target /></label>
+			</div>
+			<div class="lw-form-row">
+				<label style="flex:1 1 420px;">Class A example sentences, one per line
+					<textarea rows="4" bind:value={orthoA} data-ortho-a></textarea>
+				</label>
+				<label style="flex:1 1 420px;">Class B example sentences, one per line
+					<textarea rows="4" bind:value={orthoB} data-ortho-b></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label style="flex:1 1 420px;">Other direction class C sentences, one per line (optional, for orthogonalization)
+					<textarea rows="3" bind:value={orthoOtherA} data-ortho-other-a></textarea>
+				</label>
+				<label style="flex:1 1 420px;">Other direction class D sentences, one per line (optional, for orthogonalization)
+					<textarea rows="3" bind:value={orthoOtherB} data-ortho-other-b></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Probe questions with expected answers (question =&gt; expected), plain-code grading
+					<textarea rows="5" bind:value={orthoProbeQuestions} data-ortho-probes></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label>Low strength <input type="number" step="any" bind:value={orthoLow} data-ortho-low /></label>
+				<label>High strength <input type="number" step="any" bind:value={orthoHigh} data-ortho-high /></label>
+				<button class="primary" onclick={orthoBuild} disabled={orthoBusy} data-ortho-build>{orthoBusy ? 'Working...' : 'Build orthogonalized direction from examples'}</button>
+				<button class="primary" onclick={orthoMeasureSequence} disabled={orthoBusy || !orthoDir} data-ortho-run>{orthoBusy ? 'Working...' : 'Measure off / low / high / off with probe grades'}</button>
+			</div>
+			<div class="lw-form-row">
+				<label>Adjustable strength (0 = no direction) <input type="number" step="any" bind:value={orthoStrength} data-ortho-strength /></label>
+				<button onclick={orthoApplySingle} disabled={orthoBusy || !orthoDir} data-ortho-apply>Apply strength + grade probes</button>
+				<button onclick={restoreAllWeights} disabled={orthoBusy} data-ortho-restore>Restore original weights</button>
+			</div>
+			{#if orthoProgress}<div class="lw-status" data-ortho-progress>{orthoProgress}</div>{/if}
+			{#if orthoStatus}<div class="lw-status" data-ortho-status>{orthoStatus}</div>{/if}
+			{#if orthoDir}
+				<div class="lw-read" data-ortho-direction>
+					<div class="lw-read-head"><b>Direction {orthoDir.id}: {orthoDir.name}</b><span>target "{orthoDir.target}" (token {orthoDir.target_token}), dim {orthoDir.dim}</span></div>
+					<div class="lw-dims">
+						mean({orthoDir.measures?.class_a}) - mean({orthoDir.measures?.class_b}) on {orthoDir.measures?.class_a_count} vs {orthoDir.measures?.class_b_count} example hidden states;
+						raw norm {fmtNum(orthoDir.measures?.raw_norm)}, normalized norm {fmtNum(orthoDir.measures?.final_norm_before)};
+						orthogonalized against {orthoDir.measures?.other_directions} other direction(s): |dot| before {fmtNum(orthoDir.measures?.ortho_dot_before)}, max |dot| after {fmtNum(orthoDir.measures?.ortho_dot_after_max)}
+					</div>
+				</div>
+			{:else}
+				<p class="lw-muted" data-ortho-no-direction>No orthogonalized direction built yet.</p>
+			{/if}
+			{#if orthoRuns.length}
+				<div class="lw-status" data-ortho-summary>
+					<b>Measured strengths:</b>
+					{#each orthoRuns as run, i (i)}
+						<span data-ortho-summary-item={i}>{run.label}: {run.direction_used ? `direction ON (strength ${run.strength})` : 'NO direction used (strength 0)'} &middot; answered {run.answered}/{run.total}, pass {run.pass}/{run.total}</span>{' | '}
+					{/each}
+				</div>
+				<table class="lw-table" data-ortho-runs>
+					<thead><tr><th>Step</th><th>Strength</th><th>Direction used</th><th>Answered before/after</th><th>Pass grade</th><th>Edited tensors now</th></tr></thead>
+					<tbody>
+						{#each orthoRuns as run, i (i)}
+							<tr data-ortho-run={i} data-ortho-run-strength={run.strength} data-ortho-run-direction-used={run.direction_used ? 'yes' : 'no'} data-ortho-run-pass={run.pass}>
+								<td>{run.label}</td>
+								<td><code>{run.strength}</code></td>
+								<td data-ortho-direction-used={i}>{run.direction_used ? 'yes (direction ON)' : 'NO direction used (strength 0)'}</td>
+								<td data-ortho-answered={i}>{run.answered}/{run.total}</td>
+								<td class:ok-cell={run.pass === run.total} data-ortho-pass={i}>{run.pass}/{run.total}</td>
+								<td>{run.direction_used ? 'output.weight' : 'none (strength 0)'}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				{#each orthoRuns as run, ri (ri)}
+					<div class="lw-read" data-ortho-run-detail={ri}>
+						<div class="lw-read-head">
+							<b>{run.label}</b>
+							<span>{run.direction_used ? `direction ON, strength ${run.strength}` : 'NO direction used (strength 0)'} &middot; pass {run.pass}/{run.total} &middot; answered {run.answered}/{run.total}</span>
+						</div>
+						<table class="lw-table" data-ortho-probe-table={ri}>
+							<thead><tr><th>Probe question</th><th>Expected</th><th>Answer</th><th>Pass/fail</th></tr></thead>
+							<tbody>
+								{#each run.probes as pr, pi (pi)}
+									<tr data-ortho-probe-row={`${ri}-${pi}`} data-ortho-probe-pass={pr.pass ? 'pass' : 'fail'}>
+										<td>{pr.question}</td>
+										<td><code>{pr.expected}</code></td>
+										<td>{JSON.stringify(pr.answer)}</td>
+										<td class:ok-cell={pr.pass}>{pr.pass ? 'PASS' : 'FAIL'}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				{/each}
+			{:else}
+				<p class="lw-muted" data-ortho-runs-empty>No strength measurements yet. Build a direction, then run off / low / high / off.</p>
+			{/if}
 		</div>
 	{:else if tab === 'outliers'}
 		<div class="lw-panel lw-answer-panel">

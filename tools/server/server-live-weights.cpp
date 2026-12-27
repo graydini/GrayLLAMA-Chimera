@@ -506,6 +506,20 @@ struct server_live_weights::impl {
     int steering_seq = 0;
     std::set<std::string> steering_enabled;
 
+    struct ortho_def {
+        std::string id;
+        std::string name;
+        std::string target;
+        int64_t target_token = -1;
+        std::vector<double> direction;
+        json measures = json::object();
+    };
+    std::vector<ortho_def> orthos;
+    int ortho_seq = 0;
+    bool ortho_active = false;
+    double ortho_strength = 0.0;
+    std::string ortho_active_id;
+
     json tensor_name_results = json::array();
     json validation_results = json::array();
 
@@ -547,6 +561,11 @@ struct server_live_weights::impl {
         steerings.clear();
         steering_seq = 0;
         steering_enabled.clear();
+        orthos.clear();
+        ortho_seq = 0;
+        ortho_active = false;
+        ortho_strength = 0.0;
+        ortho_active_id.clear();
         tensor_name_results = json::array();
         validation_results = json::array();
         profiles.clear();
@@ -3053,6 +3072,9 @@ struct server_live_weights::impl {
             active_random = false;
             active_random_steps.clear();
             steering_enabled.clear();
+            ortho_active = false;
+            ortho_strength = 0.0;
+            ortho_active_id.clear();
             const bool had_profile = profile_enabled || !active_profile.empty();
             profile_enabled = false;
             active_profile.clear();
@@ -3074,7 +3096,7 @@ struct server_live_weights::impl {
             int64_t dummy_col = 0, dummy_n = 0;
             tensor_sel sel = resolve_selection(t, req, false, dummy_col, dummy_n);
             copy_disk_range_to_live(t, name, sel.byte_start, sel.byte_count);
-            if (name == "output.weight") steering_enabled.clear();
+            if (name == "output.weight") { steering_enabled.clear(); ortho_active = false; ortho_strength = 0.0; ortho_active_id.clear(); }
             if (name.find("_exps.") != std::string::npos) experts_off.clear();
             if (profile_enabled && edited.empty()) { profile_enabled = false; active_profile.clear(); profile_applied_on_load = false; save_profile_store(); }
             return json {
@@ -3089,7 +3111,7 @@ struct server_live_weights::impl {
         copy_disk_range_to_live(t, name, 0, nb);
         erase_history_for_tensor(name);
         edited.erase(name);
-        if (name == "output.weight") steering_enabled.clear();
+        if (name == "output.weight") { steering_enabled.clear(); ortho_active = false; ortho_strength = 0.0; ortho_active_id.clear(); }
         if (name.find("_exps.") != std::string::npos) experts_off.clear();
         if (profile_enabled && edited.empty()) { profile_enabled = false; active_profile.clear(); profile_applied_on_load = false; save_profile_store(); }
         return json {
@@ -4064,6 +4086,217 @@ struct server_live_weights::impl {
         return out;
     }
 
+
+    json ortho_json(const ortho_def & d) {
+        return json {
+            {"id", d.id},
+            {"name", d.name},
+            {"target", d.target},
+            {"target_token", d.target_token},
+            {"dim", (int) d.direction.size()},
+            {"measures", d.measures},
+        };
+    }
+
+    json action_ortho_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        json arr = json::array();
+        for (const auto & d : orthos) arr.push_back(ortho_json(d));
+        return json {
+            {"directions", arr},
+            {"active", ortho_active},
+            {"strength", ortho_strength},
+            {"active_id", ortho_active_id},
+            {"edited", edited.size()},
+        };
+    }
+
+    json action_ortho_build(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        if (!edited.empty()) {
+            throw std::runtime_error("edited weights are present; restore original weights before building a hidden-state direction");
+        }
+        const std::string name = json_string(req, "name", "orthogonalized hidden-state direction");
+        const std::string target = json_string(req, "target");
+        const int64_t target_token = json_int(req, "target_token", -1);
+        if (target.empty() || target_token < 0) throw std::runtime_error("target and target_token are required");
+        if (!req.contains("classes") || !req.at("classes").is_array() || req.at("classes").size() < 2) {
+            throw std::runtime_error("classes must contain at least two classes of hidden-state examples");
+        }
+        auto parse_vec = [&](const json & jv) -> std::vector<double> {
+            if (!jv.is_array() || jv.empty()) throw std::runtime_error("hidden state must be a non-empty array");
+            std::vector<double> v;
+            v.reserve(jv.size());
+            for (const auto & x : jv) {
+                if (!x.is_number()) throw std::runtime_error("hidden state values must be numbers");
+                const double d = x.get<double>();
+                if (!std::isfinite(d)) throw std::runtime_error("hidden state contains a non-finite value");
+                v.push_back(d);
+            }
+            return v;
+        };
+        struct cls { std::string name; std::vector<std::vector<double>> vectors; };
+        std::vector<cls> classes;
+        size_t dim = 0;
+        for (const auto & cj : req.at("classes")) {
+            if (!cj.is_object() || !cj.contains("examples") || !cj.at("examples").is_array() || cj.at("examples").empty()) {
+                throw std::runtime_error("each class needs a non-empty examples array");
+            }
+            cls c;
+            c.name = cj.value("name", "class");
+            for (const auto & ex : cj.at("examples")) {
+                auto v = parse_vec(ex);
+                if (dim == 0) dim = v.size();
+                if (v.size() != dim) throw std::runtime_error("hidden state vectors have different lengths");
+                c.vectors.push_back(std::move(v));
+            }
+            classes.push_back(std::move(c));
+        }
+        auto mean_of = [&](const std::vector<std::vector<double>> & vs) {
+            std::vector<double> m(dim, 0.0);
+            for (const auto & v : vs) for (size_t j = 0; j < dim; ++j) m[j] += v[j];
+            for (double & x : m) x /= (double) vs.size();
+            return m;
+        };
+        auto norm_of = [](const std::vector<double> & v) {
+            double s = 0.0;
+            for (double x : v) s += x * x;
+            return std::sqrt(s);
+        };
+        const std::vector<double> ma = mean_of(classes[0].vectors);
+        const std::vector<double> mb = mean_of(classes[1].vectors);
+        std::vector<double> d(dim, 0.0);
+        for (size_t j = 0; j < dim; ++j) d[j] = ma[j] - mb[j];
+        const double raw_norm = norm_of(d);
+        if (!(raw_norm > 1e-12)) throw std::runtime_error("class mean difference is zero");
+        for (double & x : d) x /= raw_norm;
+        std::vector<std::vector<double>> basis;
+        double dot_before = 0.0;
+        for (size_t i = 2; i + 1 < classes.size(); i += 2) {
+            const auto m1 = mean_of(classes[i].vectors);
+            const auto m2 = mean_of(classes[i + 1].vectors);
+            std::vector<double> o(dim, 0.0);
+            for (size_t j = 0; j < dim; ++j) o[j] = m1[j] - m2[j];
+            const double on = norm_of(o);
+            if (!(on > 1e-12)) continue;
+            for (double & x : o) x /= on;
+            dot_before = std::max(dot_before, std::fabs(dot_vec(d, o)));
+            // Gram-Schmidt against the orthonormal basis built so far.
+            for (const auto & b : basis) {
+                const double c = dot_vec(o, b);
+                for (size_t j = 0; j < dim; ++j) o[j] -= c * b[j];
+            }
+            const double on2 = norm_of(o);
+            if (on2 > 1e-9) {
+                for (double & x : o) x /= on2;
+                basis.push_back(std::move(o));
+            }
+        }
+        for (const auto & b : basis) {
+            const double c = dot_vec(d, b);
+            for (size_t j = 0; j < dim; ++j) d[j] -= c * b[j];
+        }
+        const double final_norm_before = norm_of(d);
+        if (!(final_norm_before > 1e-12)) throw std::runtime_error("direction vanished after orthogonalization");
+        for (double & x : d) x /= final_norm_before;
+        double dot_after = 0.0;
+        for (const auto & b : basis) dot_after = std::max(dot_after, std::fabs(dot_vec(d, b)));
+        ortho_def odef;
+        odef.id = "o" + std::to_string(++ortho_seq);
+        odef.name = name;
+        odef.target = target;
+        odef.target_token = target_token;
+        odef.direction = std::move(d);
+        odef.measures = json {
+            {"dim", (int) dim},
+            {"class_a", classes[0].name},
+            {"class_b", classes[1].name},
+            {"class_a_count", (int) classes[0].vectors.size()},
+            {"class_b_count", (int) classes[1].vectors.size()},
+            {"raw_norm", raw_norm},
+            {"final_norm_before", final_norm_before},
+            {"other_directions", (int) basis.size()},
+            {"ortho_dot_before", dot_before},
+            {"ortho_dot_after_max", dot_after},
+        };
+        orthos.push_back(std::move(odef));
+        return json {{"direction", ortho_json(orthos.back())}, {"ortho", action_ortho_state(model, model_path)}};
+    }
+
+    json action_ortho_apply(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        const double strength = json_num(req, "strength", 0.0);
+        if (!std::isfinite(strength)) throw std::runtime_error("strength must be finite");
+        auto it = std::find_if(orthos.begin(), orthos.end(), [&](const ortho_def & d) { return d.id == id; });
+        if (it == orthos.end()) throw std::runtime_error("unknown orthogonalized direction: " + id);
+        ggml_tensor * out = find_tensor("output.weight");
+        if (!is_editable_type(out->type) || !is_gpu_tensor(out)) {
+            throw std::runtime_error("output.weight must be an editable GPU tensor for steering");
+        }
+        if (it->direction.size() != (size_t) out->ne[0]) {
+            throw std::runtime_error("direction dimension does not match output.weight width");
+        }
+        if (it->target_token < 0 || it->target_token >= out->ne[1]) {
+            throw std::runtime_error("target token is out of range for output.weight");
+        }
+        for (const auto & op : history) {
+            if (op.kind == "ortho") continue;
+            for (const auto & part : op.parts) {
+                if (part.name == "output.weight") {
+                    throw std::runtime_error("there is another edit on output.weight; turn it off before orthogonalized steering");
+                }
+            }
+        }
+        const size_t row_bytes = ggml_row_size(out->type, out->ne[0]);
+        if (history_bytes + row_bytes > MAX_UNDO_BYTES) {
+            throw std::runtime_error("steering edit is too large for the undo history");
+        }
+        erase_history_where([](const undo_op & op) { return op.kind == "ortho"; });
+        copy_disk_range_to_live(out, "output.weight", (size_t) it->target_token * row_bytes, row_bytes);
+        recompute_edited();
+        const bool use_dir = strength != 0.0;
+        size_t rows_written = 0;
+        size_t bytes = 0;
+        if (use_dir) {
+            std::vector<float> vals = disk_row_floats(out, "output.weight", (size_t) it->target_token);
+            for (size_t j = 0; j < vals.size(); j++) vals[j] = (float) ((double) vals[j] + strength * it->direction[j]);
+            undo_part part;
+            part.name = "output.weight";
+            part.byte_offset = (size_t) it->target_token * row_bytes;
+            part.old_bytes.resize(row_bytes);
+            read_bytes_live(out, part.byte_offset, part.old_bytes.data(), row_bytes);
+            write_row_floats(out, (size_t) it->target_token, vals);
+            undo_op u;
+            u.description = "orthogonalized steering " + it->name + " strength " + std::to_string(strength);
+            u.kind = "ortho";
+            u.bytes = row_bytes;
+            u.parts.push_back(std::move(part));
+            history.push_back(std::move(u));
+            history_bytes += row_bytes;
+            edited.insert("output.weight");
+            rows_written = 1;
+            bytes = row_bytes;
+            ortho_active = true;
+            ortho_strength = strength;
+            ortho_active_id = id;
+        } else {
+            ortho_active = false;
+            ortho_strength = 0.0;
+            ortho_active_id.clear();
+        }
+        return json {
+            {"changed", true},
+            {"id", id},
+            {"strength", strength},
+            {"direction_used", use_dir},
+            {"rows_written", rows_written},
+            {"bytes_written", bytes},
+            {"can_undo", !history.empty()},
+            {"ortho", action_ortho_state(model, model_path)},
+        };
+    }
+
     json handle(const json & request, llama_model * model, const std::string & model_path) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!request.is_object()) {
@@ -4072,7 +4305,7 @@ struct server_live_weights::impl {
         const std::string action = json_string(request, "action");
         const bool edit_action = action == "op" || action == "restore" || action == "undo" ||
             action == "expert_set" || action == "preset_apply" || action == "preset_random" ||
-            action == "steering_toggle" || action == "outlier_edit" || action == "profile_apply" || action == "save_gguf";
+            action == "steering_toggle" || action == "ortho_apply" || action == "outlier_edit" || action == "profile_apply" || action == "save_gguf";
         if (edit_action && !g_sandbox_gate_authorized) {
             bool active = false;
             {
@@ -4147,6 +4380,15 @@ struct server_live_weights::impl {
         }
         if (action == "steering_delete") {
             return action_steering_delete(model, model_path, request);
+        }
+        if (action == "ortho_state") {
+            return action_ortho_state(model, model_path);
+        }
+        if (action == "ortho_build") {
+            return action_ortho_build(model, model_path, request);
+        }
+        if (action == "ortho_apply") {
+            return action_ortho_apply(model, model_path, request);
         }
         if (action == "outlier_scan") {
             return action_outlier_scan(model, model_path, request);

@@ -332,6 +332,9 @@ struct server_task {
     // used by SERVER_TASK_TYPE_LIVE_WEIGHTS
     json lw_request;
 
+    // hidden-state read for Live Weights steering (embedding task, no LM head)
+    bool lw_hidden = false;
+
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 

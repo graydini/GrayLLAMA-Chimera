@@ -1406,6 +1406,9 @@ extern "C" {
     // TODO: rename to avoid confusion with llama_get_embeddings()
     LLAMA_API void llama_set_embeddings(struct llama_context * ctx, bool embeddings);
 
+    // When embeddings are enabled, skip the LM head and return only the final hidden states.
+    LLAMA_API void llama_set_embeddings_only(struct llama_context * ctx, bool only);
+
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);

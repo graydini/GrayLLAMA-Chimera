@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
@@ -59,7 +60,68 @@ struct undo_op {
     std::string description;
     std::vector<undo_part> parts;
     size_t bytes = 0;
+    std::string kind;      // "" | "preset" | "random" | "steering" | "expert"
+    std::string preset_id;
+    int expert_layer = -1;
+    int expert_index = -1;
 };
+
+struct preset_step {
+    std::string tensor;
+    std::string scope = "tensor";
+    int64_t row = 0;
+    int64_t block = 0;
+    std::string op = "scale";
+    double value = 1.0;
+    bool seeded = false;
+    int64_t seed = 0;
+};
+
+struct preset_def {
+    std::string id;
+    std::string name;
+    std::vector<preset_step> steps;
+    json measurement = json::object();
+};
+
+struct steering_def {
+    std::string id;
+    std::string name;
+    std::string inside;
+    std::string outside;
+    std::string target;
+    int64_t target_token = -1;
+    std::vector<double> a;
+    double beta = 0.0;
+    json measures = json::object();
+    json test = json::object();
+    bool ready = false;
+};
+
+struct expert_part {
+    std::string tensor;
+    std::string kind;
+    ggml_tensor * t = nullptr;
+    tensor_sel sel;
+    int64_t rows_per_expert = 0;
+};
+
+struct expert_layer_info {
+    int layer = -1;
+    int n_experts = 0;
+    std::vector<std::pair<std::string, std::string>> tensors; // (kind, tensor name)
+};
+
+static tensor_sel selection_for_rows(ggml_tensor * t, size_t row_start, size_t n_rows) {
+    tensor_sel s;
+    s.row_start  = row_start;
+    s.n_rows     = n_rows;
+    s.elem_start = row_start * (size_t) t->ne[0];
+    s.elem_count = n_rows * (size_t) t->ne[0];
+    s.byte_start = row_start * ggml_row_size(t->type, t->ne[0]);
+    s.byte_count = n_rows * ggml_row_size(t->type, t->ne[0]);
+    return s;
+}
 
 using vk_mapped_ptr_fn = void * (*)(const ggml_tensor *, size_t *);
 
@@ -138,6 +200,12 @@ bool is_editable_type(enum ggml_type type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
             return true;
         default:
             return false;
@@ -165,6 +233,21 @@ struct server_live_weights::impl {
     std::vector<undo_op> history;
     size_t history_bytes = 0;
 
+    // expert pruning state: (layer, expert) pairs currently switched off
+    std::set<std::pair<int, int>> experts_off;
+
+    // saved presets and the active preset/random baseline
+    std::vector<preset_def> presets;
+    int preset_seq = 0;
+    std::string active_preset;
+    bool active_random = false;
+    std::vector<preset_step> active_random_steps;
+
+    // steering directions and the currently enabled set
+    std::vector<steering_def> steerings;
+    int steering_seq = 0;
+    std::set<std::string> steering_enabled;
+
     static constexpr size_t MAX_UNDO_BYTES = 512ull * 1024ull * 1024ull;
 
     void reset_state() {
@@ -177,6 +260,15 @@ struct server_live_weights::impl {
         edited.clear();
         history.clear();
         history_bytes = 0;
+        experts_off.clear();
+        presets.clear();
+        preset_seq = 0;
+        active_preset.clear();
+        active_random = false;
+        active_random_steps.clear();
+        steerings.clear();
+        steering_seq = 0;
+        steering_enabled.clear();
     }
 
     void ensure_model(llama_model * model, const std::string & model_path) {
@@ -716,6 +808,153 @@ struct server_live_weights::impl {
         memcpy(dst, base + off + byte_offset, size);
     }
 
+    static json step_to_json(const preset_step & s) {
+        json j {
+            {"tensor", s.tensor},
+            {"scope", s.scope},
+            {"row", s.row},
+            {"block", s.block},
+            {"op", s.op},
+            {"value", s.value},
+        };
+        if (s.seeded) {
+            j["seed"] = s.seed;
+        }
+        return j;
+    }
+
+    preset_step parse_step(const json & j) {
+        if (!j.is_object()) {
+            throw std::runtime_error("each step must be a JSON object");
+        }
+        preset_step s;
+        s.tensor = json_string(j, "tensor");
+        if (s.tensor.empty()) {
+            throw std::runtime_error("step tensor is required");
+        }
+        s.scope = json_string(j, "scope", "tensor");
+        s.row   = json_int(j, "row", 0);
+        s.block = json_int(j, "block", 0);
+        s.op    = json_string(j, "op", "scale");
+        s.value = json_num(j, "value", s.op == "scale" ? 1.0 : 0.0);
+        if (j.contains("seed") && !j.at("seed").is_null()) {
+            s.seed = json_int(j, "seed", 0);
+            s.seeded = true;
+        }
+        return s;
+    }
+
+    tensor_sel step_selection(ggml_tensor * t, const preset_step & s, double * value_out, uint64_t * seed_out) {
+        if (!t) {
+            throw std::runtime_error("tensor is null");
+        }
+        if (!is_editable_type(t->type)) {
+            throw std::runtime_error(std::string("tensor type is not editable: ") + ggml_type_name(t->type));
+        }
+        int64_t dummy_col = 0, dummy_n = 0;
+        json sj {
+            {"scope", s.scope},
+            {"row", s.row},
+            {"block", s.block},
+        };
+        tensor_sel sel = resolve_selection(t, sj, false, dummy_col, dummy_n);
+        if (value_out) {
+            double v = s.value;
+            if (s.op == "zero") v = 0.0;
+            if (s.op == "noise" && v == 0.0) v = 0.01;
+            *value_out = v;
+        }
+        if (seed_out) {
+            if (s.seeded) {
+                *seed_out = (uint64_t) s.seed;
+            } else {
+                *seed_out = (uint64_t) std::random_device{}();
+            }
+        }
+        return sel;
+    }
+
+    void recompute_edited() {
+        edited.clear();
+        for (const auto & op : history) {
+            for (const auto & part : op.parts) {
+                edited.insert(part.name);
+            }
+        }
+    }
+
+    void erase_history_where(const std::function<bool(const undo_op &)> & pred) {
+        std::vector<undo_op> kept;
+        size_t kept_bytes = 0;
+        for (auto & op : history) {
+            if (pred(op)) {
+                continue;
+            }
+            kept_bytes += op.bytes;
+            kept.push_back(std::move(op));
+        }
+        history = std::move(kept);
+        history_bytes = kept_bytes;
+    }
+
+    // Write one edit to a selected region in the tensor's own format, exactly,
+    // using the same quantizer as the existing op action.
+    void write_operation(ggml_tensor * t, const tensor_sel & sel, const std::string & op, double value, uint64_t seed) {
+        const size_t nb = ggml_nbytes(t);
+        const int64_t ne0 = t->ne[0];
+        const size_t row_bytes = ggml_row_size(t->type, (int64_t) ne0);
+        if (sel.byte_start + sel.byte_count > nb) {
+            throw std::runtime_error("selection is out of tensor bounds");
+        }
+        size_t off = 0;
+        uint8_t * base = live_tensor_base(t, &off);
+        if (!base) {
+            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
+        }
+        const auto maps = read_maps();
+        if (!in_mapping(maps, base + off + sel.byte_start, sel.byte_count)) {
+            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + ggml_get_name(t));
+        }
+        const size_t max_chunk_bytes = 32ull * 1024ull * 1024ull;
+        size_t chunk_rows = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, row_bytes));
+        if (chunk_rows > sel.n_rows) {
+            chunk_rows = sel.n_rows;
+        }
+        std::mt19937_64 rng(seed);
+        std::normal_distribution<double> dist(0.0, 1.0);
+        size_t rows_done = 0;
+        while (rows_done < sel.n_rows) {
+            const size_t rows_this = std::min(chunk_rows, sel.n_rows - rows_done);
+            const size_t elems_this = rows_this * (size_t) ne0;
+            const size_t bytes_this = rows_this * row_bytes;
+            const size_t byte_off = sel.byte_start + rows_done * row_bytes;
+            std::vector<float> f32(elems_this);
+            to_float_chunk(t->type, base + off + byte_off, f32.data(), elems_this);
+            for (size_t i = 0; i < elems_this; i++) {
+                const double x = (double) f32[i];
+                double y = x;
+                if (op == "scale") y = x * value;
+                else if (op == "set") y = value;
+                else if (op == "add") y = x + value;
+                else if (op == "zero") y = 0.0;
+                else if (op == "noise") y = x + value * dist(rng);
+                else throw std::runtime_error("unknown op: " + op);
+                f32[i] = (float) y;
+            }
+            std::vector<float> qw;
+            if (ggml_quantize_requires_imatrix(t->type)) qw.assign((size_t) ne0, 1.0f);
+            std::vector<uint8_t> quantized(bytes_this);
+            const size_t qbytes = ggml_quantize_chunk(t->type, f32.data(), quantized.data(), 0,
+                                                      (int64_t) rows_this, ne0, qw.empty() ? nullptr : qw.data());
+            if (qbytes != bytes_this) {
+                throw std::runtime_error("quantize size mismatch");
+            }
+            memcpy(base + off + byte_off, quantized.data(), bytes_this);
+            rows_done += rows_this;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
     json action_op(llama_model * model, const std::string & model_path, const json & req) {
         ensure_model(model, model_path);
         const std::string name = json_string(req, "tensor");
@@ -836,9 +1075,11 @@ struct server_live_weights::impl {
                 f32[i] = (float) y;
             }
 
+            std::vector<float> qw;
+            if (ggml_quantize_requires_imatrix(t->type)) qw.assign((size_t) ne0, 1.0f);
             std::vector<uint8_t> quantized(bytes_this);
             const size_t qbytes = ggml_quantize_chunk(t->type, f32.data(), quantized.data(), 0,
-                                                      (int64_t) rows_this, ne0, nullptr);
+                                                      (int64_t) rows_this, ne0, qw.empty() ? nullptr : qw.data());
             if (qbytes != bytes_this) {
                 throw std::runtime_error("quantize size mismatch");
             }
@@ -879,6 +1120,910 @@ struct server_live_weights::impl {
             out["seeded"] = seeded;
         }
         return out;
+    }
+
+    std::vector<expert_layer_info> find_expert_layers(int & n_experts_out) {
+        std::map<int, std::map<std::string, std::string>> by_layer;
+        static const std::regex re(R"(^blk\.([0-9]+)\.ffn_(gate|up|down)_exps\.weight$)");
+        for (const auto & name : tensor_order) {
+            std::smatch m;
+            if (!std::regex_match(name, m, re)) {
+                continue;
+            }
+            by_layer[std::stoi(m[1].str())][m[2].str()] = name;
+        }
+        std::vector<expert_layer_info> layers;
+        n_experts_out = 0;
+        for (const auto & kv : by_layer) {
+            const auto & kinds = kv.second;
+            if (!kinds.count("gate") || !kinds.count("up") || !kinds.count("down")) {
+                continue;
+            }
+            int n_exp = -1;
+            bool ok = true;
+            for (const char * kind : {"gate", "up", "down"}) {
+                ggml_tensor * t = find_tensor(kinds.at(kind));
+                if (t->ne[2] <= 1 || t->ne[3] != 1) {
+                    ok = false;
+                    break;
+                }
+                if (n_exp < 0) n_exp = (int) t->ne[2];
+                else if (n_exp != (int) t->ne[2]) ok = false;
+            }
+            if (!ok) {
+                continue;
+            }
+            expert_layer_info info;
+            info.layer = kv.first;
+            info.n_experts = n_exp;
+            info.tensors.push_back({"gate", kinds.at("gate")});
+            info.tensors.push_back({"up", kinds.at("up")});
+            info.tensors.push_back({"down", kinds.at("down")});
+            layers.push_back(std::move(info));
+            if (n_experts_out == 0) n_experts_out = n_exp;
+        }
+        return layers;
+    }
+
+    std::vector<expert_part> expert_parts(const expert_layer_info & layer, int expert) {
+        if (expert < 0 || expert >= layer.n_experts) {
+            throw std::runtime_error("expert index out of range for layer");
+        }
+        std::vector<expert_part> parts;
+        for (const auto & kt : layer.tensors) {
+            ggml_tensor * t = find_tensor(kt.second);
+            if (!is_editable_type(t->type)) {
+                throw std::runtime_error(std::string("expert tensor type is not editable: ") + kt.second + " (" + ggml_type_name(t->type) + ")");
+            }
+            if (!is_gpu_tensor(t)) {
+                throw std::runtime_error("expert tensor is not on the GPU: " + kt.second);
+            }
+            expert_part p;
+            p.tensor = kt.second;
+            p.kind   = kt.first;
+            p.t = t;
+            p.rows_per_expert = t->ne[1];
+            p.sel = selection_for_rows(t, (size_t) expert * (size_t) t->ne[1], (size_t) t->ne[1]);
+            parts.push_back(std::move(p));
+        }
+        return parts;
+    }
+
+    static json expert_part_json(const expert_part & p, int expert) {
+        return json {
+            {"tensor", p.tensor},
+            {"kind", p.kind},
+            {"type", ggml_type_name(p.t->type)},
+            {"dims", json::array({p.t->ne[0], p.t->ne[1], p.t->ne[2]})},
+            {"scope", "block"},
+            {"row", 0},
+            {"block", expert},
+            {"row_start", (int64_t) p.sel.row_start},
+            {"n_rows", (int64_t) p.sel.n_rows},
+            {"byte_start", (int64_t) p.sel.byte_start},
+            {"byte_count", (int64_t) p.sel.byte_count},
+            {"row_bytes", ggml_row_size(p.t->type, p.t->ne[0])},
+            {"n_elements", (int64_t) p.sel.elem_count},
+        };
+    }
+
+    json action_experts(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        int n_experts = 0;
+        auto layers = find_expert_layers(n_experts);
+        if (layers.empty()) {
+            return json {
+                {"is_moe", false},
+                {"message", "This model is not a mixture-of-experts (MoE) model: no per-layer ffn_gate_exps/ffn_up_exps/ffn_down_exps expert tensors were found, so expert pruning does not apply."},
+                {"layers", json::array()},
+            };
+        }
+        json layers_json = json::array();
+        for (const auto & info : layers) {
+            json tensors_json = json::array();
+            for (const auto & kt : info.tensors) {
+                ggml_tensor * t = find_tensor(kt.second);
+                tensors_json.push_back(json {
+                    {"kind", kt.first},
+                    {"tensor", kt.second},
+                    {"type", ggml_type_name(t->type)},
+                    {"dims", json::array({t->ne[0], t->ne[1], t->ne[2]})},
+                    {"rows_per_expert", (int64_t) t->ne[1]},
+                    {"row_bytes", ggml_row_size(t->type, t->ne[0])},
+                    {"expert_bytes", (int64_t) t->ne[1] * ggml_row_size(t->type, t->ne[0])},
+                    {"expert_elements", (int64_t) t->ne[0] * t->ne[1]},
+                });
+            }
+            layers_json.push_back(json {
+                {"layer", info.layer},
+                {"n_experts", info.n_experts},
+                {"tensors", tensors_json},
+            });
+        }
+        json out {
+            {"is_moe", true},
+            {"message", ""},
+            {"expert_count", n_experts},
+            {"layer_count", (int) layers.size()},
+            {"layers", layers_json},
+            {"off_count", (int) experts_off.size()},
+            {"layers_off", json::array()},
+        };
+        json loff = json::array();
+        for (const auto & le : experts_off) {
+            loff.push_back(json {{"layer", le.first}, {"expert", le.second}});
+        }
+        out["layers_off"] = loff;
+        if (req.contains("layer") && !req.at("layer").is_null()) {
+            const int layer_id = (int) json_int(req, "layer", 0);
+            auto it = std::find_if(layers.begin(), layers.end(), [&](const expert_layer_info & l) { return l.layer == layer_id; });
+            if (it == layers.end()) {
+                throw std::runtime_error("layer has no MoE expert tensors");
+            }
+            json experts = json::array();
+            for (int e = 0; e < it->n_experts; e++) {
+                auto parts = expert_parts(*it, e);
+                json pj = json::array();
+                for (const auto & p : parts) {
+                    pj.push_back(expert_part_json(p, e));
+                }
+                experts.push_back(json {
+                    {"expert", e},
+                    {"enabled", experts_off.count({layer_id, e}) == 0},
+                    {"parts", pj},
+                });
+            }
+            out["selected_layer"] = layer_id;
+            out["experts"] = experts;
+        }
+        return out;
+    }
+
+    json action_expert_set(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        int n_experts = 0;
+        auto layers = find_expert_layers(n_experts);
+        if (layers.empty()) {
+            throw std::runtime_error("this model is not a MoE model; expert pruning does not apply");
+        }
+        const int layer_id = (int) json_int(req, "layer", -1);
+        const int expert = (int) json_int(req, "expert", -1);
+        const bool enabled = json_bool(req, "enabled", false);
+        auto it = std::find_if(layers.begin(), layers.end(), [&](const expert_layer_info & l) { return l.layer == layer_id; });
+        if (it == layers.end()) {
+            throw std::runtime_error("layer has no MoE expert tensors");
+        }
+        auto parts = expert_parts(*it, expert);
+        const auto key = std::make_pair(layer_id, expert);
+        const bool is_off = experts_off.count(key) > 0;
+        json parts_json = json::array();
+        size_t weights_touched = 0;
+        size_t bytes_touched = 0;
+        for (const auto & p : parts) {
+            parts_json.push_back(expert_part_json(p, expert));
+            weights_touched += p.sel.elem_count;
+            bytes_touched += p.sel.byte_count;
+        }
+        if (!enabled && is_off) {
+            return json {
+                {"changed", false}, {"layer", layer_id}, {"expert", expert}, {"enabled", false},
+                {"weights_touched", weights_touched}, {"bytes_touched", bytes_touched}, {"parts", parts_json},
+                {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+            };
+        }
+        if (enabled && !is_off) {
+            return json {
+                {"changed", false}, {"layer", layer_id}, {"expert", expert}, {"enabled", true},
+                {"weights_touched", weights_touched}, {"bytes_touched", bytes_touched}, {"parts", parts_json},
+                {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+            };
+        }
+        if (!enabled) {
+            if (bytes_touched == 0 || history_bytes + bytes_touched > MAX_UNDO_BYTES) {
+                throw std::runtime_error("expert cut is too large for the undo history; undo or restore other edits first");
+            }
+            undo_op u;
+            u.description = "expert off blk." + std::to_string(layer_id) + " expert " + std::to_string(expert);
+            u.kind = "expert";
+            u.expert_layer = layer_id;
+            u.expert_index = expert;
+            for (const auto & p : parts) {
+                undo_part part;
+                part.name = p.tensor;
+                part.byte_offset = p.sel.byte_start;
+                part.old_bytes.resize(p.sel.byte_count);
+                read_bytes_live(p.t, p.sel.byte_start, part.old_bytes.data(), p.sel.byte_count);
+                u.parts.push_back(std::move(part));
+            }
+            for (const auto & p : parts) {
+                write_operation(p.t, p.sel, "zero", 0.0, 0);
+            }
+            u.bytes = bytes_touched;
+            history.push_back(std::move(u));
+            history_bytes += bytes_touched;
+            for (const auto & p : parts) {
+                edited.insert(p.tensor);
+            }
+            experts_off.insert(key);
+            return json {
+                {"changed", true}, {"layer", layer_id}, {"expert", expert}, {"enabled", false},
+                {"weights_touched", weights_touched}, {"bytes_touched", bytes_touched}, {"parts", parts_json},
+                {"can_undo", !history.empty()}, {"undo_bytes", history_bytes}, {"description", "expert off blk." + std::to_string(layer_id) + " expert " + std::to_string(expert)},
+            };
+        }
+        // enabling: restore the exact file bytes and drop the matching cut from undo history
+        for (const auto & p : parts) {
+            copy_disk_range_to_live(p.t, p.tensor, p.sel.byte_start, p.sel.byte_count);
+        }
+        erase_history_where([&](const undo_op & op) {
+            if (op.kind != "expert" || op.expert_layer != layer_id || op.expert_index != expert) {
+                return false;
+            }
+            return true;
+        });
+        recompute_edited();
+        experts_off.erase(key);
+        return json {
+            {"changed", true}, {"layer", layer_id}, {"expert", expert}, {"enabled", true},
+            {"weights_touched", weights_touched}, {"bytes_touched", bytes_touched}, {"parts", parts_json},
+            {"can_undo", !history.empty()}, {"undo_bytes", history_bytes}, {"description", "expert on blk." + std::to_string(layer_id) + " expert " + std::to_string(expert)},
+        };
+    }
+
+    preset_def * find_preset(const std::string & id) {
+        for (auto & p : presets) {
+            if (p.id == id) return &p;
+        }
+        return nullptr;
+    }
+
+    json preset_json(const preset_def & p) {
+        json steps = json::array();
+        size_t weights_touched = 0, bytes_touched = 0;
+        for (const auto & s : p.steps) {
+            steps.push_back(step_to_json(s));
+            ggml_tensor * t = find_tensor(s.tensor);
+            double v = 0.0; uint64_t sd = 0;
+            tensor_sel sel = step_selection(t, s, &v, &sd);
+            weights_touched += sel.elem_count;
+            bytes_touched += sel.byte_count;
+        }
+        return json {
+            {"id", p.id},
+            {"name", p.name},
+            {"steps", steps},
+            {"weights_touched", weights_touched},
+            {"bytes_touched", bytes_touched},
+            {"active", active_preset == p.id && !active_random},
+            {"measurement", p.measurement},
+        };
+    }
+
+    json action_presets(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        json arr = json::array();
+        for (const auto & p : presets) {
+            arr.push_back(preset_json(p));
+        }
+        return json {
+            {"presets", arr},
+            {"active_preset", active_preset},
+            {"active_random", active_random},
+            {"edited", edited.size()},
+            {"can_undo", !history.empty()},
+        };
+    }
+
+    json action_preset_save(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string name = json_string(req, "name");
+        if (name.empty()) {
+            throw std::runtime_error("preset name is required");
+        }
+        if (!req.contains("steps") || !req.at("steps").is_array() || req.at("steps").empty()) {
+            throw std::runtime_error("preset needs at least one step");
+        }
+        preset_def p;
+        const std::string id = json_string(req, "id");
+        if (!id.empty()) {
+            if (!find_preset(id)) {
+                throw std::runtime_error("unknown preset: " + id);
+            }
+            if (active_preset == id || active_random) {
+                throw std::runtime_error("turn off the active preset before changing it");
+            }
+            p.id = id;
+        } else {
+            p.id = "p" + std::to_string(++preset_seq);
+        }
+        p.name = name;
+        for (const auto & sj : req.at("steps")) {
+            preset_step s = parse_step(sj);
+            ggml_tensor * t = find_tensor(s.tensor);
+            if (!is_gpu_tensor(t)) {
+                throw std::runtime_error("preset step tensor is not on the GPU: " + s.tensor);
+            }
+            double v = 0.0; uint64_t sd = 0;
+            step_selection(t, s, &v, &sd);
+            if (s.op != "scale" && s.op != "add" && s.op != "set" && s.op != "zero" && s.op != "noise") {
+                throw std::runtime_error("unknown preset step op: " + s.op);
+            }
+            p.steps.push_back(std::move(s));
+        }
+        preset_def * existing = find_preset(p.id);
+        if (existing) {
+            p.measurement = existing->measurement;
+            *existing = p;
+        } else {
+            presets.push_back(p);
+        }
+        return json {{"preset", preset_json(p)}, {"presets", action_presets(model, model_path)}};
+    }
+
+    json action_preset_delete(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        if (id == active_preset || (active_random && !id.empty())) {
+            throw std::runtime_error("turn off the active preset before deleting it");
+        }
+        auto it = std::remove_if(presets.begin(), presets.end(), [&](const preset_def & p) { return p.id == id; });
+        if (it == presets.end()) {
+            throw std::runtime_error("unknown preset: " + id);
+        }
+        presets.erase(it, presets.end());
+        return action_presets(model, model_path);
+    }
+
+    // Apply a list of steps as one tracked operation; validates history room before writing.
+    json apply_steps_tracked(const std::vector<preset_step> & steps, const std::string & description,
+                             const std::string & kind, const std::string & preset_id, size_t & weights_out) {
+        size_t bytes_total = 0;
+        weights_out = 0;
+        struct resolved { ggml_tensor * t; tensor_sel sel; preset_step s; };
+        std::vector<resolved> rs;
+        for (const auto & s : steps) {
+            ggml_tensor * t = find_tensor(s.tensor);
+            double v = 0.0; uint64_t sd = 0;
+            tensor_sel sel = step_selection(t, s, &v, &sd);
+            if (s.op != "scale" && s.op != "add" && s.op != "set" && s.op != "zero" && s.op != "noise") {
+                throw std::runtime_error("unknown op: " + s.op);
+            }
+            bytes_total += sel.byte_count;
+            weights_out += sel.elem_count;
+            rs.push_back({t, sel, s});
+        }
+        if (bytes_total == 0 || history_bytes + bytes_total > MAX_UNDO_BYTES) {
+            throw std::runtime_error("edit is too large for the undo history; undo or restore other edits first");
+        }
+        undo_op u;
+        u.description = description;
+        u.kind = kind;
+        u.preset_id = preset_id;
+        for (const auto & r : rs) {
+            undo_part part;
+            part.name = r.s.tensor;
+            part.byte_offset = r.sel.byte_start;
+            part.old_bytes.resize(r.sel.byte_count);
+            read_bytes_live(r.t, r.sel.byte_start, part.old_bytes.data(), r.sel.byte_count);
+            u.parts.push_back(std::move(part));
+        }
+        for (const auto & r : rs) {
+            double v = r.s.value;
+            if (r.s.op == "zero") v = 0.0;
+            if (r.s.op == "noise" && v == 0.0) v = 0.01;
+            uint64_t sd = r.s.seeded ? (uint64_t) r.s.seed : (uint64_t) std::random_device{}();
+            write_operation(r.t, r.sel, r.s.op, v, sd);
+        }
+        u.bytes = bytes_total;
+        history.push_back(std::move(u));
+        history_bytes += bytes_total;
+        for (const auto & r : rs) {
+            edited.insert(r.s.tensor);
+        }
+        return json {{"weights_touched", weights_out}, {"bytes_written", bytes_total}, {"steps", steps.size()}};
+    }
+
+    void restore_steps_to_disk(const std::vector<preset_step> & steps) {
+        for (const auto & s : steps) {
+            ggml_tensor * t = find_tensor(s.tensor);
+            double v = 0.0; uint64_t sd = 0;
+            tensor_sel sel = step_selection(t, s, &v, &sd);
+            copy_disk_range_to_live(t, s.tensor, sel.byte_start, sel.byte_count);
+        }
+    }
+
+    json action_preset_apply(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        const bool enabled = json_bool(req, "enabled", true);
+        if (enabled) {
+            preset_def * p = find_preset(id);
+            if (!p) throw std::runtime_error("unknown preset: " + id);
+            if (!edited.empty()) {
+                throw std::runtime_error("other edited weights are present; turn them off first");
+            }
+            size_t weights = 0;
+            json applied = apply_steps_tracked(p->steps, "preset: " + p->name, "preset", p->id, weights);
+            active_preset = p->id;
+            active_random = false;
+            return json {
+                {"changed", true}, {"enabled", true}, {"id", p->id},
+                {"weights_touched", weights}, {"applied", applied},
+                {"presets", action_presets(model, model_path)},
+                {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+            };
+        }
+        if (!active_random && (active_preset.empty() || (!id.empty() && id != active_preset))) {
+            return json {{"changed", false}, {"enabled", false}, {"presets", action_presets(model, model_path)}};
+        }
+        std::vector<preset_step> steps;
+        std::string desc;
+        if (active_random) {
+            steps = active_random_steps;
+            desc = "random";
+        } else {
+            preset_def * p = find_preset(active_preset);
+            if (p) steps = p->steps;
+            desc = active_preset;
+        }
+        restore_steps_to_disk(steps);
+        if (active_random) {
+            erase_history_where([](const undo_op & op) { return op.kind == "random"; });
+        } else {
+            const std::string pid = active_preset;
+            erase_history_where([&](const undo_op & op) { return op.kind == "preset" && op.preset_id == pid; });
+        }
+        recompute_edited();
+        active_preset.clear();
+        active_random = false;
+        active_random_steps.clear();
+        return json {
+            {"changed", true}, {"enabled", false},
+            {"presets", action_presets(model, model_path)},
+            {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+        };
+    }
+
+    std::vector<preset_step> make_random_steps(const std::vector<preset_step> & base, uint64_t seed, json * seed_used) {
+        std::mt19937_64 rng(seed);
+        std::vector<preset_step> out;
+        for (const auto & s : base) {
+            ggml_tensor * t = find_tensor(s.tensor);
+            preset_step r = s;
+            if (s.scope == "row") {
+                if (t->ne[1] > 1) {
+                    int64_t nr = (int64_t)(rng() % (uint64_t) t->ne[1]);
+                    if (nr == s.row) nr = (nr + 1) % t->ne[1];
+                    r.row = nr;
+                }
+            } else if (s.scope == "block") {
+                if (t->ne[2] > 1) {
+                    int64_t nb = (int64_t)(rng() % (uint64_t) t->ne[2]);
+                    if (nb == s.block) nb = (nb + 1) % t->ne[2];
+                    r.block = nb;
+                }
+            } else {
+                // full-tensor preset: same number of weights with random noise
+                r.op = "noise";
+                r.value = 0.01;
+            }
+            if (r.op == "noise") {
+                r.seeded = true;
+                r.seed = (int64_t)(rng() & 0x7fffffff);
+            }
+            out.push_back(r);
+        }
+        if (seed_used) *seed_used = seed;
+        return out;
+    }
+
+    json action_preset_random(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        const bool enabled = json_bool(req, "enabled", true);
+        if (enabled) {
+            preset_def * p = find_preset(id);
+            if (!p) throw std::runtime_error("unknown preset: " + id);
+            if (!edited.empty()) {
+                throw std::runtime_error("other edited weights are present; turn them off first");
+            }
+            uint64_t seed = (uint64_t) std::random_device{}();
+            auto rsteps = make_random_steps(p->steps, seed, nullptr);
+            size_t weights = 0;
+            size_t bytes_total = 0;
+            for (const auto & s : rsteps) {
+                ggml_tensor * t = find_tensor(s.tensor);
+                double v = 0.0; uint64_t sd = 0;
+                tensor_sel sel = step_selection(t, s, &v, &sd);
+                bytes_total += sel.byte_count;
+                weights += sel.elem_count;
+            }
+            if (bytes_total == 0 || history_bytes + bytes_total > MAX_UNDO_BYTES) {
+                throw std::runtime_error("random baseline is too large for the undo history");
+            }
+            json applied = apply_steps_tracked(rsteps, "random baseline for: " + p->name, "random", p->id, weights);
+            active_random = true;
+            active_preset.clear();
+            active_random_steps = rsteps;
+            json rj = json::array();
+            for (const auto & s : rsteps) rj.push_back(step_to_json(s));
+            return json {
+                {"changed", true}, {"enabled", true}, {"id", p->id}, {"random_seed", (int64_t) seed},
+                {"weights_touched", weights}, {"bytes_written", bytes_total}, {"steps", rj},
+                {"applied", applied}, {"presets", action_presets(model, model_path)},
+                {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+            };
+        }
+        if (!active_random) {
+            return json {{"changed", false}, {"enabled", false}, {"presets", action_presets(model, model_path)}};
+        }
+        restore_steps_to_disk(active_random_steps);
+        erase_history_where([](const undo_op & op) { return op.kind == "random"; });
+        recompute_edited();
+        active_random = false;
+        active_random_steps.clear();
+        return json {
+            {"changed", true}, {"enabled", false},
+            {"presets", action_presets(model, model_path)},
+            {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+        };
+    }
+
+    json action_preset_note_measure(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        preset_def * p = find_preset(id);
+        if (!p) throw std::runtime_error("unknown preset: " + id);
+        p->measurement = req.contains("measurement") ? req.at("measurement") : json::object();
+        return json {{"ok", true}, {"preset", preset_json(*p)}};
+    }
+
+    static std::vector<double> solve_system(std::vector<std::vector<double>> A, std::vector<double> b) {
+        const int n = (int) b.size();
+        for (int col = 0; col < n; col++) {
+            int piv = col;
+            for (int r = col + 1; r < n; r++) {
+                if (std::fabs(A[r][col]) > std::fabs(A[piv][col])) piv = r;
+            }
+            if (std::fabs(A[piv][col]) < 1e-15) {
+                throw std::runtime_error("steering linear system is singular; add more example pairs or vary them");
+            }
+            std::swap(A[col], A[piv]);
+            std::swap(b[col], b[piv]);
+            for (int r = col + 1; r < n; r++) {
+                const double f = A[r][col] / A[col][col];
+                if (f == 0.0) continue;
+                for (int c = col; c < n; c++) A[r][c] -= f * A[col][c];
+                b[r] -= f * b[col];
+            }
+        }
+        std::vector<double> x(n);
+        for (int i = n - 1; i >= 0; i--) {
+            double s = b[i];
+            for (int j = i + 1; j < n; j++) s -= A[i][j] * x[j];
+            x[i] = s / A[i][i];
+        }
+        return x;
+    }
+
+    // Reference solve: a.h ~ 1 on inside states, ~ 0 on outside states, shrunk
+    // against the outside states as background. No background library is used.
+    static std::vector<double> resolve_direction(const std::vector<std::vector<double>> & HD,
+                                                 const std::vector<std::vector<double>> & HF) {
+        const size_t p = HD[0].size();
+        const size_t nh = HD.size(), nf = HF.size();
+        const size_t k = nh + nf;
+        std::vector<std::vector<double>> K;
+        K.reserve(k);
+        for (const auto & h : HD) K.push_back(h);
+        for (const auto & h : HF) K.push_back(h);
+        double sum2 = 0.0;
+        for (const auto & h : HF) for (double v : h) sum2 += v * v;
+        const double tau = sum2 / ((double) nf * (double) p);
+        if (!(tau > 0.0)) throw std::runtime_error("outside hidden states are all zero");
+        const double al = 0.1 * tau;
+        const double be = 0.7 / (double) nf;
+        std::vector<std::vector<double>> G(nf, std::vector<double>(nf, 0.0));
+        for (size_t i = 0; i < nf; i++) for (size_t j = 0; j < nf; j++) {
+            double s = 0.0;
+            for (size_t d = 0; d < p; d++) s += HF[i][d] * HF[j][d];
+            G[i][j] = s;
+        }
+        std::vector<std::vector<double>> A(nf, std::vector<double>(nf, 0.0));
+        for (size_t i = 0; i < nf; i++) for (size_t j = 0; j < nf; j++) {
+            A[i][j] = G[i][j] / al + (i == j ? 1.0 / be : 0.0);
+        }
+        // CK = cinv(K): k x p
+        std::vector<std::vector<double>> CK(k, std::vector<double>(p, 0.0));
+        for (size_t i = 0; i < k; i++) {
+            std::vector<double> rhs(nf, 0.0);
+            for (size_t j = 0; j < nf; j++) {
+                double s = 0.0;
+                for (size_t d = 0; d < p; d++) s += HF[j][d] * K[i][d];
+                rhs[j] = s / al;
+            }
+            std::vector<double> S = solve_system(A, rhs);
+            for (size_t d = 0; d < p; d++) {
+                double corr = 0.0;
+                for (size_t j = 0; j < nf; j++) corr += S[j] * HF[j][d];
+                CK[i][d] = K[i][d] / al - corr / al;
+            }
+        }
+        std::vector<std::vector<double>> M(k, std::vector<double>(k, 0.0));
+        for (size_t i = 0; i < k; i++) for (size_t j = 0; j < k; j++) {
+            double s = 0.0;
+            for (size_t d = 0; d < p; d++) s += K[i][d] * CK[j][d];
+            M[i][j] = s;
+        }
+        double trace = 0.0;
+        for (size_t i = 0; i < k; i++) trace += M[i][i];
+        const double reg = 0.1 * trace / (double) k;
+        std::vector<std::vector<double>> Ms = M;
+        for (size_t i = 0; i < k; i++) Ms[i][i] += reg;
+        std::vector<double> y(k, 0.0);
+        for (size_t i = 0; i < nh; i++) y[i] = 1.0;
+        std::vector<double> c = solve_system(Ms, y);
+        std::vector<double> a(p, 0.0);
+        for (size_t d = 0; d < p; d++) {
+            double s = 0.0;
+            for (size_t i = 0; i < k; i++) s += CK[i][d] * c[i];
+            a[d] = s;
+        }
+        return a;
+    }
+
+    static double dot_vec(const std::vector<double> & a, const std::vector<double> & b) {
+        double s = 0.0;
+        for (size_t i = 0; i < a.size(); i++) s += a[i] * b[i];
+        return s;
+    }
+
+    json steering_json(const steering_def & s) {
+        return json {
+            {"id", s.id},
+            {"name", s.name},
+            {"inside", s.inside},
+            {"outside", s.outside},
+            {"target", s.target},
+            {"target_token", s.target_token},
+            {"beta", s.beta},
+            {"measures", s.measures},
+            {"test", s.test},
+            {"ready", s.ready},
+            {"enabled", steering_enabled.count(s.id) > 0},
+        };
+    }
+
+    json action_steering_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        json arr = json::array();
+        for (const auto & s : steerings) arr.push_back(steering_json(s));
+        json active = json::array();
+        for (const auto & id : steering_enabled) active.push_back(id);
+        return json {
+            {"directions", arr},
+            {"active", active},
+            {"edited", edited.size()},
+            {"can_undo", !history.empty()},
+        };
+    }
+
+    json action_steering_build(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        if (!edited.empty()) {
+            throw std::runtime_error("edited weights are present; turn them all off before measuring hidden states");
+        }
+        const std::string name = json_string(req, "name");
+        const std::string inside = json_string(req, "inside");
+        const std::string outside = json_string(req, "outside");
+        const std::string target = json_string(req, "target");
+        const int64_t target_token = json_int(req, "target_token", -1);
+        if (name.empty() || inside.empty() || outside.empty() || target.empty()) {
+            throw std::runtime_error("name, inside instruction, outside instruction and target word are required");
+        }
+        if (target_token < 0) {
+            throw std::runtime_error("target word must map to one token id");
+        }
+        if (!req.contains("examples") || !req.at("examples").is_array() || req.at("examples").empty()) {
+            throw std::runtime_error("at least one example pair (question with inside/outside hidden states) is required");
+        }
+        std::vector<std::vector<double>> HD, HF;
+        size_t dim = 0;
+        for (const auto & ex : req.at("examples")) {
+            if (!ex.is_object() || !ex.contains("hidden_inside") || !ex.contains("hidden_outside")) {
+                throw std::runtime_error("each example needs hidden_inside and hidden_outside arrays");
+            }
+            auto parse_vec = [&](const json & jv) -> std::vector<double> {
+                if (!jv.is_array() || jv.empty()) throw std::runtime_error("hidden state must be a non-empty array");
+                std::vector<double> v; v.reserve(jv.size());
+                for (const auto & x : jv) {
+                    if (!x.is_number()) throw std::runtime_error("hidden state values must be numbers");
+                    const double d = x.get<double>();
+                    if (!std::isfinite(d)) throw std::runtime_error("hidden state contains a non-finite value");
+                    v.push_back(d);
+                }
+                return v;
+            };
+            auto hi = parse_vec(ex.at("hidden_inside"));
+            auto ho = parse_vec(ex.at("hidden_outside"));
+            if (dim == 0) dim = hi.size();
+            if (hi.size() != dim || ho.size() != dim) throw std::runtime_error("hidden state vectors have different lengths");
+            HD.push_back(std::move(hi));
+            HF.push_back(std::move(ho));
+        }
+        std::vector<double> a = resolve_direction(HD, HF);
+        double in_min = 1e300, in_max = -1e300, in_sum = 0.0, out_abs = 0.0, out_sum = 0.0;
+        for (const auto & h : HD) {
+            const double v = dot_vec(a, h);
+            in_min = std::min(in_min, v); in_max = std::max(in_max, v); in_sum += v;
+        }
+        for (const auto & h : HF) {
+            const double v = dot_vec(a, h);
+            out_abs = std::max(out_abs, std::fabs(v)); out_sum += v;
+        }
+        steering_def s;
+        s.id = "s" + std::to_string(++steering_seq);
+        s.name = name;
+        s.inside = inside;
+        s.outside = outside;
+        s.target = target;
+        s.target_token = target_token;
+        s.a = std::move(a);
+        s.beta = 1.5 * 12.0 / std::max(0.05, in_min);
+        s.ready = true;
+        s.measures = json {
+            {"pairs", (int) HD.size()},
+            {"dim", (int) dim},
+            {"inside_min", in_min},
+            {"inside_mean", in_sum / (double) HD.size()},
+            {"inside_max", in_max},
+            {"outside_max_abs", out_abs},
+            {"outside_mean", out_sum / (double) HF.size()},
+        };
+        steerings.push_back(std::move(s));
+        return json {{"direction", steering_json(steerings.back())}, {"steering", action_steering_state(model, model_path)}};
+    }
+
+    std::vector<float> disk_row_floats(ggml_tensor * t, const std::string & name, size_t row_index) {
+        const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+        const disk_loc & loc = find_disk(name, ggml_nbytes(t));
+        std::vector<uint8_t> bytes = read_file_range(loc.path, loc.offset + row_index * row_bytes, row_bytes);
+        std::vector<float> vals((size_t) t->ne[0]);
+        to_float_chunk(t->type, bytes.data(), vals.data(), vals.size());
+        return vals;
+    }
+
+    void write_row_floats(ggml_tensor * t, size_t row_index, const std::vector<float> & vals) {
+        const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+        if (vals.size() != (size_t) t->ne[0]) {
+            throw std::runtime_error("row length does not match output tensor width");
+        }
+        std::vector<float> qw;
+        if (ggml_quantize_requires_imatrix(t->type)) qw.assign((size_t) t->ne[0], 1.0f);
+        std::vector<uint8_t> quantized(row_bytes);
+        const size_t qbytes = ggml_quantize_chunk(t->type, vals.data(), quantized.data(), 0, 1, t->ne[0], qw.empty() ? nullptr : qw.data());
+        if (qbytes != row_bytes) {
+            throw std::runtime_error("quantize size mismatch while writing steering row");
+        }
+        write_bytes_live(t, row_index * row_bytes, quantized.data(), row_bytes);
+    }
+
+    json action_steering_toggle(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        const bool enabled = json_bool(req, "enabled", true);
+        auto it = std::find_if(steerings.begin(), steerings.end(), [&](const steering_def & s) { return s.id == id; });
+        if (it == steerings.end()) {
+            throw std::runtime_error("unknown steering direction: " + id);
+        }
+        if (!it->ready) {
+            throw std::runtime_error("steering direction is not ready");
+        }
+        ggml_tensor * out = find_tensor("output.weight");
+        if (!is_editable_type(out->type) || !is_gpu_tensor(out)) {
+            throw std::runtime_error("output.weight must be an editable GPU tensor for steering");
+        }
+        const size_t row_bytes = ggml_row_size(out->type, out->ne[0]);
+        for (const auto & s : steerings) {
+            if (!s.ready) continue;
+            if (s.a.size() != (size_t) out->ne[0]) {
+                throw std::runtime_error("direction dimension does not match output.weight width");
+            }
+            if (s.target_token < 0 || s.target_token >= out->ne[1]) {
+                throw std::runtime_error("target token is out of range for output.weight");
+            }
+        }
+        for (const auto & op : history) {
+            if (op.kind == "steering") continue;
+            for (const auto & part : op.parts) {
+                if (part.name == "output.weight") {
+                    throw std::runtime_error("there is another edit on output.weight; turn it off before steering");
+                }
+            }
+        }
+        std::set<int64_t> tokens;
+        for (const auto & s : steerings) {
+            if (s.ready) tokens.insert(s.target_token);
+        }
+        if (history_bytes + tokens.size() * row_bytes > MAX_UNDO_BYTES) {
+            throw std::runtime_error("steering edit is too large for the undo history; undo or restore other edits first");
+        }
+        // steering owns its target rows: start again from the file bytes
+        erase_history_where([](const undo_op & op) { return op.kind == "steering"; });
+        recompute_edited();
+        for (int64_t tok : tokens) {
+            copy_disk_range_to_live(out, "output.weight", (size_t) tok * row_bytes, row_bytes);
+        }
+        if (enabled) steering_enabled.insert(it->id);
+        else steering_enabled.erase(it->id);
+        std::vector<undo_part> parts;
+        size_t bytes = 0;
+        size_t rows_written = 0;
+        for (int64_t tok : tokens) {
+            std::vector<double> add((size_t) out->ne[0], 0.0);
+            bool any = false;
+            for (const auto & s : steerings) {
+                if (!s.ready || s.target_token != tok || !steering_enabled.count(s.id)) continue;
+                any = true;
+                for (size_t j = 0; j < add.size(); j++) add[j] += s.beta * s.a[j];
+            }
+            if (!any) continue;
+            std::vector<float> vals = disk_row_floats(out, "output.weight", (size_t) tok);
+            for (size_t j = 0; j < vals.size(); j++) vals[j] = (float) ((double) vals[j] + add[j]);
+            undo_part part;
+            part.name = "output.weight";
+            part.byte_offset = (size_t) tok * row_bytes;
+            part.old_bytes.resize(row_bytes);
+            read_bytes_live(out, part.byte_offset, part.old_bytes.data(), row_bytes);
+            write_row_floats(out, (size_t) tok, vals);
+            bytes += row_bytes;
+            rows_written++;
+            parts.push_back(std::move(part));
+        }
+        if (!parts.empty()) {
+            undo_op u;
+            std::string names;
+            for (const auto & s : steerings) {
+                if (s.ready && steering_enabled.count(s.id)) {
+                    if (!names.empty()) names += ", ";
+                    names += s.name;
+                }
+            }
+            u.description = "steering on: " + names;
+            u.kind = "steering";
+            u.bytes = bytes;
+            u.parts = std::move(parts);
+            history.push_back(std::move(u));
+            history_bytes += bytes;
+            edited.insert("output.weight");
+        }
+        json active = json::array();
+        for (const auto & aid : steering_enabled) active.push_back(aid);
+        return json {
+            {"changed", true}, {"id", id}, {"enabled", steering_enabled.count(id) > 0},
+            {"active", active}, {"rows_written", rows_written}, {"bytes_written", bytes},
+            {"can_undo", !history.empty()}, {"undo_bytes", history_bytes},
+            {"steering", action_steering_state(model, model_path)},
+        };
+    }
+
+    json action_steering_note(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        auto it = std::find_if(steerings.begin(), steerings.end(), [&](const steering_def & s) { return s.id == id; });
+        if (it == steerings.end()) throw std::runtime_error("unknown steering direction: " + id);
+        it->test = req.contains("test") ? req.at("test") : json::object();
+        return json {{"ok", true}, {"direction", steering_json(*it)}};
+    }
+
+    json action_steering_delete(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string id = json_string(req, "id");
+        if (steering_enabled.count(id)) throw std::runtime_error("turn the direction off before deleting it");
+        auto it = std::remove_if(steerings.begin(), steerings.end(), [&](const steering_def & s) { return s.id == id; });
+        if (it == steerings.end()) throw std::runtime_error("unknown steering direction: " + id);
+        steerings.erase(it, steerings.end());
+        return action_steering_state(model, model_path);
     }
 
     void copy_disk_range_to_live(ggml_tensor * t, const std::string & name, size_t byte_start, size_t byte_count) {
@@ -944,6 +2089,11 @@ struct server_live_weights::impl {
             for (const auto & n : names) {
                 edited.erase(n);
             }
+            experts_off.clear();
+            active_preset.clear();
+            active_random = false;
+            active_random_steps.clear();
+            steering_enabled.clear();
             return json {
                 {"changed", !names.empty()},
                 {"restored", names},
@@ -959,6 +2109,8 @@ struct server_live_weights::impl {
             int64_t dummy_col = 0, dummy_n = 0;
             tensor_sel sel = resolve_selection(t, req, false, dummy_col, dummy_n);
             copy_disk_range_to_live(t, name, sel.byte_start, sel.byte_count);
+            if (name == "output.weight") steering_enabled.clear();
+            if (name.find("_exps.") != std::string::npos) experts_off.clear();
             return json {
                 {"changed", true},
                 {"tensor", name},
@@ -971,6 +2123,8 @@ struct server_live_weights::impl {
         copy_disk_range_to_live(t, name, 0, nb);
         erase_history_for_tensor(name);
         edited.erase(name);
+        if (name == "output.weight") steering_enabled.clear();
+        if (name.find("_exps.") != std::string::npos) experts_off.clear();
         return json {
             {"changed", true},
             {"tensor", name},
@@ -989,9 +2143,23 @@ struct server_live_weights::impl {
         undo_op op = std::move(history.back());
         history.pop_back();
         history_bytes -= op.bytes;
-        for (const auto & part : op.parts) {
+        for (auto pit = op.parts.rbegin(); pit != op.parts.rend(); ++pit) {
+            const auto & part = *pit;
             ggml_tensor * t = find_tensor(part.name);
             write_bytes_live(t, part.byte_offset, part.old_bytes.data(), part.old_bytes.size());
+        }
+        if (op.kind == "expert" && op.expert_layer >= 0 && op.expert_index >= 0) {
+            experts_off.erase({op.expert_layer, op.expert_index});
+        }
+        if (op.kind == "steering") {
+            steering_enabled.clear();
+        }
+        if (op.kind == "preset" && active_preset == op.preset_id) {
+            active_preset.clear();
+        }
+        if (op.kind == "random") {
+            active_random = false;
+            active_random_steps.clear();
         }
         for (const auto & part : op.parts) {
             bool still = false;
@@ -1041,6 +2209,45 @@ struct server_live_weights::impl {
         }
         if (action == "undo") {
             return action_undo(model, model_path);
+        }
+        if (action == "experts") {
+            return action_experts(model, model_path, request);
+        }
+        if (action == "expert_set") {
+            return action_expert_set(model, model_path, request);
+        }
+        if (action == "presets") {
+            return action_presets(model, model_path);
+        }
+        if (action == "preset_save") {
+            return action_preset_save(model, model_path, request);
+        }
+        if (action == "preset_delete") {
+            return action_preset_delete(model, model_path, request);
+        }
+        if (action == "preset_apply") {
+            return action_preset_apply(model, model_path, request);
+        }
+        if (action == "preset_random") {
+            return action_preset_random(model, model_path, request);
+        }
+        if (action == "preset_note_measure") {
+            return action_preset_note_measure(model, model_path, request);
+        }
+        if (action == "steering_state") {
+            return action_steering_state(model, model_path);
+        }
+        if (action == "steering_build") {
+            return action_steering_build(model, model_path, request);
+        }
+        if (action == "steering_toggle") {
+            return action_steering_toggle(model, model_path, request);
+        }
+        if (action == "steering_note") {
+            return action_steering_note(model, model_path, request);
+        }
+        if (action == "steering_delete") {
+            return action_steering_delete(model, model_path, request);
         }
         throw std::runtime_error("unknown live-weights action: " + action);
     }

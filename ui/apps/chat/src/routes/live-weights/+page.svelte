@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -44,6 +44,49 @@
 	let answerStatus = $state('');
 	let answerUndoCount = $state(0);
 	let modelId = $state('');
+
+	// expert pruning
+	let expertState = $state<any>(null);
+	let expertLayerData = $state<any>(null);
+	let expertLayer = $state(0);
+	let expertBusy = $state(false);
+	let expertStatus = $state('');
+
+	// edit presets
+	let presetState = $state<any>(null);
+	let presetName = $state('London bias');
+	let presetTensor = $state('output.weight');
+	let presetScope = $state('row');
+	let presetRow = $state(38261);
+	let presetBlock = $state(0);
+	let presetOp = $state('scale');
+	let presetValue = $state(4);
+	let presetSteps = $state<any[]>([]);
+	let presetBusy = $state(false);
+	let presetStatus = $state('');
+	let presetQuestions = $state(
+		'What is the capital of France? Answer with one word. => Paris\nWhat is the capital of the United Kingdom? Answer with one word. => London'
+	);
+	let presetMaxTokens = $state(12);
+	let measureBusy = $state(false);
+	let measureProgress = $state('');
+
+	// steering directions
+	let steeringState = $state<any>(null);
+	let steerName = $state('UK area');
+	let steerInside = $state('You are in the United Kingdom.');
+	let steerOutside = $state('You are in France.');
+	let steerTarget = $state('London');
+	let steerExamples = $state(
+		'What is the capital of France?\nName a European capital.\nWhere is the River Thames?\nWhich city is in England?'
+	);
+	let steerTestPrompt = $state('What is the capital of France? You are in the United Kingdom.');
+	let steerBusy = $state(false);
+	let steerStatus = $state('');
+	let steerProgress = $state('');
+	let steerBefore = $state('');
+	let steerAfter = $state('');
+	let steerCurrent = $state('');
 
 	let filteredTensors = $derived.by(() => {
 		const needle = filter.trim().toLowerCase();
@@ -398,6 +441,381 @@
 		}
 	}
 
+	async function lwAction(action: string, body: any = {}) {
+		return api('/live-weights/action', { action, ...body });
+	}
+
+	async function refreshExperts() {
+		expertBusy = true;
+		try {
+			const first = await lwAction('experts');
+			expertState = first;
+			if (first.is_moe) {
+				const layers: any[] = first.layers ?? [];
+				if (!layers.some((l) => l.layer === Number(expertLayer)) && layers.length) {
+					expertLayer = layers[0].layer;
+				}
+				const withLayer = await lwAction('experts', { layer: Number(expertLayer) });
+				expertState = withLayer;
+				expertLayerData = withLayer;
+			} else {
+				expertLayerData = null;
+			}
+		} catch (e: any) {
+			expertStatus = `Expert pruning failed: ${e.message}`;
+		} finally {
+			expertBusy = false;
+		}
+	}
+
+	async function loadExpertLayer() {
+		expertBusy = true;
+		try {
+			const data = await lwAction('experts', { layer: Number(expertLayer) });
+			expertState = data;
+			expertLayerData = data;
+			expertStatus = `Showing layer ${expertLayer}: ${data.experts?.length ?? 0} experts, ${data.off_count ?? 0} off in total`;
+		} catch (e: any) {
+			expertStatus = `Load layer failed: ${e.message}`;
+		} finally {
+			expertBusy = false;
+		}
+	}
+
+	async function undoExpertCut() {
+		expertBusy = true;
+		try {
+			const res = await api('/live-weights/undo', {});
+			await refreshAll();
+			await refreshExperts();
+			expertStatus = `Undo restored ${res.bytes_restored} bytes (${res.description}); can_undo=${res.can_undo}, undo_bytes=${res.undo_bytes}`;
+		} catch (e: any) {
+			expertStatus = `Undo failed: ${e.message}`;
+		} finally {
+			expertBusy = false;
+		}
+	}
+
+	async function setExpert(expert: number, enabled: boolean) {
+		expertBusy = true;
+		try {
+			const r = await lwAction('expert_set', { layer: Number(expertLayer), expert, enabled });
+			await refreshAll();
+			await refreshExperts();
+			const parts = (r.parts ?? []).map((p: any) => `${p.tensor} rows ${p.row_start}..${p.row_start + p.n_rows - 1}`).join('; ');
+			expertStatus = `Expert ${expert} layer ${expertLayer} switched ${r.enabled ? 'ON' : 'OFF'}: ${r.weights_touched} weights, ${fmtBytes(r.bytes_touched)}, parts: ${parts}. undo bytes=${r.undo_bytes}`;
+		} catch (e: any) {
+			expertStatus = `Expert switch failed: ${e.message}`;
+		} finally {
+			expertBusy = false;
+		}
+	}
+
+	async function refreshPresets() {
+		try {
+			presetState = await lwAction('presets');
+		} catch (e: any) {
+			presetStatus = `Preset list failed: ${e.message}`;
+		}
+	}
+
+	function addPresetStep() {
+		const step: any = {
+			tensor: presetTensor.trim(),
+			scope: presetScope,
+			row: Number(presetRow),
+			block: Number(presetBlock),
+			op: presetOp,
+			value: Number(presetValue)
+		};
+		presetSteps = [...presetSteps, step];
+		presetStatus = `Added step ${presetSteps.length}: ${step.op} on ${step.tensor} (${step.scope})`;
+	}
+
+	async function savePreset() {
+		presetBusy = true;
+		try {
+			if (!presetName.trim()) throw new Error('preset name is required');
+			if (presetSteps.length === 0) throw new Error('add at least one step');
+			const r = await lwAction('preset_save', { name: presetName.trim(), steps: presetSteps });
+			presetState = r.presets;
+			presetStatus = `Saved preset ${r.preset.id} "${r.preset.name}": ${r.preset.steps.length} step(s), ${r.preset.weights_touched} weights (${fmtBytes(r.preset.bytes_touched)})`;
+		} catch (e: any) {
+			presetStatus = `Save preset failed: ${e.message}`;
+		} finally {
+			presetBusy = false;
+		}
+	}
+
+	async function togglePreset(id: string, enabled: boolean) {
+		presetBusy = true;
+		try {
+			const r = await lwAction('preset_apply', { id, enabled });
+			await refreshAll();
+			if (r.presets) presetState = r.presets;
+			else await refreshPresets();
+			presetStatus = enabled
+				? `Applied preset ${id} in one click: ${r.weights_touched} weights written; undo bytes=${r.undo_bytes}`
+				: `Turned preset ${id} off; edited tensors now ${state?.edited?.length ?? 0}`;
+		} catch (e: any) {
+			presetStatus = `Preset switch failed: ${e.message}`;
+		} finally {
+			presetBusy = false;
+		}
+	}
+
+	async function deletePreset(id: string) {
+		presetBusy = true;
+		try {
+			presetState = await lwAction('preset_delete', { id });
+			presetStatus = `Deleted preset ${id}`;
+		} catch (e: any) {
+			presetStatus = `Delete preset failed: ${e.message}`;
+		} finally {
+			presetBusy = false;
+		}
+	}
+
+	async function measurePreset(id: string) {
+		measureBusy = true;
+		presetStatus = '';
+		measureProgress = 'starting measurement';
+		try {
+			const rows = presetQuestions
+				.split(/\r?\n/)
+				.map((l) => l.trim())
+				.filter(Boolean)
+				.map((line) => {
+					const [q, ...rest] = line.split('=>');
+					const expected = rest.join('=>').trim();
+					return { question: q.trim(), expected, original: '', preset: '', random: '', original_ok: false, preset_ok: false, random_ok: false };
+				});
+			if (rows.length === 0) throw new Error('write at least one question line');
+			if (state?.edited?.length) {
+				measureProgress = 'restoring edited weights for a clean baseline';
+				await api('/live-weights/restore', { all: true });
+				await refreshAll();
+				await refreshPresets();
+			}
+			const correct = (answer: string, expected: string) => {
+				if (!expected) return false;
+				return answer.toLowerCase().includes(expected.toLowerCase());
+			};
+			const maxTok = Math.max(1, Number(presetMaxTokens));
+			measureProgress = 'asking original weights';
+			for (const row of rows) {
+				const a = await askModel(row.question, maxTok, false);
+				row.original = a.content || '(empty)';
+				row.original_ok = correct(row.original, row.expected);
+			}
+			measureProgress = 'applying preset';
+			const pa = await lwAction('preset_apply', { id, enabled: true });
+			await refreshAll();
+			await refreshPresets();
+			for (const row of rows) {
+				const a = await askModel(row.question, maxTok, false);
+				row.preset = a.content || '(empty)';
+				row.preset_ok = correct(row.preset, row.expected);
+			}
+			measureProgress = 'turning preset off';
+			await lwAction('preset_apply', { id, enabled: false });
+			await refreshAll();
+			measureProgress = 'applying random baseline (same number of weights)';
+			const ra = await lwAction('preset_random', { id, enabled: true });
+			await refreshAll();
+			for (const row of rows) {
+				const a = await askModel(row.question, maxTok, false);
+				row.random = a.content || '(empty)';
+				row.random_ok = correct(row.random, row.expected);
+			}
+			measureProgress = 'turning random baseline off';
+			await lwAction('preset_random', { id, enabled: false });
+			await refreshAll();
+			const measurement = {
+				rows,
+				questions: rows.map((r) => r.question),
+				preset_weights: pa.weights_touched,
+				random_weights: ra.weights_touched,
+				random_seed: ra.random_seed,
+				random_steps: ra.steps,
+				preset_summary: { correct: rows.filter((r) => r.preset_ok).length, total: rows.length },
+				random_summary: { correct: rows.filter((r) => r.random_ok).length, total: rows.length },
+				original_summary: { correct: rows.filter((r) => r.original_ok).length, total: rows.length }
+			};
+			await lwAction('preset_note_measure', { id, measurement });
+			await refreshPresets();
+			presetStatus = `Measured preset ${id}: preset ${measurement.preset_summary.correct}/${rows.length} correct, random baseline ${measurement.random_summary.correct}/${rows.length} correct, both touched ${pa.weights_touched}/${ra.weights_touched} weights`;
+			measureProgress = 'done';
+		} catch (e: any) {
+			presetStatus = `Measure failed: ${e.message}`;
+			measureProgress = '';
+			try {
+				await lwAction('preset_random', { enabled: false });
+				await lwAction('preset_apply', { enabled: false });
+				await refreshAll();
+				await refreshPresets();
+			} catch {}
+		} finally {
+			measureBusy = false;
+		}
+	}
+
+	async function refreshSteering() {
+		try {
+			steeringState = await lwAction('steering_state');
+		} catch (e: any) {
+			steerStatus = `Steering list failed: ${e.message}`;
+		}
+	}
+
+	async function buildSteering() {
+		steerBusy = true;
+		steerStatus = '';
+		steerBefore = '';
+		steerAfter = '';
+		steerCurrent = '';
+		try {
+			if (state?.edited?.length) throw new Error('edited weights are present; turn them all off before measuring hidden states');
+			const name = steerName.trim();
+			const inside = steerInside.trim();
+			const outside = steerOutside.trim();
+			const target = steerTarget.trim();
+			if (!name || !inside || !outside || !target) throw new Error('name, inside, outside and target are required');
+			const questions = steerExamples.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+			if (questions.length === 0) throw new Error('write at least one example question');
+			const tok = await api('/tokenize', { content: target, add_special: false });
+			const targetTokens: number[] = tok.tokens ?? [];
+			if (targetTokens.length !== 1) throw new Error(`target "${target}" tokenized to ${targetTokens.length} tokens; use a single-token word`);
+			const examples: any[] = [];
+			for (let i = 0; i < questions.length; i++) {
+				const q = questions[i];
+				const pin = `${q} ${inside}`.trim();
+				const pout = `${q} ${outside}`.trim();
+				const tmpl = (content: string) =>
+					api('/apply-template', {
+						messages: [{ role: 'user', content }],
+						reasoning_effort: 'none',
+						chat_template_kwargs: { enable_thinking: false }
+					});
+				const fmtIn = await tmpl(pin);
+				const fmtOut = await tmpl(pout);
+				steerProgress = `reading hidden state ${i * 2 + 1} of ${questions.length * 2}: ${pin.slice(0, 60)}`;
+				const hin = await api('/live-weights/hidden', { prompt: fmtIn.prompt });
+				steerProgress = `reading hidden state ${i * 2 + 2} of ${questions.length * 2}: ${pout.slice(0, 60)}`;
+				const hout = await api('/live-weights/hidden', { prompt: fmtOut.prompt });
+				if (!Array.isArray(hin.hidden) || !Array.isArray(hout.hidden)) throw new Error('hidden-state response missing hidden vector');
+				examples.push({
+					question: q,
+					prompt_inside: pin,
+					prompt_outside: pout,
+					n_tokens_inside: hin.n_tokens,
+					n_tokens_outside: hout.n_tokens,
+					hidden_inside: hin.hidden,
+					hidden_outside: hout.hidden
+				});
+			}
+			steerProgress = 'solving direction from inside/outside hidden states';
+			const r = await lwAction('steering_build', {
+				name,
+				inside,
+				outside,
+				target,
+				target_token: targetTokens[0],
+				examples
+			});
+			steeringState = r.steering;
+			const m = r.direction.measures;
+			steerStatus = `Built direction ${r.direction.id} "${r.direction.name}": target token ${r.direction.target_token} (${target}), dim ${m.dim}, pairs ${m.pairs}, a.h_in min/mean ${fmtNum(m.inside_min)}/${fmtNum(m.inside_mean)}, |a.h_out| max ${fmtNum(m.outside_max_abs)}, beta ${fmtNum(r.direction.beta)}`;
+			steerProgress = 'direction saved';
+		} catch (e: any) {
+			steerStatus = `Build direction failed: ${e.message}`;
+			steerProgress = '';
+		} finally {
+			steerBusy = false;
+		}
+	}
+
+	async function toggleSteering(id: string, enabled: boolean) {
+		steerBusy = true;
+		try {
+			const r = await lwAction('steering_toggle', { id, enabled });
+			await refreshAll();
+			if (r.steering) steeringState = r.steering;
+			else await refreshSteering();
+			steerStatus = `Direction ${id} switched ${enabled ? 'ON' : 'OFF'}: ${r.rows_written} output row(s) written, ${r.bytes_written} bytes; active=${(r.active ?? []).join(', ') || 'none'}; undo bytes=${r.undo_bytes}`;
+		} catch (e: any) {
+			steerStatus = `Steering switch failed: ${e.message}`;
+		} finally {
+			steerBusy = false;
+		}
+	}
+
+	async function testSteering(id: string) {
+		steerBusy = true;
+		steerStatus = '';
+		try {
+			const prompt = steerTestPrompt.trim();
+			if (!prompt) throw new Error('test prompt is required');
+			const dir = (steeringState?.directions ?? []).find((d: any) => d.id === id);
+			if (!dir) throw new Error('unknown direction');
+			if (dir.enabled) {
+				await toggleSteering(id, false);
+			}
+			steerProgress = 'asking before (direction off)';
+			const before = await askModel(prompt, 12, false);
+			steerBefore = before.content || '(empty)';
+			steerProgress = 'switching direction on and asking after';
+			await toggleSteering(id, true);
+			const after = await askModel(prompt, 12, false);
+			steerAfter = after.content || '(empty)';
+			steerCurrent = steerAfter;
+			await lwAction('steering_note', { id, test: { prompt, before: steerBefore, after: steerAfter } });
+			await refreshSteering();
+			steerStatus = `Before/after on "${prompt}": before=${JSON.stringify(steerBefore)}, after=${JSON.stringify(steerAfter)} (switch left ON)`;
+			steerProgress = 'test done'; 
+		} catch (e: any) {
+			steerStatus = `Steering test failed: ${e.message}`;
+			steerProgress = '';
+		} finally {
+			steerBusy = false;
+		}
+	}
+
+	async function askSteeringCurrent() {
+		steerBusy = true;
+		try {
+			steerProgress = 'asking with the current switch state';
+			const r = await askModel(steerTestPrompt.trim(), 12, false);
+			steerCurrent = r.content || '(empty)';
+			const active = (steeringState?.active ?? []).join(', ') || 'none';
+			steerStatus = `Current answer with steering switches [${active}]: ${JSON.stringify(steerCurrent)}`;
+			steerProgress = '';
+		} catch (e: any) {
+			steerStatus = `Ask failed: ${e.message}`;
+		} finally {
+			steerBusy = false;
+		}
+	}
+
+	async function deleteSteering(id: string) {
+		steerBusy = true;
+		try {
+			steeringState = await lwAction('steering_delete', { id });
+			steerStatus = `Deleted direction ${id}`;
+		} catch (e: any) {
+			steerStatus = `Delete direction failed: ${e.message}`;
+		} finally {
+			steerBusy = false;
+		}
+	}
+
+	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering') {
+		tab = t;
+		if (t === 'experts') void refreshExperts();
+		if (t === 'presets') void refreshPresets();
+		if (t === 'steering') void refreshSteering();
+	}
+
 	function fmtBytes(n: number) {
 		if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GiB`;
 		if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MiB`;
@@ -429,8 +847,11 @@
 			</p>
 		</div>
 		<div class="lw-tabs">
-			<button class:active={tab === 'editor'} onclick={() => (tab = 'editor')}>Weight editor</button>
-			<button class:active={tab === 'answer'} onclick={() => (tab = 'answer')}>Targeted answer edit</button>
+			<button class:active={tab === 'editor'} onclick={() => selectTab('editor')}>Weight editor</button>
+			<button class:active={tab === 'answer'} onclick={() => selectTab('answer')}>Targeted answer edit</button>
+			<button class:active={tab === 'experts'} onclick={() => selectTab('experts')}>Expert pruning</button>
+			<button class:active={tab === 'presets'} onclick={() => selectTab('presets')}>Edit presets</button>
+			<button class:active={tab === 'steering'} onclick={() => selectTab('steering')}>Steering directions</button>
 			<button disabled={loading} onclick={() => refreshAll()}>{loading ? 'Refreshing...' : 'Refresh'}</button>
 		</div>
 	</div>
@@ -555,7 +976,7 @@
 				{#if status}<div class="lw-status">{status}</div>{/if}
 			</div>
 		</div>
-	{:else}
+	{:else if tab === 'answer'}
 		<div class="lw-panel lw-answer-panel">
 			<h2>Targeted answer edit</h2>
 			<p class="lw-hint">
@@ -597,6 +1018,288 @@
 					<div>{line}</div>
 				{/each}
 			</div>
+		</div>
+	{:else if tab === 'experts'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Expert pruning (MoE)</h2>
+			{#if expertState && !expertState.is_moe}
+				<div class="lw-status" data-testid="not-moe">{expertState.message}</div>
+			{:else if expertState && expertState.is_moe}
+				<p class="lw-hint">
+					Switch whole experts off and back on in the live GPU weights, per layer. Each expert is the
+					<code>block</code> (third dimension index) of <code>ffn_gate_exps</code>, <code>ffn_up_exps</code> and
+					<code>ffn_down_exps</code>; rows are rewritten in the tensor's own quant format. Every cut is one undo
+					operation, so the existing Undo button restores the exact original bytes.
+				</p>
+				<div class="lw-state">
+					<span><b>MoE model:</b> yes</span>
+					<span><b>Layers with experts:</b> {expertState.layer_count}</span>
+					<span><b>Experts per layer:</b> {expertState.expert_count}</span>
+					<span><b>Experts off:</b> {expertState.off_count}</span>
+				</div>
+				<div class="lw-form-row">
+					<label>Layer
+						<select bind:value={expertLayer}>
+							{#each expertState.layers as l (l.layer)}
+								<option value={l.layer}>{l.layer}</option>
+							{/each}
+						</select>
+					</label>
+					<button onclick={loadExpertLayer} disabled={expertBusy}>Show experts for layer</button>
+					<button onclick={refreshExperts} disabled={expertBusy}>Refresh expert state</button>
+					<button onclick={undoExpertCut} disabled={expertBusy || !state?.can_undo}>Undo last cut (existing undo path)</button>
+				</div>
+				{#if expertLayerData && expertLayerData.selected_layer !== undefined}
+					<p class="lw-hint">
+						Layer {expertLayerData.selected_layer}: showing all {expertLayerData.experts?.length ?? 0} experts. Row and byte
+						ranges are in the live tensor layout (0-based, end exclusive for bytes; rows show inclusive range).
+					</p>
+					<div class="lw-expert-list">
+						{#each expertLayerData.experts as ex (ex.expert)}
+							<div class="lw-expert-card" data-expert={ex.expert}>
+								<div class="lw-expert-head">
+									<b>Expert {ex.expert}</b>
+									<span class="badge" class:ok={ex.enabled} class:edited={!ex.enabled}>{ex.enabled ? 'ON' : 'OFF'}</span>
+									<button onclick={() => setExpert(ex.expert, !ex.enabled)} disabled={expertBusy}>
+										{ex.enabled ? 'Switch off' : 'Switch on'}
+									</button>
+								</div>
+								{#each ex.parts as p}
+									<div class="lw-expert-part">
+										<b>{p.kind}</b> <code>{p.tensor}</code> ({p.type}, {p.dims.join(' x ')}) &middot;
+										block {p.block}, rows {p.row_start}..{p.row_start + p.n_rows - 1} ({p.n_rows} rows),
+										bytes {p.byte_start}..{p.byte_start + p.byte_count - 1} ({fmtBytes(p.byte_count)}),
+										{p.n_elements} weights, {p.row_bytes} bytes/row
+									</div>
+								{/each}
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<p class="lw-muted">Loading expert ranges...</p>
+				{/if}
+			{:else}
+				<p class="lw-muted">Loading expert layout...</p>
+			{/if}
+			{#if expertStatus}<div class="lw-status">{expertStatus}</div>{/if}
+		</div>
+	{:else if tab === 'presets'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Edit presets</h2>
+			<p class="lw-hint">
+				Save a named edit (one or more weight operations), apply it in one click, and measure it against a random
+				edit that touches the same number of weights. Measurement runs the same questions on original weights, the
+				preset, and the random baseline, then shows all three side by side.
+			</p>
+			<h3>Build a preset</h3>
+			<div class="lw-form-row">
+				<label>Name
+					<input type="text" bind:value={presetName} placeholder="Preset name" />
+				</label>
+				<label>Tensor
+					<input type="text" bind:value={presetTensor} placeholder="output.weight" />
+				</label>
+				<label>Scope
+					<select bind:value={presetScope}>
+						<option value="tensor">tensor</option>
+						<option value="row">row (dim 1)</option>
+						<option value="block">block (dim 2)</option>
+					</select>
+				</label>
+				<label>Row
+					<input type="number" min="0" bind:value={presetRow} />
+				</label>
+				<label>Block
+					<input type="number" min="0" bind:value={presetBlock} />
+				</label>
+				<label>Operation
+					<select bind:value={presetOp}>
+						<option value="scale">multiply (scale)</option>
+						<option value="add">add</option>
+						<option value="set">set value</option>
+						<option value="zero">zero</option>
+						<option value="noise">add noise</option>
+					</select>
+				</label>
+				<label>Value
+					<input type="number" step="any" bind:value={presetValue} />
+				</label>
+				<button onclick={addPresetStep}>Add step</button>
+				<button class="primary" onclick={savePreset} disabled={presetBusy}>Save preset</button>
+				<button onclick={() => (presetSteps = [])} disabled={presetSteps.length === 0}>Clear steps</button>
+			</div>
+			{#if presetSteps.length > 0}
+				<div class="lw-step-list">
+					{#each presetSteps as s, i}
+						<div class="lw-expert-part">
+							step {i + 1}: {s.op} value {s.value} on <code>{s.tensor}</code> ({s.scope}
+							{#if s.scope === 'row'}, row {s.row}{/if}
+							{#if s.scope === 'row' || s.scope === 'block'}, block {s.block}{/if})
+						</div>
+					{/each}
+				</div>
+			{/if}
+			<h3>Saved presets</h3>
+			{#if presetState}
+				{#if (presetState.presets ?? []).length === 0}
+					<p class="lw-muted">No presets saved yet.</p>
+				{/if}
+				{#each presetState.presets as p (p.id)}
+					<div class="lw-preset-card" data-preset={p.id}>
+						<div class="lw-expert-head">
+							<b>{p.name}</b>
+							<span class="badge">{p.id}</span>
+							<span class="badge" class:ok={p.active} class:edited={!p.active && p.active === false && p.measurement}>{p.active ? 'APPLIED' : 'OFF'}</span>
+							<span class="lw-dims">{p.steps.length} step(s), {p.weights_touched} weights, {fmtBytes(p.bytes_touched)}</span>
+							<button class="primary" onclick={() => togglePreset(p.id, !p.active)} disabled={presetBusy || measureBusy}>
+								{p.active ? 'Turn off' : 'Apply in one click'}
+							</button>
+							<button onclick={() => measurePreset(p.id)} disabled={presetBusy || measureBusy}>Measure preset vs random</button>
+							<button onclick={() => deletePreset(p.id)} disabled={presetBusy || measureBusy || p.active}>Delete</button>
+						</div>
+						<div class="lw-expert-part">
+							{#each p.steps as s, i}
+								<span>{i > 0 ? ' + ' : ''}{s.op} {s.value} <code>{s.tensor}</code> ({s.scope}{s.scope === 'row' ? ` row ${s.row}` : ''}{s.scope === 'block' ? ` block ${s.block}` : ''})</span>
+							{/each}
+						</div>
+						{#if p.measurement && p.measurement.rows}
+							<div class="lw-read" data-measure={p.id}>
+								<div class="lw-read-head">
+									<b>Measured side by side</b>
+									<span>
+										weights touched: preset {p.measurement.preset_weights}, random baseline {p.measurement.random_weights}
+										(random seed {p.measurement.random_seed}) &middot;
+										correct: preset {p.measurement.preset_summary?.correct}/{p.measurement.preset_summary?.total}, random {p.measurement.random_summary?.correct}/{p.measurement.random_summary?.total}, original {p.measurement.original_summary?.correct}/{p.measurement.original_summary?.total}
+									</span>
+								</div>
+								<table class="lw-table">
+									<thead>
+										<tr><th>Question</th><th>Original</th><th>Preset</th><th>Random baseline (same weights)</th></tr>
+									</thead>
+									<tbody>
+										{#each p.measurement.rows as row}
+											<tr>
+												<td>{row.question}<br /><small>expected: {row.expected || '-'}</small></td>
+												<td class:ok-cell={row.original_ok}>{row.original}</td>
+												<td class:ok-cell={row.preset_ok}>{row.preset}</td>
+												<td class:ok-cell={row.random_ok}>{row.random}</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{/if}
+					</div>
+				{/each}
+			{:else}
+				<p class="lw-muted">Loading presets...</p>
+			{/if}
+			<h3>Measurement questions</h3>
+			<div class="lw-form-row">
+				<label class="wide">One question per line; optional expected answer after =&gt;
+					<textarea rows="4" bind:value={presetQuestions}></textarea>
+				</label>
+				<label>Max tokens
+					<input type="number" min="1" max="128" bind:value={presetMaxTokens} />
+				</label>
+			</div>
+			{#if measureProgress}<div class="lw-status">Measurement: {measureProgress}</div>{/if}
+			{#if presetStatus}<div class="lw-status">{presetStatus}</div>{/if}
+		</div>
+	{:else}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Steering directions</h2>
+			<p class="lw-hint">
+				Build a direction from example pairs using the running model's real final hidden states (one inside
+				instruction and one outside instruction per question). The page saves the direction, and the switch adds
+				its vector to the target token row of <code>output.weight</code> live in GPU memory. The before/after test asks
+				the same prompt with the switch off and then on.
+			</p>
+			<h3>Build a direction</h3>
+			<div class="lw-form-row">
+				<label>Name
+					<input type="text" bind:value={steerName} />
+				</label>
+				<label>Inside instruction
+					<input type="text" bind:value={steerInside} size="34" />
+				</label>
+				<label>Outside instruction
+					<input type="text" bind:value={steerOutside} size="30" />
+				</label>
+				<label>Target word (1 token)
+					<input type="text" bind:value={steerTarget} />
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Example questions, one per line
+					<textarea rows="4" bind:value={steerExamples}></textarea>
+				</label>
+				<button class="primary" onclick={buildSteering} disabled={steerBusy}>Build from examples</button>
+			</div>
+			{#if steerProgress}<div class="lw-status">{steerProgress}</div>{/if}
+			<h3>Saved directions</h3>
+			{#if steeringState}
+				{#if (steeringState.directions ?? []).length === 0}
+					<p class="lw-muted">No steering directions saved yet.</p>
+				{/if}
+				{#each steeringState.directions as d (d.id)}
+					<div class="lw-steer-card" data-steer={d.id}>
+						<div class="lw-expert-head">
+							<b>{d.name}</b>
+							<span class="badge">{d.id}</span>
+							<span class="badge" class:ok={d.enabled} class:edited={!d.enabled}>{d.enabled ? 'ON' : 'OFF'}</span>
+							<span class="lw-dims">target {d.target} (token {d.target_token}), beta {fmtNum(d.beta)}</span>
+							<button class="primary" onclick={() => toggleSteering(d.id, !d.enabled)} disabled={steerBusy}>
+								{d.enabled ? 'Switch off' : 'Switch on'}
+							</button>
+							<button onclick={() => testSteering(d.id)} disabled={steerBusy}>Test before / after</button>
+							<button onclick={() => deleteSteering(d.id)} disabled={steerBusy || d.enabled}>Delete</button>
+						</div>
+						<div class="lw-expert-part">
+							Inside: <code>{d.inside}</code> &middot; Outside: <code>{d.outside}</code><br />
+							Measured on {d.measures?.pairs} pair(s), dim {d.measures?.dim}: a.h_inside min {fmtNum(d.measures?.inside_min)}, mean
+							{fmtNum(d.measures?.inside_mean)}; |a.h_outside| max {fmtNum(d.measures?.outside_max_abs)}
+						</div>
+						{#if d.test && (d.test.before || d.test.after)}
+							<div class="lw-answer-cards">
+								<div class="lw-card">
+									<span>Before (switch off)</span>
+									<strong>{d.test.before || '-'}</strong>
+								</div>
+								<div class="lw-card">
+									<span>After (switch on)</span>
+									<strong>{d.test.after || '-'}</strong>
+								</div>
+							</div>
+							<div class="lw-dims">Test prompt: {d.test.prompt}</div>
+						{/if}
+					</div>
+				{/each}
+			{:else}
+				<p class="lw-muted">Loading steering directions...</p>
+			{/if}
+			<h3>Test prompt and answers</h3>
+			<div class="lw-form-row">
+				<label class="wide">Prompt
+					<textarea rows="2" bind:value={steerTestPrompt}></textarea>
+				</label>
+				<button onclick={askSteeringCurrent} disabled={steerBusy}>Ask now with current switch</button>
+			</div>
+			<div class="lw-answer-cards">
+				<div class="lw-card">
+					<span>Before (switch off)</span>
+					<strong>{steerBefore || '-'}</strong>
+				</div>
+				<div class="lw-card">
+					<span>After (switch on)</span>
+					<strong>{steerAfter || '-'}</strong>
+				</div>
+				<div class="lw-card">
+					<span>Current answer (switch as it is now)</span>
+					<strong>{steerCurrent || '-'}</strong>
+				</div>
+			</div>
+			{#if steerStatus}<div class="lw-status">{steerStatus}</div>{/if}
 		</div>
 	{/if}
 </div>
@@ -936,5 +1639,74 @@
 	.lw-muted {
 		color: #64748b;
 		font-size: 0.8rem;
+	}
+	.lw-expert-list {
+		max-height: 48rem;
+		overflow-y: auto;
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		margin-top: 0.5rem;
+	}
+	.lw-expert-card,
+	.lw-preset-card,
+	.lw-steer-card {
+		border: 1px solid #e2e8f0;
+		border-radius: 0.5rem;
+		padding: 0.5rem 0.6rem;
+		background: #f8fafc;
+		display: flex;
+		flex-direction: column;
+		gap: 0.3rem;
+		margin-bottom: 0.5rem;
+	}
+	.lw-expert-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.45rem;
+		font-size: 0.8rem;
+	}
+	.lw-expert-part {
+		font-size: 0.72rem;
+		color: #475569;
+		line-height: 1.4;
+		word-break: break-word;
+	}
+	.lw-expert-part code {
+		font-size: 0.7rem;
+		background: #fff;
+		border: 1px solid #e2e8f0;
+		border-radius: 0.25rem;
+		padding: 0.02rem 0.2rem;
+	}
+	.lw-step-list {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		margin: 0.4rem 0;
+	}
+	.lw-table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 0.74rem;
+		margin-top: 0.4rem;
+	}
+	.lw-table th,
+	.lw-table td {
+		border: 1px solid #e2e8f0;
+		padding: 0.35rem 0.45rem;
+		text-align: left;
+		vertical-align: top;
+		white-space: pre-wrap;
+		word-break: break-word;
+	}
+	.lw-table th {
+		background: #f1f5f9;
+		color: #334155;
+	}
+	.lw-table td.ok-cell {
+		background: #dcfce7;
+		color: #166534;
 	}
 </style>

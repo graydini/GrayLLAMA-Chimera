@@ -1982,6 +1982,14 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+void llama_context::set_embeddings_only(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+    if (cparams.embeddings_only != value) {
+        sched_need_reserve = true;
+    }
+    cparams.embeddings_only = value;
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -2652,7 +2660,15 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
                     const uint32_t n_embd_out = hparams.n_embd_out();
 
                     GGML_ASSERT(n_outputs*n_embd_out <= (int64_t) embd.size);
-                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data, 0, n_outputs*n_embd_out*sizeof(float));
+                    // the graph result row can be narrower than n_embd_out (e.g. qwen4exp final mixer);
+                    // copy each row into the n_embd_out stride without reading past the tensor
+                    GGML_ASSERT(t_embd->type == GGML_TYPE_F32);
+                    GGML_ASSERT(t_embd->ne[1] >= (int64_t) n_outputs);
+                    const size_t row_width = (size_t) t_embd->ne[0];
+                    const size_t row_bytes = ggml_row_size(t_embd->type, (int64_t) row_width);
+                    for (uint32_t row = 0; row < n_outputs; ++row) {
+                        ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data + (size_t) row*n_embd_out, row*row_bytes, row_width*sizeof(float));
+                    }
                 } break;
             case LLAMA_POOLING_TYPE_MEAN:
             case LLAMA_POOLING_TYPE_CLS:
@@ -3131,7 +3147,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy
                         if (n_outputs) {
                             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            GGML_ASSERT(t_embd->type == GGML_TYPE_F32);
+                            GGML_ASSERT(t_embd->ne[1] >= (int64_t) n_outputs);
+                            const size_t row_width = (size_t) t_embd->ne[0];
+                            const size_t row_bytes = ggml_row_size(t_embd->type, (int64_t) row_width);
+                            for (uint32_t row = 0; row < n_outputs; ++row) {
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out + (size_t) row*n_embd_out, row*row_bytes, row_width*sizeof(float));
+                            }
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_MEAN:
@@ -3337,8 +3359,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
 
+    // embedding output may ask for every token of a batch even when the normal
+    // decode output limit is one token (e.g. hidden-state reads on a chat server)
+    const int64_t n_outputs_embd = cparams.embeddings ? std::max<int64_t>(n_outputs_max, n_batch) : n_outputs_max;
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
-    embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
+    embd.size       = has_embd       ? n_embd_out*n_outputs_embd : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
 
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
@@ -3469,7 +3494,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     this->n_outputs = 0;
 
-    GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
+    // embedding output may ask for every token of a batch even when the normal
+    // decode output limit is one token (e.g. hidden-state reads on a chat server)
+    GGML_ASSERT(cparams.embeddings || n_outputs_max <= cparams.n_outputs_max);
 
     return n_outputs_max;
 }
@@ -5738,6 +5765,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
+}
+
+void llama_set_embeddings_only(llama_context * ctx, bool only) {
+    ctx->set_embeddings_only(only);
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {

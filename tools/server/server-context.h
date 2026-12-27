@@ -166,6 +166,8 @@ struct server_routes {
     server_http_context::handler_t post_lw_op;
     server_http_context::handler_t post_lw_restore;
     server_http_context::handler_t post_lw_undo;
+    server_http_context::handler_t post_lw_hidden;
+    server_http_context::handler_t post_lw_action;
     server_http_context::handler_t get_backends;
     server_http_context::handler_t post_load;
     server_http_context::handler_t post_generate;
@@ -182,6 +184,7 @@ private:
             task_response_type res_type,
             const common_chat_session & chat_session = {});
     std::unique_ptr<server_res_generator> handle_live_weights(const server_http_req & req, const json & request);
+    std::unique_ptr<server_res_generator> handle_lw_hidden(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

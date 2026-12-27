@@ -4556,7 +4556,8 @@ private:
                     if (task.lw_request.is_object() && task.lw_request.contains("action") && task.lw_request.at("action").is_string()) {
                         lw_action = task.lw_request.at("action").get<std::string>();
                     }
-                    const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo";
+                    const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo" ||
+                        lw_action == "expert_set" || lw_action == "preset_apply" || lw_action == "preset_random" || lw_action == "steering_toggle";
                     bool any_busy = false;
                     if (lw_mutates) {
                         for (auto & slot : slots) {
@@ -4829,6 +4830,9 @@ private:
             }
 
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            if (slot_batched->task && slot_batched->task->lw_hidden) {
+                llama_set_embeddings_only(ctx_tgt, true);
+            }
         }
 
         int32_t off_next = 0;
@@ -6418,6 +6422,9 @@ private:
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch.view);
+                    if (slot.task->lw_hidden) {
+                        llama_set_embeddings_only(ctx_tgt, false);
+                    }
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -8631,6 +8638,26 @@ void server_routes::init_routes() {
         }
         return handle_live_weights(req, body);
     };
+
+    this->post_lw_hidden = [this](const server_http_req & req) {
+        return handle_lw_hidden(req);
+    };
+
+    this->post_lw_action = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = req.body.empty() ? json::object() : json::parse(req.body);
+        } catch (...) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("action") || !body.at("action").is_string()) {
+            res->error(format_error_response("Request body must contain a string \"action\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        return handle_live_weights(req, body);
+    };
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_live_weights(const server_http_req & req, const json & request) {
@@ -8654,6 +8681,69 @@ std::unique_ptr<server_res_generator> server_routes::handle_live_weights(const s
     auto * lw = dynamic_cast<server_task_result_live_weights *>(result.get());
     GGML_ASSERT(lw != nullptr);
     res->ok(lw->to_json());
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_lw_hidden(const server_http_req & req) {
+    auto res = create_response();
+    json body;
+    try {
+        body = req.body.empty() ? json::object() : json::parse(req.body);
+    } catch (...) {
+        res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    if (!body.is_object() || !body.contains("prompt") || !body.at("prompt").is_string()) {
+        res->error(format_error_response("\"prompt\" must be a string", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    const std::string prompt = body.at("prompt").get<std::string>();
+    std::vector<server_tokens> tokenized = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
+    if (tokenized.empty() || tokenized[0].empty()) {
+        res->error(format_error_response("prompt tokenized to nothing", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    if ((int) tokenized[0].size() > 128) {
+        res->error(format_error_response("prompt is too long for one hidden-state pass (limit 128 tokens)", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_EMBEDDING);
+        task.id       = rd.get_new_id();
+        task.tokens   = std::move(tokenized[0]);
+        task.lw_hidden = true;
+        task.params.res_type       = TASK_RESPONSE_TYPE_NONE;
+        task.params.embd_normalize = 0;
+        rd.post_task(std::move(task));
+    }
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+    if (result->is_error()) {
+        res->error(result->to_json());
+        return res;
+    }
+    auto * emb = dynamic_cast<server_task_result_embd *>(result.get());
+    if (!emb || emb->embedding.empty()) {
+        res->error(format_error_response("server returned no hidden state", ERROR_TYPE_SERVER));
+        return res;
+    }
+    const auto & vec = emb->embedding.back();
+    const int64_t n_embd_model = llama_model_n_embd(ctx_server.model_tgt);
+    const size_t n_hidden = std::min(vec.size(), (size_t) std::max<int64_t>(1, n_embd_model));
+    json arr = json::array();
+    for (size_t i = 0; i < n_hidden; ++i) {
+        arr.push_back((double) vec[i]);
+    }
+    res->ok(json {
+        {"prompt", prompt},
+        {"n_tokens", emb->n_tokens},
+        {"n_embd", (int64_t) n_hidden},
+        {"hidden", arr},
+    });
     return res;
 }
 

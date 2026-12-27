@@ -2430,6 +2430,11 @@ void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, 
     sched_need_reserve        = true;
 }
 
+void llama_context::set_lw_debug_layer(int32_t layer) {
+    cparams.lw_debug_layer = layer;
+    sched_need_reserve     = true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -6026,6 +6031,14 @@ void llama_set_eval_callback(
         void * user_data) {
     if (ctx) {
         ctx->set_eval_callback(cb_eval, user_data);
+    }
+}
+
+void llama_set_lw_debug_layer(
+        llama_context * ctx,
+        int32_t layer) {
+    if (ctx) {
+        ctx->set_lw_debug_layer(layer);
     }
 }
 

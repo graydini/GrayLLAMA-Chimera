@@ -170,6 +170,7 @@ struct llama_context {
         const float * dir_scales = nullptr);
 
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
+    void set_lw_debug_layer(int32_t layer);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory

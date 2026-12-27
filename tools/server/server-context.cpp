@@ -1271,6 +1271,7 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 
 struct server_context_impl {
     friend struct server_context;
+    friend struct server_routes;
 
 public:
     // only use these pointers outside of this class:
@@ -4556,6 +4557,25 @@ private:
                     if (task.lw_request.is_object() && task.lw_request.contains("action") && task.lw_request.at("action").is_string()) {
                         lw_action = task.lw_request.at("action").get<std::string>();
                     }
+                    if (lw_action == "debug_arm" || lw_action == "debug_disarm") {
+                        try {
+                            json out;
+                            if (lw_action == "debug_arm") {
+                                int64_t layer = task.lw_request.value("layer", 20);
+                                int64_t timeout_ms = task.lw_request.value("timeout_ms", 30000);
+                                out = live_weights.debug_arm(ctx_tgt, layer, timeout_ms);
+                            } else {
+                                out = live_weights.debug_disarm(ctx_tgt);
+                            }
+                            auto res = std::make_unique<server_task_result_live_weights>();
+                            res->id   = task.id;
+                            res->data = std::move(out);
+                            queue_results.send(std::move(res));
+                        } catch (const std::exception & e) {
+                            send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                        }
+                        break;
+                    }
                     const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo" ||
                         lw_action == "expert_set" || lw_action == "preset_apply" || lw_action == "preset_random" || lw_action == "steering_toggle" ||
                         lw_action == "outlier_edit" || lw_action == "profile_apply" || lw_action == "save_gguf";
@@ -6241,6 +6261,10 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        if (ret == 0) {
+            live_weights.debug_on_decode_end(ctx_tgt);
+        }
 
         if (ret != 0) {
             if (n_batch == 1 && ret == 1) {
@@ -8658,6 +8682,66 @@ void server_routes::init_routes() {
             return res;
         }
         return handle_live_weights(req, body);
+    };
+
+    this->get_lw_debug_state = [this](const server_http_req & req) {
+        auto res = create_response();
+        (void) req;
+        try {
+            res->ok(ctx_server.live_weights.debug_state());
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_SERVER));
+        }
+        return res;
+    };
+
+    auto lw_debug_post = [this](const server_http_req & req, int kind) mutable {
+        auto res = create_response();
+        json body;
+        try {
+            body = req.body.empty() ? json::object() : json::parse(req.body);
+        } catch (...) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        try {
+            json out;
+            if (kind == 0) {
+                if (!body.contains("index") || !body.at("index").is_number_integer() ||
+                    !body.contains("value") || !body.at("value").is_number()) {
+                    res->error(format_error_response("\"index\" (integer) and \"value\" (number) are required", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                out = ctx_server.live_weights.debug_edit(body.at("index").get<int64_t>(), body.at("value").get<double>());
+            } else if (kind == 1) {
+                out = ctx_server.live_weights.debug_step();
+            } else if (kind == 2) {
+                out = ctx_server.live_weights.debug_continue();
+            } else {
+                out = ctx_server.live_weights.debug_skip_layer();
+            }
+            res->ok(out);
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+        }
+        return res;
+    };
+
+    this->post_lw_debug_edit = [this, lw_debug_post](const server_http_req & req) mutable {
+        return lw_debug_post(req, 0);
+    };
+    this->post_lw_debug_step = [this, lw_debug_post](const server_http_req & req) mutable {
+        return lw_debug_post(req, 1);
+    };
+    this->post_lw_debug_continue = [this, lw_debug_post](const server_http_req & req) mutable {
+        return lw_debug_post(req, 2);
+    };
+    this->post_lw_debug_skip = [this, lw_debug_post](const server_http_req & req) mutable {
+        return lw_debug_post(req, 3);
     };
 }
 

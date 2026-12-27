@@ -84,6 +84,7 @@ struct llama_cparams {
 
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
+    int32_t lw_debug_layer = -1; // layer-stop debugger early head branch (0-based next layer, -1 off)
 
     llama_context * ctx_other;
 

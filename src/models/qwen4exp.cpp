@@ -594,6 +594,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+        if (cparams.lw_debug_layer == il + 1) {
+            // layer-stop debugger: real final head projection of the hidden state before layer il+1
+            hc_mix dbg_mix = build_hc_mix(res_hc,
+                    model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                    nullptr, nullptr, -1);
+            ggml_tensor * dbg_logits = build_head(dbg_mix.cur);
+            cb(dbg_logits, "lw_dbg_logits", il + 1);
+            ggml_build_forward_expand(gf, dbg_logits);
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer

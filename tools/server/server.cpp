@@ -248,6 +248,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/live-weights/undo",       ex_wrapper(routes.post_lw_undo));
     ctx_http.post("/live-weights/hidden",     ex_wrapper(routes.post_lw_hidden));
     ctx_http.post("/live-weights/action",     ex_wrapper(routes.post_lw_action));
+    ctx_http.get ("/live-weights/debug/state",    ex_wrapper(routes.get_lw_debug_state));
+    ctx_http.post("/live-weights/debug/edit",     ex_wrapper(routes.post_lw_debug_edit));
+    ctx_http.post("/live-weights/debug/step",     ex_wrapper(routes.post_lw_debug_step));
+    ctx_http.post("/live-weights/debug/continue", ex_wrapper(routes.post_lw_debug_continue));
+    ctx_http.post("/live-weights/debug/skip",     ex_wrapper(routes.post_lw_debug_skip));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -596,6 +601,11 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lw_undo                = models_routes->proxy_post;
     routes.post_lw_hidden              = models_routes->proxy_post;
     routes.post_lw_action              = models_routes->proxy_post;
+    routes.get_lw_debug_state          = models_routes->proxy_get;
+    routes.post_lw_debug_edit          = models_routes->proxy_post;
+    routes.post_lw_debug_step          = models_routes->proxy_post;
+    routes.post_lw_debug_continue      = models_routes->proxy_post;
+    routes.post_lw_debug_skip          = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
     routes.post_load                   = models_routes->proxy_post;

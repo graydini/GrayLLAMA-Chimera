@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -176,6 +176,20 @@
     let ggufStatus = $state('');
     let ggufResult = $state<any>(null);
 
+
+    // layer stop debugger
+    let dbgPrompt = $state("What is the capital of France? Answer with one short sentence.");
+    let dbgLayer = $state(20);
+    let dbgMaxTokens = $state(24);
+    let dbgState = $state<any>(null);
+    let dbgBusy = $state(false);
+    let dbgBaselineBusy = $state(false);
+    let dbgStatus = $state("");
+    let dbgBaseline = $state("");
+    let dbgStopped = $state("");
+    let dbgEditIndex = $state(0);
+    let dbgEditValue = $state(50);
+    let dbgPoll = null as any;
 
 	let filteredTensors = $derived.by(() => {
 		const needle = filter.trim().toLowerCase();
@@ -1291,7 +1305,7 @@
 		} catch (e: any) { ggufStatus = `Save GGUF failed: ${e.message}`; }
 		finally { ggufBusy = false; }
 	}
-	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation') {
+	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'profiles' | 'outliers' | 'state_map' | 'tensor_names' | 'validation' | 'layer_debug') {
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
@@ -1299,7 +1313,90 @@
 		if (t === 'profiles') void refreshProfiles();
 	if (t === 'tensor_names') { void refreshTensorNames(); void refreshAll(); }
 	if (t === 'validation') void refreshValidation();
+		if (t === 'layer_debug') { void api('/live-weights/debug/state').then((d) => { dbgState = d; }).catch(() => null); }
 	}
+
+    function dbgStopPoll() {
+        if (dbgPoll) { clearInterval(dbgPoll); dbgPoll = null; }
+    }
+    function dbgStartPoll() {
+        dbgStopPoll();
+        dbgPoll = setInterval(async () => {
+            try { dbgState = await api("/live-weights/debug/state"); } catch {}
+        }, 250);
+    }
+    async function dbgRunBaseline() {
+        const prompt = dbgPrompt.trim();
+        if (!prompt) { dbgStatus = "Prompt is required"; return; }
+        dbgBaselineBusy = true;
+        dbgBaseline = "";
+        dbgStatus = "Running unstopped baseline on the running model...";
+        try {
+            const r = await askModel(prompt, Number(dbgMaxTokens), false);
+            dbgBaseline = r.content || "(empty)";
+            dbgStatus = "Unstopped baseline finished.";
+        } catch (e: any) {
+            dbgStatus = "Baseline failed: " + e.message;
+        } finally {
+            dbgBaselineBusy = false;
+        }
+    }
+    async function dbgRunStopped() {
+        const prompt = dbgPrompt.trim();
+        if (!prompt) { dbgStatus = "Prompt is required"; return; }
+        dbgStopPoll();
+        dbgBusy = true;
+        dbgStopped = "";
+        dbgStatus = "Attaching to running server and arming layer stop...";
+        try {
+            state = await api("/live-weights/state");
+            await lwAction("debug_disarm").catch(() => null);
+            dbgState = await lwAction("debug_arm", { layer: Number(dbgLayer), timeout_ms: 30000 });
+            dbgStartPoll();
+            dbgStatus = "Armed at layer " + dbgLayer + "; sending prompt to the running model...";
+            const r = await askModel(prompt, Number(dbgMaxTokens), false);
+            dbgStopped = r.content || "(empty)";
+            dbgStopPoll();
+            dbgState = await api("/live-weights/debug/state");
+            await lwAction("debug_disarm");
+            dbgState = await api("/live-weights/debug/state");
+            dbgStatus = dbgState.auto_released ? "The held pass was released by the fixed time limit." : "Stopped run finished; debug callback disarmed.";
+        } catch (e: any) {
+            dbgStatus = "Stopped run failed: " + e.message;
+            dbgStopPoll();
+            await lwAction("debug_disarm").catch(() => null);
+        } finally {
+            dbgBusy = false;
+        }
+    }
+    async function dbgEditHeld() {
+        try {
+            dbgState = await api("/live-weights/debug/edit", { index: Number(dbgEditIndex), value: Number(dbgEditValue) });
+            dbgStatus = "Changed held hidden value [" + dbgEditIndex + "] to " + dbgEditValue + ".";
+        } catch (e: any) {
+            dbgStatus = "Edit failed: " + e.message;
+        }
+    }
+    async function dbgControl(kind: string) {
+        try {
+            if (kind === "edit") { await dbgEditHeld(); return; }
+            dbgState = await api("/live-weights/debug/" + kind, {});
+            dbgStatus = kind === "step" ? "Step requested: running one layer, then stopping again." :
+                kind === "skip" ? "Skip requested: skipping the rest of the layer and finishing." :
+                "Continue requested: running the rest of the layers to the final answer.";
+        } catch (e: any) {
+            dbgStatus = "Control failed: " + e.message;
+        }
+    }
+    async function dbgDisarm() {
+        try {
+            dbgStopPoll();
+            dbgState = await lwAction("debug_disarm");
+            dbgStatus = "Debug callback disarmed.";
+        } catch (e: any) {
+            dbgStatus = "Disarm failed: " + e.message;
+        }
+    }
 
 	function fmtBytes(n: number) {
 		if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(2)} GiB`;
@@ -1342,6 +1439,7 @@
 			<button class:active={tab === 'state_map'} onclick={() => selectTab('state_map')}>State map</button>
 			<button class:active={tab === 'tensor_names'} onclick={() => selectTab('tensor_names')}>Tensor names</button>
 			<button class:active={tab === 'validation'} onclick={() => selectTab('validation')}>Validation</button>
+			<button class:active={tab === 'layer_debug'} onclick={() => selectTab('layer_debug')}>Layer stop debugger</button>
 			<button disabled={loading} onclick={() => refreshAll()}>{loading ? 'Refreshing...' : 'Refresh'}</button>
 		</div>
 	</div>
@@ -2285,6 +2383,74 @@
 					controls changed {rec.control_changed}/{rec.controls.length} ({rec.control_pct}%) &middot; excluded {rec.excluded.target}/{rec.excluded.control}
 				</div>
 			{/each}
+		</div>
+	{:else if tab === 'layer_debug'}
+		<div class="lw-panel lw-answer-panel" data-layer-debug>
+			<h2>Layer stop debugger</h2>
+			<p class="lw-hint">
+				Stops the real forward pass of this running server at a chosen layer, mid-token, and holds it. The page shows what
+				the held hidden state and early head really contain. The pass is released automatically after the fixed limit.
+			</p>
+			<div class="lw-status" data-debug-timeout>
+				<b>Fixed auto-release limit: {(dbgState?.timeout_sec ?? 30)} seconds</b> ({(dbgState?.timeout_ms ?? 30000)} ms).
+				If this page is closed or the stop is abandoned, the held pass is released after this limit and the server keeps serving other requests.
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Prompt <textarea rows="2" bind:value={dbgPrompt} data-debug-prompt></textarea></label>
+			</div>
+			<div class="lw-form-row">
+				<label>Stop before layer (1..39) <input type="number" min="1" max="39" bind:value={dbgLayer} data-debug-layer /></label>
+				<label>Max tokens <input type="number" min="1" max="128" bind:value={dbgMaxTokens} data-debug-maxtokens /></label>
+				<button class="primary" onclick={dbgRunStopped} disabled={dbgBusy} data-debug-run>Attach &amp; run stopped prompt</button>
+				<button onclick={dbgRunBaseline} disabled={dbgBusy || dbgBaselineBusy || dbgState?.held} data-debug-baseline>Run unstopped baseline</button>
+				<button onclick={dbgDisarm} data-debug-disarm>Disarm debugger</button>
+			</div>
+			{#if dbgStatus}<div class="lw-status" data-debug-status>{dbgStatus}</div>{/if}
+			{#if dbgState && dbgState.target_layer > 0}
+				<div class="lw-status" data-debug-state>
+					<b>Held pass state:</b> {dbgState.held ? 'HELD' : (dbgState.active ? 'ARMED / RUNNING' : 'RELEASED')}
+					&middot; layer {dbgState.layer} (completed layer {dbgState.completed_layer}, target {dbgState.target_layer})
+					&middot; token index {dbgState.token_index} of {dbgState.n_tokens} token(s)
+					&middot; edits {dbgState.edit_count}
+					{#if dbgState.held}&middot; auto-release in {((dbgState.remaining_ms ?? 0) / 1000).toFixed(1)} s{/if}
+					{#if dbgState.release_reason}&middot; release: {dbgState.release_reason}{/if}
+				</div>
+				{#if dbgState.hidden && dbgState.hidden.dim}
+					<div class="lw-dims" data-debug-hidden>
+						<b>Hidden vector at held point:</b> dim {dbgState.hidden.dim} (hc streams {dbgState.hidden.hc})
+						&middot; min {dbgState.hidden.min}
+						&middot; max {dbgState.hidden.max}
+						&middot; mean {dbgState.hidden.mean}
+						&middot; first values [{dbgState.hidden.first?.join(", ")}]
+					</div>
+				{/if}
+				{#if dbgState.top_tokens && dbgState.top_tokens.length}
+					<div data-debug-top>
+						<b>Top tokens the model would pick if it stopped here</b>{#if !dbgState.top_tokens_current} <span class="lw-muted">(from the stop before the later step or edit)</span>{/if}
+						<table class="lw-table">
+							<thead><tr><th>#</th><th>Token id</th><th>Piece</th><th>Logit</th></tr></thead>
+							<tbody>
+								{#each dbgState.top_tokens as t, i}
+									<tr><td>{i + 1}</td><td>{t.token}</td><td><code>{t.piece}</code></td><td>{t.logit}</td></tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				{/if}
+				<div class="lw-form-row">
+					<label>Hidden index <input type="number" min="0" bind:value={dbgEditIndex} data-debug-edit-index /></label>
+					<label>New value <input type="number" step="any" bind:value={dbgEditValue} data-debug-edit-value /></label>
+					<button onclick={() => dbgControl('edit')} disabled={!dbgState.held} data-debug-edit>Edit one hidden value</button>
+					<button onclick={() => dbgControl('step')} disabled={!dbgState.held} data-debug-step>Step +1 layer</button>
+					<button onclick={() => dbgControl('skip')} disabled={!dbgState.held} data-debug-skip>Skip layer and finish</button>
+					<button class="primary" onclick={() => dbgControl('continue')} disabled={!dbgState.held} data-debug-continue>Continue to end</button>
+				</div>
+			{/if}
+			<h3>Side-by-side answers</h3>
+			<div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;" data-debug-compare>
+				<div class="lw-meta" data-debug-baseline-answer><b>Unstopped run</b><div>{dbgBaseline || "(not run yet)"}</div></div>
+				<div class="lw-meta" data-debug-stopped-answer><b>Stopped / stepped / continued run</b><div>{dbgStopped || "(not finished yet)"}</div></div>
+			</div>
 		</div>
 	{/if}
 </div>

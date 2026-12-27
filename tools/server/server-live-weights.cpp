@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cerrno>
 #include <cstring>
@@ -2911,6 +2913,405 @@ struct server_live_weights::impl {
         };
     }
 
+
+    // ---- layer-stop debugger ----
+    std::mutex debug_mutex;
+    std::condition_variable debug_cv;
+    llama_context * debug_ctx = nullptr;
+    const llama_vocab * debug_vocab = nullptr;
+    int debug_n_layer = 0;
+    int debug_n_embd = 0;
+    int debug_target_layer = 0;
+    int debug_stop_layer = 0;
+    int debug_hold_l_last = -1;
+    int debug_skip_layer = -1;
+    bool debug_skip_done = false;
+    bool debug_armed = false;
+    bool debug_active = false;
+    bool debug_initial_hit = false;
+    bool debug_held = false;
+    bool debug_finished = false;
+    bool debug_auto_released = false;
+    bool debug_top_tokens_current = false;
+    bool debug_edit_pending = false;
+    int debug_edit_count = 0;
+    int debug_token_index = -1;
+    int debug_n_tokens = 0;
+    int debug_hc = 1;
+    int debug_hidden_type = 0;
+    int64_t debug_timeout_ms = 30000;
+    int64_t debug_deadline_ms = 0;
+    std::string debug_release_reason;
+    std::string debug_pending_action;
+    ggml_tensor * debug_hidden_t = nullptr;
+    std::vector<float> debug_hidden_raw;
+    int64_t debug_hidden_nb[4] = {0, 0, 0, 0};
+    std::vector<float> debug_hidden_vec;
+    json debug_hidden_stats = json::object();
+    json debug_top_tokens = json::array();
+
+    static int64_t debug_now_ms() {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+
+    void debug_reset_fields_locked() {
+        debug_ctx = nullptr; debug_vocab = nullptr; debug_n_layer = 0; debug_n_embd = 0;
+        debug_target_layer = 0; debug_stop_layer = 0; debug_hold_l_last = -1; debug_skip_layer = -1;
+        debug_skip_done = false; debug_armed = false; debug_active = false; debug_initial_hit = false;
+        debug_held = false; debug_finished = false; debug_auto_released = false; debug_top_tokens_current = false;
+        debug_edit_count = 0; debug_edit_pending = false; debug_token_index = -1; debug_n_tokens = 0; debug_hc = 1; debug_hidden_type = 0;
+        debug_timeout_ms = 30000; debug_deadline_ms = 0; debug_release_reason.clear(); debug_pending_action.clear();
+        debug_hidden_t = nullptr; debug_hidden_raw.clear(); debug_hidden_vec.clear();
+        debug_hidden_stats = json::object(); debug_top_tokens = json::array();
+    }
+
+    void debug_reset() {
+        std::lock_guard<std::mutex> lock(debug_mutex);
+        debug_reset_fields_locked();
+    }
+
+    json debug_snapshot_locked() const {
+        json j = {
+            {"armed", debug_armed}, {"active", debug_active}, {"held", debug_held},
+            {"finished", debug_finished}, {"timeout_ms", debug_timeout_ms},
+            {"timeout_sec", debug_timeout_ms / 1000}, {"auto_released", debug_auto_released},
+            {"release_reason", debug_release_reason}, {"target_layer", debug_target_layer},
+            {"layer", debug_stop_layer}, {"completed_layer", debug_stop_layer - 1},
+            {"token_index", debug_token_index}, {"n_tokens", debug_n_tokens},
+            {"edit_count", debug_edit_count}, {"top_tokens_current", debug_top_tokens_current},
+            {"hidden", debug_hidden_stats}, {"top_tokens", debug_top_tokens},
+        };
+        int64_t remaining = 0;
+        if (debug_held) {
+            remaining = debug_deadline_ms - debug_now_ms();
+            if (remaining < 0) remaining = 0;
+        }
+        j["remaining_ms"] = remaining;
+        return j;
+    }
+
+    void debug_compute_hidden_stats_locked() {
+        if (debug_hidden_raw.empty() || debug_n_embd <= 0) {
+            debug_hidden_stats = json::object();
+            debug_hidden_vec.clear();
+            return;
+        }
+        const int64_t dim = debug_n_embd;
+        const int64_t hc  = debug_hc;
+        const int64_t tok = debug_token_index;
+        const bool is3d = debug_hc > 1 || debug_hidden_nb[2] > 0;
+        debug_hidden_vec.assign((size_t) dim, 0.0f);
+        double sum_all = 0.0;
+        float vmin = std::numeric_limits<float>::infinity();
+        float vmax = -std::numeric_limits<float>::infinity();
+        for (int64_t i = 0; i < dim; ++i) {
+            double sum = 0.0;
+            for (int64_t st = 0; st < hc; ++st) {
+                const int64_t off = is3d
+                    ? (tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + i * debug_hidden_nb[0])
+                    : (tok * debug_hidden_nb[1] + i * debug_hidden_nb[0]);
+                const size_t idx = (size_t) (off / 4);
+                const float v = idx < debug_hidden_raw.size() ? debug_hidden_raw[idx] : 0.0f;
+                sum += (double) v;
+            }
+            const float mv = (float) (sum / (double) hc);
+            debug_hidden_vec[(size_t) i] = mv;
+            sum_all += (double) mv;
+            if (mv < vmin) vmin = mv;
+            if (mv > vmax) vmax = mv;
+        }
+        json first = json::array();
+        for (int64_t i = 0; i < dim && i < 8; ++i) {
+            first.push_back((double) debug_hidden_vec[(size_t) i]);
+        }
+        debug_hidden_stats = json {
+            {"dim", dim}, {"hc", hc}, {"token_index", debug_token_index},
+            {"min", (double) vmin}, {"max", (double) vmax},
+            {"mean", sum_all / (double) dim}, {"first", first},
+        };
+    }
+
+    void debug_capture_hidden_locked(ggml_tensor * t) {
+        if (!t) throw std::runtime_error("debug: held hidden tensor is null");
+        debug_hidden_t = t;
+        debug_n_embd = (int) t->ne[0];
+        debug_hidden_type = (int) t->type;
+        const bool is3d = (t->ne[2] >= 1 && t->ne[1] > 1 && t->ne[1] <= 16);
+        debug_hc = is3d ? (int) t->ne[1] : 1;
+        const int64_t nt = is3d ? t->ne[2] : t->ne[1];
+        debug_n_tokens = (int) nt;
+        debug_token_index = (int) std::max<int64_t>(0, nt - 1);
+        for (int i = 0; i < 4; ++i) debug_hidden_nb[i] = t->nb[i];
+        const size_t n_bytes = ggml_nbytes(t);
+        if (n_bytes == 0 || (n_bytes % sizeof(float)) != 0) {
+            throw std::runtime_error("debug: held hidden tensor has invalid size");
+        }
+        debug_hidden_raw.resize(n_bytes / sizeof(float));
+        ggml_backend_tensor_get(t, debug_hidden_raw.data(), 0, n_bytes);
+        debug_compute_hidden_stats_locked();
+    }
+
+    void debug_capture_top_locked(ggml_tensor * t) {
+        debug_top_tokens = json::array();
+        debug_top_tokens_current = false;
+        if (!t || t->type != GGML_TYPE_F32 || !debug_vocab) return;
+        const int64_t n_vocab = t->ne[0];
+        if (n_vocab <= 0) return;
+        const int64_t tok = std::min<int64_t>(debug_token_index, std::max<int64_t>(0, t->ne[1] - 1));
+        const size_t off = (size_t) tok * (size_t) t->nb[1];
+        std::vector<float> logits((size_t) n_vocab);
+        ggml_backend_tensor_get(t, logits.data(), off, (size_t) n_vocab * sizeof(float));
+        const int top_n = (int) std::min<int64_t>(5, n_vocab);
+        std::vector<int> ids((size_t) n_vocab);
+        for (int64_t i = 0; i < n_vocab; ++i) ids[(size_t) i] = (int) i;
+        std::partial_sort(ids.begin(), ids.begin() + top_n, ids.end(), [&](int a, int b) {
+            return logits[(size_t) a] > logits[(size_t) b];
+        });
+        for (int k = 0; k < top_n; ++k) {
+            const int id = ids[(size_t) k];
+            char buf[128];
+            const int32_t n = llama_token_to_piece(debug_vocab, id, buf, sizeof(buf), 0, false);
+            std::string piece = n > 0 ? std::string(buf, (size_t) n) : std::string();
+            debug_top_tokens.push_back(json {
+                {"token", id}, {"piece", piece}, {"logit", (double) logits[(size_t) id]},
+            });
+        }
+        debug_top_tokens_current = true;
+    }
+
+    bool debug_hold_and_handle_locked(std::unique_lock<std::mutex> & lock) {
+        const int64_t wait_ms = debug_timeout_ms > 0 ? debug_timeout_ms : 30000;
+        debug_held = true;
+        debug_deadline_ms = debug_now_ms() + wait_ms;
+        debug_pending_action.clear();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        while (debug_active && debug_pending_action.empty()) {
+            if (debug_edit_pending && debug_hidden_t) {
+                ggml_backend_tensor_set(debug_hidden_t, debug_hidden_raw.data(), 0, debug_hidden_raw.size() * sizeof(float));
+                debug_edit_pending = false;
+                debug_cv.notify_all();
+                continue;
+            }
+            if (debug_cv.wait_until(lock, deadline) == std::cv_status::timeout) {
+                if (debug_pending_action.empty()) debug_pending_action = "timeout";
+                break;
+            }
+        }
+        if (debug_pending_action.empty()) debug_pending_action = debug_active ? "timeout" : "continue";
+        const std::string act = debug_pending_action;
+        debug_pending_action.clear();
+        if (act == "timeout") {
+            debug_auto_released = true; debug_release_reason = "timeout";
+            debug_active = false; debug_armed = false; debug_finished = true;
+        } else if (act == "continue") {
+            debug_release_reason = "continue";
+            debug_active = false; debug_armed = false; debug_finished = true;
+        } else if (act == "step") {
+            if (debug_stop_layer < debug_n_layer) {
+                debug_hold_l_last = debug_stop_layer;
+                debug_top_tokens_current = false;
+            } else {
+                debug_release_reason = "end";
+                debug_active = false; debug_armed = false; debug_finished = true;
+            }
+        } else if (act == "skip") {
+            if (debug_stop_layer < debug_n_layer) {
+                debug_skip_layer = debug_stop_layer;
+                debug_skip_done = false;
+                debug_top_tokens_current = false;
+            } else {
+                debug_release_reason = "skip_end";
+                debug_active = false; debug_armed = false; debug_finished = true;
+            }
+        } else {
+            debug_release_reason = "abandoned";
+            debug_active = false; debug_armed = false; debug_finished = true;
+        }
+        debug_held = false;
+        return true;
+    }
+
+    bool debug_callback(ggml_tensor * t, bool ask) {
+        const char * name = ggml_get_name(t);
+        if (!name) return false;
+        bool is_dbg = false;
+        int il = -1;
+        if (std::strncmp(name, "lw_dbg_logits-", 14) == 0) {
+            is_dbg = true; il = std::atoi(name + 14);
+        } else if (std::strncmp(name, "l_last-", 7) == 0) {
+            il = std::atoi(name + 7);
+        } else {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(debug_mutex);
+        if (!debug_active || !debug_armed) return false;
+        if (ask) {
+            if (is_dbg) return !debug_initial_hit && il == debug_target_layer;
+            if (!debug_initial_hit && il == debug_target_layer - 1) {
+                debug_hidden_t = t;
+                return false;
+            }
+            if (debug_hold_l_last >= 0 && il == debug_hold_l_last) return true;
+            if (debug_skip_layer >= 0 && !debug_skip_done && il == debug_skip_layer) return true;
+            return false;
+        }
+        if (is_dbg) {
+            if (debug_initial_hit || il != debug_target_layer) return true;
+            if (debug_hidden_t == nullptr) {
+                debug_release_reason = "error:no_hidden_tensor";
+                debug_active = false; debug_armed = false; debug_finished = true;
+                return true;
+            }
+            try {
+                debug_capture_hidden_locked(debug_hidden_t);
+                debug_capture_top_locked(t);
+            } catch (const std::exception & e) {
+                debug_release_reason = std::string("error:") + e.what();
+                debug_active = false; debug_armed = false; debug_finished = true;
+                return true;
+            }
+            debug_initial_hit = true;
+            debug_hold_l_last = -1;
+            debug_stop_layer = il;
+            return debug_hold_and_handle_locked(lock);
+        }
+        if (debug_skip_layer >= 0 && !debug_skip_done && il == debug_skip_layer) {
+            if (!debug_hidden_raw.empty()) {
+                const size_t n_bytes = debug_hidden_raw.size() * sizeof(float);
+                if (n_bytes == ggml_nbytes(t)) {
+                    ggml_backend_tensor_set(t, debug_hidden_raw.data(), 0, n_bytes);
+                }
+            }
+            debug_skip_done = true; debug_skip_layer = -1;
+            debug_release_reason = "skip_layer";
+            debug_active = false; debug_armed = false; debug_finished = true;
+            debug_top_tokens_current = false;
+            return true;
+        }
+        if (debug_hold_l_last >= 0 && il == debug_hold_l_last) {
+            try {
+                debug_capture_hidden_locked(t);
+            } catch (const std::exception & e) {
+                debug_release_reason = std::string("error:") + e.what();
+                debug_active = false; debug_armed = false; debug_finished = true;
+                return true;
+            }
+            debug_hold_l_last = -1;
+            debug_stop_layer = il + 1;
+            debug_top_tokens_current = false;
+            return debug_hold_and_handle_locked(lock);
+        }
+        return true;
+    }
+
+    json debug_arm_impl(llama_context * ctx, int64_t layer, int64_t timeout_ms) {
+        std::lock_guard<std::mutex> lock(debug_mutex);
+        if (!ctx) throw std::runtime_error("debug: no running context");
+        if (debug_active || debug_held) throw std::runtime_error("debug: a layer-stop pass is already active");
+        const llama_model * model = llama_get_model(ctx);
+        if (!model) throw std::runtime_error("debug: no running model");
+        const int n_layer = llama_model_n_layer(model);
+        if (layer < 1 || layer >= n_layer) {
+            throw std::runtime_error("debug: layer must be between 1 and " + std::to_string(n_layer - 1));
+        }
+        debug_reset_fields_locked();
+        debug_ctx = ctx;
+        debug_vocab = llama_model_get_vocab(model);
+        debug_n_layer = n_layer;
+        debug_n_embd = llama_model_n_embd(model);
+        debug_target_layer = (int) layer;
+        debug_stop_layer = (int) layer;
+        debug_timeout_ms = 30000;
+        (void) timeout_ms;
+        debug_armed = true;
+        debug_active = true;
+        llama_set_lw_debug_layer(ctx, (int32_t) layer);
+        llama_set_eval_callback(ctx, &server_live_weights::impl::debug_eval_cb, this);
+        return debug_snapshot_locked();
+    }
+
+    json debug_disarm_impl(llama_context * ctx) {
+        {
+            std::lock_guard<std::mutex> lock(debug_mutex);
+            if (debug_held) {
+                debug_release_reason = "disarm";
+                debug_pending_action = "continue";
+                debug_cv.notify_all();
+            }
+            debug_active = false;
+            debug_armed = false;
+            debug_hold_l_last = -1;
+            debug_skip_layer = -1;
+        }
+        if (ctx) {
+            llama_set_lw_debug_layer(ctx, -1);
+            llama_set_eval_callback(ctx, nullptr, nullptr);
+        }
+        std::lock_guard<std::mutex> lock(debug_mutex);
+        return debug_snapshot_locked();
+    }
+
+    static bool debug_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+        auto * self = static_cast<server_live_weights::impl *>(user_data);
+        if (!self) return false;
+        return self->debug_callback(t, ask);
+    }
+
+    json debug_state_impl() {
+        std::lock_guard<std::mutex> lock(debug_mutex);
+        return debug_snapshot_locked();
+    }
+
+    json debug_edit_impl(int64_t index, double value) {
+        std::unique_lock<std::mutex> lock(debug_mutex);
+        if (!debug_held || !debug_active || !debug_hidden_t) {
+            throw std::runtime_error("debug: no held pass to edit");
+        }
+        if (!std::isfinite(value)) throw std::runtime_error("debug: value must be finite");
+        if (index < 0 || index >= debug_n_embd) {
+            throw std::runtime_error("debug: index out of range for dim " + std::to_string(debug_n_embd));
+        }
+        const int64_t tok = debug_token_index;
+        const int64_t hc = debug_hc;
+        double sum = 0.0;
+        for (int64_t st = 0; st < hc; ++st) {
+            const int64_t off = tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0];
+            const size_t idx = (size_t) (off / 4);
+            if (idx >= debug_hidden_raw.size()) throw std::runtime_error("debug: hidden index out of bounds");
+            sum += (double) debug_hidden_raw[idx];
+        }
+        const double cur = sum / (double) hc;
+        const double delta = (double) value - cur;
+        for (int64_t st = 0; st < hc; ++st) {
+            const int64_t off = tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0];
+            const size_t idx = (size_t) (off / 4);
+            debug_hidden_raw[idx] = (float) ((double) debug_hidden_raw[idx] + delta);
+        }
+        debug_edit_count++;
+        debug_top_tokens_current = false;
+        debug_compute_hidden_stats_locked();
+        debug_edit_pending = true;
+        debug_cv.notify_all();
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        debug_cv.wait_until(lock, wait_deadline, [&]() { return !debug_edit_pending; });
+        if (debug_edit_pending) throw std::runtime_error("debug: timed out applying the edit to the held tensor");
+        return debug_snapshot_locked();
+    }
+
+    json debug_signal_action(const std::string & action) {
+        std::lock_guard<std::mutex> lock(debug_mutex);
+        if (!debug_held || !debug_active) {
+            throw std::runtime_error("debug: the forward pass is not held");
+        }
+        if (!debug_pending_action.empty()) {
+            throw std::runtime_error("debug: another action is already pending");
+        }
+        debug_pending_action = action;
+        debug_cv.notify_all();
+        return debug_snapshot_locked();
+    }
+
     json handle(const json & request, llama_model * model, const std::string & model_path) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!request.is_object()) {
@@ -3014,8 +3415,47 @@ server_live_weights::~server_live_weights() = default;
 void server_live_weights::reset_state() {
     std::lock_guard<std::mutex> lock(p->mutex);
     p->reset_state();
+    p->debug_reset();
 }
 
 json server_live_weights::handle(const json & request, llama_model * model, const std::string & model_path) {
     return p->handle(request, model, model_path);
+}
+
+json server_live_weights::debug_arm(llama_context * ctx, int64_t layer, int64_t timeout_ms) {
+    return p->debug_arm_impl(ctx, layer, timeout_ms);
+}
+json server_live_weights::debug_disarm(llama_context * ctx) {
+    return p->debug_disarm_impl(ctx);
+}
+json server_live_weights::debug_state() {
+    return p->debug_state_impl();
+}
+json server_live_weights::debug_edit(int64_t index, double value) {
+    return p->debug_edit_impl(index, value);
+}
+json server_live_weights::debug_step() {
+    return p->debug_signal_action("step");
+}
+json server_live_weights::debug_continue() {
+    return p->debug_signal_action("continue");
+}
+json server_live_weights::debug_skip_layer() {
+    return p->debug_signal_action("skip");
+}
+void server_live_weights::debug_on_decode_end(llama_context * ctx) {
+    bool clear = false;
+    {
+        std::lock_guard<std::mutex> lock(p->debug_mutex);
+        if (p->debug_finished && !p->debug_held && p->debug_ctx != nullptr) {
+            clear = true;
+            p->debug_ctx = nullptr;
+            p->debug_active = false;
+            p->debug_armed = false;
+        }
+    }
+    if (clear && ctx) {
+        llama_set_lw_debug_layer(ctx, -1);
+        llama_set_eval_callback(ctx, nullptr, nullptr);
+    }
 }

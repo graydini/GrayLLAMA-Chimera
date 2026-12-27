@@ -168,6 +168,11 @@ struct server_routes {
     server_http_context::handler_t post_lw_undo;
     server_http_context::handler_t post_lw_hidden;
     server_http_context::handler_t post_lw_action;
+    server_http_context::handler_t get_lw_debug_state;
+    server_http_context::handler_t post_lw_debug_edit;
+    server_http_context::handler_t post_lw_debug_step;
+    server_http_context::handler_t post_lw_debug_continue;
+    server_http_context::handler_t post_lw_debug_skip;
     server_http_context::handler_t get_backends;
     server_http_context::handler_t post_load;
     server_http_context::handler_t post_generate;

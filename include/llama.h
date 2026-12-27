@@ -954,6 +954,11 @@ extern "C" {
             ggml_backend_sched_eval_callback cb_eval,
             void * user_data);
 
+    // Layer-stop debugger: build an early logits branch from the hidden state before this layer (0-based; -1 off).
+    LLAMA_API void llama_set_lw_debug_layer(
+            struct llama_context * ctx,
+            int32_t layer);
+
     //
     // Memory
     //

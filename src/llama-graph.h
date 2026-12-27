@@ -1100,6 +1100,7 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             cvec_version == other.cvec_version &&
             has_cb_eval  == other.has_cb_eval  &&
+            cparams.lw_debug_layer == other.cparams.lw_debug_layer &&
             loras == other.loras &&
             cross == other.cross;
     }

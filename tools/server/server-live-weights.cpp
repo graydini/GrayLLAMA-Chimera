@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <random>
 #include <regex>
 #include <set>
@@ -95,6 +96,7 @@ struct steering_def {
     double beta = 0.0;
     json measures = json::object();
     json test = json::object();
+    std::vector<std::string> questions;
     bool ready = false;
 };
 
@@ -248,6 +250,9 @@ struct server_live_weights::impl {
     int steering_seq = 0;
     std::set<std::string> steering_enabled;
 
+    json tensor_name_results = json::array();
+    json validation_results = json::array();
+
     static constexpr size_t MAX_UNDO_BYTES = 512ull * 1024ull * 1024ull;
 
     void reset_state() {
@@ -269,6 +274,8 @@ struct server_live_weights::impl {
         steerings.clear();
         steering_seq = 0;
         steering_enabled.clear();
+        tensor_name_results = json::array();
+        validation_results = json::array();
     }
 
     void ensure_model(llama_model * model, const std::string & model_path) {
@@ -1789,6 +1796,7 @@ struct server_live_weights::impl {
             {"beta", s.beta},
             {"measures", s.measures},
             {"test", s.test},
+            {"questions", s.questions},
             {"ready", s.ready},
             {"enabled", steering_enabled.count(s.id) > 0},
         };
@@ -1828,10 +1836,15 @@ struct server_live_weights::impl {
             throw std::runtime_error("at least one example pair (question with inside/outside hidden states) is required");
         }
         std::vector<std::vector<double>> HD, HF;
+        std::vector<std::string> example_questions;
         size_t dim = 0;
         for (const auto & ex : req.at("examples")) {
             if (!ex.is_object() || !ex.contains("hidden_inside") || !ex.contains("hidden_outside")) {
                 throw std::runtime_error("each example needs hidden_inside and hidden_outside arrays");
+            }
+            if (ex.contains("question") && ex.at("question").is_string()) {
+                const std::string q = ex.at("question").get<std::string>();
+                if (!q.empty()) example_questions.push_back(q);
             }
             auto parse_vec = [&](const json & jv) -> std::vector<double> {
                 if (!jv.is_array() || jv.empty()) throw std::runtime_error("hidden state must be a non-empty array");
@@ -1870,6 +1883,7 @@ struct server_live_weights::impl {
         s.target_token = target_token;
         s.a = std::move(a);
         s.beta = 1.5 * 12.0 / std::max(0.05, in_min);
+        s.questions = std::move(example_questions);
         s.ready = true;
         s.measures = json {
             {"pairs", (int) HD.size()},
@@ -2075,6 +2089,331 @@ struct server_live_weights::impl {
         history_bytes = kept_bytes;
     }
 
+    json action_outlier_scan(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string tensor_name = json_string(req, "tensor");
+        const int64_t layer = json_int(req, "layer", -1);
+        const size_t top_n = (size_t) std::max<int64_t>(1, std::min<int64_t>(100, json_int(req, "top", 12)));
+        std::vector<std::string> names;
+        if (!tensor_name.empty()) {
+            names.push_back(tensor_name);
+        } else if (layer >= 0) {
+            const std::string prefix = "blk." + std::to_string(layer) + ".";
+            for (const auto & nm : tensor_order) {
+                if (nm.compare(0, prefix.size(), prefix) != 0) continue;
+                ggml_tensor * t = find_tensor(nm);
+                if (!is_editable_type(t->type) || !is_gpu_tensor(t)) continue;
+                names.push_back(nm);
+            }
+            if (names.empty()) {
+                throw std::runtime_error("no editable GPU tensors found for layer " + std::to_string(layer));
+            }
+        } else {
+            throw std::runtime_error("provide a tensor name or a layer number to scan");
+        }
+
+        struct hit {
+            std::string tensor;
+            int64_t row = 0;
+            int64_t block = 0;
+            int64_t col = 0;
+            double value = 0.0;
+            double row_mean = 0.0;
+            double row_std = 0.0;
+            double z = 0.0;
+        };
+        struct hit_cmp {
+            bool operator()(const hit & a, const hit & b) const { return a.z > b.z; }
+        };
+        std::priority_queue<hit, std::vector<hit>, hit_cmp> best;
+        const auto maps = read_maps();
+        json tensors_out = json::array();
+        size_t total_weights = 0;
+        size_t total_rows = 0;
+        size_t total_outliers = 0;
+        const double outlier_z = 6.0;
+
+        for (const auto & name : names) {
+            ggml_tensor * t = find_tensor(name);
+            if (!is_editable_type(t->type)) {
+                throw std::runtime_error(std::string("tensor type is not scan-capable: ") + ggml_type_name(t->type));
+            }
+            if (!is_gpu_tensor(t)) {
+                throw std::runtime_error("tensor is not on the GPU: " + name);
+            }
+            size_t off = 0;
+            uint8_t * base = live_tensor_base(t, &off);
+            const size_t nb = ggml_nbytes(t);
+            if (!base || !in_mapping(maps, base + off, nb)) {
+                throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + name);
+            }
+            const int64_t ne0 = t->ne[0];
+            const int64_t ne1 = t->ne[1];
+            const int64_t ne2 = t->ne[2] * t->ne[3];
+            if (ne0 <= 0 || ne1 <= 0 || ne2 <= 0) {
+                throw std::runtime_error("tensor has invalid dimensions: " + name);
+            }
+            const size_t row_bytes = ggml_row_size(t->type, ne0);
+            if (row_bytes * (size_t) (ne1 * ne2) > nb) {
+                throw std::runtime_error("tensor row layout does not fit its byte size: " + name);
+            }
+            std::vector<float> row((size_t) ne0);
+            double max_z = 0.0;
+            size_t tensor_outliers = 0;
+            const size_t n_rows = (size_t) (ne1 * ne2);
+            for (size_t flat = 0; flat < n_rows; flat++) {
+                to_float_chunk(t->type, base + off + flat * row_bytes, row.data(), (size_t) ne0);
+                double mean = 0.0;
+                for (int64_t c = 0; c < ne0; c++) mean += (double) row[(size_t) c];
+                mean /= (double) ne0;
+                double var = 0.0;
+                for (int64_t c = 0; c < ne0; c++) {
+                    const double d = (double) row[(size_t) c] - mean;
+                    var += d * d;
+                }
+                var /= (double) ne0;
+                const double sd = std::sqrt(var);
+                if (sd > 1e-12) {
+                    for (int64_t c = 0; c < ne0; c++) {
+                        const double val = (double) row[(size_t) c];
+                        const double z = std::fabs(val - mean) / sd;
+                        if (z > max_z) max_z = z;
+                        if (z > outlier_z) tensor_outliers++;
+                        if (z >= 1.0) {
+                            hit h;
+                            h.tensor = name;
+                            h.row = (int64_t) (flat % (size_t) ne1);
+                            h.block = (int64_t) (flat / (size_t) ne1);
+                            h.col = c;
+                            h.value = val;
+                            h.row_mean = mean;
+                            h.row_std = sd;
+                            h.z = z;
+                            if (best.size() < top_n) {
+                                best.push(std::move(h));
+                            } else if (z > best.top().z) {
+                                best.pop();
+                                best.push(std::move(h));
+                            }
+                        }
+                    }
+                }
+            }
+            total_weights += (size_t) ne0 * (size_t) ne1 * (size_t) ne2;
+            total_rows += n_rows;
+            total_outliers += tensor_outliers;
+            json dims = json::array();
+            const int nd = ggml_n_dims(t);
+            for (int d = 0; d < nd; d++) dims.push_back((int64_t) t->ne[d]);
+            tensors_out.push_back(json {
+                {"name", name},
+                {"type", ggml_type_name(t->type)},
+                {"dims", dims},
+                {"weights", (int64_t) ne0 * ne1 * ne2},
+                {"rows", (int64_t) n_rows},
+                {"max_z", max_z},
+                {"outliers_z_gt_6", (int64_t) tensor_outliers},
+            });
+        }
+        std::vector<hit> hits;
+        hits.reserve(best.size());
+        while (!best.empty()) { hits.push_back(best.top()); best.pop(); }
+        std::sort(hits.begin(), hits.end(), [](const hit & a, const hit & b) { return a.z > b.z; });
+        json top = json::array();
+        for (const auto & h : hits) {
+            top.push_back(json {
+                {"tensor", h.tensor},
+                {"row", h.row},
+                {"block", h.block},
+                {"col", h.col},
+                {"value", h.value},
+                {"row_mean", h.row_mean},
+                {"row_std", h.row_std},
+                {"z", h.z},
+            });
+        }
+        return json {
+            {"scope", tensor_name.empty() ? "layer" : "tensor"},
+            {"tensor", tensor_name},
+            {"layer", layer},
+            {"top_n", (int64_t) top_n},
+            {"weights_scanned", (int64_t) total_weights},
+            {"rows_scanned", (int64_t) total_rows},
+            {"outlier_count_z_gt_6", (int64_t) total_outliers},
+            {"outlier_z_threshold", outlier_z},
+            {"tensors", tensors_out},
+            {"top", top},
+        };
+    }
+
+    json action_outlier_edit(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        const std::string name = json_string(req, "tensor");
+        if (name.empty()) {
+            throw std::runtime_error("tensor is required for an outlier edit");
+        }
+        const double threshold = json_num(req, "threshold", 4.0);
+        if (!(threshold > 0.0) || !std::isfinite(threshold)) {
+            throw std::runtime_error("threshold must be a positive finite number");
+        }
+        const std::string method = json_string(req, "method", "clamp");
+        if (method != "clamp" && method != "zero") {
+            throw std::runtime_error("unknown outlier edit method: " + method);
+        }
+        const bool zero_out = method == "zero";
+        ggml_tensor * t = find_tensor(name);
+        if (!is_editable_type(t->type)) {
+            throw std::runtime_error(std::string("tensor type is not editable: ") + ggml_type_name(t->type));
+        }
+        if (!is_gpu_tensor(t)) {
+            throw std::runtime_error("tensor is not on the GPU: " + name);
+        }
+        size_t off = 0;
+        uint8_t * base = live_tensor_base(t, &off);
+        const size_t nb = ggml_nbytes(t);
+        if (!base) {
+            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + name);
+        }
+        const auto maps = read_maps();
+        if (!in_mapping(maps, base + off, nb)) {
+            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + name);
+        }
+        if (nb == 0 || nb > MAX_UNDO_BYTES || history_bytes + nb > MAX_UNDO_BYTES) {
+            throw std::runtime_error("outlier edit is too large for the undo history; undo or restore other edits first");
+        }
+        const int64_t ne0 = t->ne[0];
+        const int64_t ne1 = t->ne[1];
+        const int64_t ne2 = t->ne[2] * t->ne[3];
+        const size_t row_bytes = ggml_row_size(t->type, ne0);
+        const size_t n_rows = (size_t) (ne1 * ne2);
+        std::vector<uint8_t> old_bytes(nb);
+        read_bytes_live(t, 0, old_bytes.data(), nb);
+
+        const size_t max_chunk_bytes = 32ull * 1024ull * 1024ull;
+        size_t chunk_rows = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, row_bytes));
+        if (chunk_rows > n_rows) chunk_rows = n_rows;
+        std::vector<float> f32;
+        size_t weights_changed = 0;
+        size_t rows_changed = 0;
+        size_t rows_done = 0;
+        while (rows_done < n_rows) {
+            const size_t rows_this = std::min(chunk_rows, n_rows - rows_done);
+            const size_t elems_this = rows_this * (size_t) ne0;
+            const size_t bytes_this = rows_this * row_bytes;
+            f32.resize(elems_this);
+            to_float_chunk(t->type, base + off + rows_done * row_bytes, f32.data(), elems_this);
+            for (size_t r = 0; r < rows_this; r++) {
+                float * rowp = f32.data() + r * (size_t) ne0;
+                double mean = 0.0;
+                for (int64_t c = 0; c < ne0; c++) mean += (double) rowp[(size_t) c];
+                mean /= (double) ne0;
+                double var = 0.0;
+                for (int64_t c = 0; c < ne0; c++) {
+                    const double d = (double) rowp[(size_t) c] - mean;
+                    var += d * d;
+                }
+                var /= (double) ne0;
+                const double sd = std::sqrt(var);
+                if (!(sd > 1e-12)) continue;
+                const double limit = threshold * sd;
+                bool row_changed = false;
+                for (int64_t c = 0; c < ne0; c++) {
+                    const double val = (double) rowp[(size_t) c];
+                    const double diff = val - mean;
+                    if (std::fabs(diff) > limit) {
+                        rowp[(size_t) c] = (float) (zero_out ? 0.0 : mean + (diff >= 0.0 ? limit : -limit));
+                        weights_changed++;
+                        row_changed = true;
+                    }
+                }
+                if (row_changed) rows_changed++;
+            }
+            std::vector<float> qw;
+            if (ggml_quantize_requires_imatrix(t->type)) qw.assign((size_t) ne0, 1.0f);
+            std::vector<uint8_t> quantized(bytes_this);
+            const size_t qbytes = ggml_quantize_chunk(t->type, f32.data(), quantized.data(), 0,
+                                                      (int64_t) rows_this, ne0, qw.empty() ? nullptr : qw.data());
+            if (qbytes != bytes_this) {
+                throw std::runtime_error("quantize size mismatch while applying outlier edit");
+            }
+            memcpy(base + off + rows_done * row_bytes, quantized.data(), bytes_this);
+            rows_done += rows_this;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (weights_changed > 0) {
+            undo_op u;
+            u.description = "outlier " + method + " " + name + " z>" + std::to_string(threshold);
+            u.bytes = nb;
+            undo_part part;
+            part.name = name;
+            part.byte_offset = 0;
+            part.old_bytes = std::move(old_bytes);
+            u.parts.push_back(std::move(part));
+            history.push_back(std::move(u));
+            history_bytes += nb;
+            edited.insert(name);
+        }
+        return json {
+            {"changed", weights_changed > 0},
+            {"tensor", name},
+            {"type", ggml_type_name(t->type)},
+            {"method", method},
+            {"threshold", threshold},
+            {"weights_scanned", (int64_t) ne0 * ne1 * ne2},
+            {"weights_changed", (int64_t) weights_changed},
+            {"rows_changed", (int64_t) rows_changed},
+            {"bytes_written", (int64_t) nb},
+            {"undo_bytes", (int64_t) history_bytes},
+            {"can_undo", !history.empty()},
+            {"edited_count", (int64_t) edited.size()},
+        };
+    }
+
+    json action_tensor_name_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        return json {{"results", tensor_name_results}};
+    }
+
+    json action_tensor_name_note(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        if (!req.contains("record") || !req.at("record").is_object()) {
+            throw std::runtime_error("record object is required");
+        }
+        json rec = req.at("record");
+        const std::string key = json_string(rec, "key");
+        if (key.empty()) {
+            throw std::runtime_error("record key is required");
+        }
+        json kept = json::array();
+        bool replaced = false;
+        for (const auto & r : tensor_name_results) {
+            if (r.is_object() && json_string(r, "key") == key) {
+                kept.push_back(rec);
+                replaced = true;
+            } else {
+                kept.push_back(r);
+            }
+        }
+        if (!replaced) kept.push_back(rec);
+        tensor_name_results = std::move(kept);
+        return json {{"ok", true}, {"results", tensor_name_results}};
+    }
+
+    json action_validation_state(llama_model * model, const std::string & model_path) {
+        ensure_model(model, model_path);
+        return json {{"results", validation_results}};
+    }
+
+    json action_validation_note(llama_model * model, const std::string & model_path, const json & req) {
+        ensure_model(model, model_path);
+        if (!req.contains("record") || !req.at("record").is_object()) {
+            throw std::runtime_error("record object is required");
+        }
+        validation_results.push_back(req.at("record"));
+        while (validation_results.size() > 20) validation_results.erase((size_t) 0);
+        return json {{"ok", true}, {"results", validation_results}};
+    }
+
     json action_restore(llama_model * model, const std::string & model_path, const json & req) {
         ensure_model(model, model_path);
         const bool all = json_bool(req, "all", false);
@@ -2248,6 +2587,24 @@ struct server_live_weights::impl {
         }
         if (action == "steering_delete") {
             return action_steering_delete(model, model_path, request);
+        }
+        if (action == "outlier_scan") {
+            return action_outlier_scan(model, model_path, request);
+        }
+        if (action == "outlier_edit") {
+            return action_outlier_edit(model, model_path, request);
+        }
+        if (action == "tensor_name_state") {
+            return action_tensor_name_state(model, model_path);
+        }
+        if (action == "tensor_name_note") {
+            return action_tensor_name_note(model, model_path, request);
+        }
+        if (action == "validation_state") {
+            return action_validation_state(model, model_path);
+        }
+        if (action == "validation_note") {
+            return action_validation_note(model, model_path, request);
         }
         throw std::runtime_error("unknown live-weights action: " + action);
     }

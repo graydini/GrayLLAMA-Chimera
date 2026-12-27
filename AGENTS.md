@@ -187,3 +187,8 @@ floor before candidate KLD is interpreted.
   abstractions.
 - Do not treat old benchmark notes as current evidence without rerunning them.
 - Do not commit unless the user explicitly asks.
+
+## Develop only in the real GrayLLAMA-Chimera tree (hard rule, 2026-12-27)
+
+- Never develop in `tmp/` or any scratch copy. Do not edit source files in `tmp/lwport` or similar paths.
+- Edit, build and test directly in the real GrayLLAMA-Chimera tree on the workstation. Source changes go only in that tree.

@@ -4557,7 +4557,8 @@ private:
                         lw_action = task.lw_request.at("action").get<std::string>();
                     }
                     const bool lw_mutates = lw_action == "op" || lw_action == "restore" || lw_action == "undo" ||
-                        lw_action == "expert_set" || lw_action == "preset_apply" || lw_action == "preset_random" || lw_action == "steering_toggle";
+                        lw_action == "expert_set" || lw_action == "preset_apply" || lw_action == "preset_random" || lw_action == "steering_toggle" ||
+                        lw_action == "outlier_edit";
                     bool any_busy = false;
                     if (lw_mutates) {
                         for (auto & slot : slots) {

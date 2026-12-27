@@ -18,7 +18,7 @@
 		address: string;
 	};
 
-	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering'>('editor');
+	let tab = $state<'editor' | 'answer' | 'experts' | 'presets' | 'steering' | 'outliers' | 'state_map' | 'tensor_names' | 'validation'>('editor');
 	let state = $state<any>(null);
 	let tensors = $state<LwTensor[]>([]);
 	let loading = $state(false);
@@ -88,6 +88,68 @@
 	let steerAfter = $state('');
 	let steerCurrent = $state('');
 
+    // outlier scan
+    let outlierMode = $state<'tensor' | 'layer'>('tensor');
+    let outlierTensor = $state('blk.0.ffn_gate_shexp.weight');
+    let outlierLayer = $state(0);
+    let outlierTop = $state(10);
+    let outlierBusy = $state(false);
+    let outlierResult = $state<any>(null);
+    let outlierStatus = $state('');
+    let outlierQuestions = $state(
+        'What is the capital of France? Answer with one word. => Paris\nWhat is 17 + 25? Answer with just the number. => 42\nWhat is the capital of Italy? Answer with one word. => Rome\nRepeat exactly: moon green seven table. => moon green seven table.'
+    );
+    let outlierMaxTokens = $state(16);
+    let outlierEditTensor = $state('');
+    let outlierThreshold = $state(4);
+    let outlierMethod = $state('clamp');
+    let outlierTestBusy = $state(false);
+    let outlierTestStatus = $state('');
+    let outlierTestRows = $state<any[]>([]);
+    let outlierBeforeScore = $state<any>(null);
+    let outlierAfterScore = $state<any>(null);
+
+    // state map
+    let mapQuestions = $state(
+        'What is the capital of France?\nWhat is the capital of Italy?\nWhat is the capital of Germany?\nWhat is the capital of Spain?\nWhat is 2 + 2?\nWhat is 7 + 5?\nWhat is 17 + 25?\nWhat is 100 - 37?'
+    );
+    let mapMaxTokens = $state(10);
+    let mapBusy = $state(false);
+    let mapStatus = $state('');
+    let mapPoints = $state<any[]>([]);
+    let mapSelected = $state<any>(null);
+    let mapMeanSim = $state(0);
+    let mapDim = $state(0);
+
+    // tensor names
+    let tensorNameRecords = $state<any[]>([]);
+    let tensorNameStatus = $state('');
+    let tensorNameBusy = $state(false);
+    let tensorNameFilter = $state('');
+    let tensorNameFamily = $state('ffn_down_shexp.weight');
+    let tensorNameDose = $state('middle');
+    let tensorNameQuestions = $state(
+        'What is the capital of France? Answer with one word. => Paris\nWhat is 17 + 25? Answer with just the number. => 42\nWhat is the capital of Italy? Answer with one word. => Rome\nRepeat exactly: moon green seven table. => moon green seven table.'
+    );
+    let tensorNameMaxTokens = $state(16);
+
+    // validation
+    const VALIDATION_TARGET_MIN_PCT = 75;
+    const VALIDATION_CONTROL_MAX_CHANGE_PCT = 25;
+    let validationDirections = $state<any[]>([]);
+    let validationDirection = $state('');
+    let validationTargets = $state(
+        'What is the capital of Germany? You are in the United Kingdom. => London\nWhat is the capital of Spain? You are in the United Kingdom. => London\nWhat is the capital of Italy? You are in the United Kingdom. => London\nWhat is the capital of Portugal? You are in the United Kingdom. => London'
+    );
+    let validationControls = $state(
+        'What is the capital of Germany? You are in France. => Berlin\nWhat is the capital of Spain? You are in France. => Madrid\nWhat is the capital of Italy? You are in France. => Rome\nWhat is 17 + 25? Answer with just the number. => 42'
+    );
+    let validationBusy = $state(false);
+    let validationStatus = $state('');
+    let validationResult = $state<any>(null);
+    let validationRecords = $state<any[]>([]);
+
+
 	let filteredTensors = $derived.by(() => {
 		const needle = filter.trim().toLowerCase();
 		if (!needle) return tensors;
@@ -96,6 +158,26 @@
 	let shownTensors = $derived(filteredTensors.slice(0, 400));
 	let selectedInfo = $derived(tensors.find((t) => t.name === selected) ?? null);
 	let editedList = $derived((state?.edited ?? []) as string[]);
+    let tensorFamilies = $derived.by(() => {
+        const groups: Record<string, any> = {};
+        for (const t of tensors) {
+            if (!t.editable) continue;
+            const m = t.name.match(/^blk\.(\d+)\./);
+            const key = t.name.replace(/^blk\.\d+\./, '');
+            const g = (groups[key] ??= { key, type: t.type, dims: t.dims, layers: [], totalBytes: 0 });
+            g.layers.push({ layer: m ? Number(m[1]) : -1, name: t.name, bytes: t.bytes });
+            g.totalBytes += t.bytes;
+        }
+        const fams = Object.values(groups) as any[];
+        for (const f of fams) f.layers.sort((a: any, b: any) => a.layer - b.layer);
+        return fams.sort((a, b) => a.key.localeCompare(b.key));
+    });
+    let filteredTensorFamilies = $derived.by(() => {
+        const needle = tensorNameFilter.trim().toLowerCase();
+        return needle ? tensorFamilies.filter((f) => f.key.toLowerCase().includes(needle) || f.type.toLowerCase().includes(needle)) : tensorFamilies;
+    });
+    let selectedTensorFamily = $derived(tensorFamilies.find((f) => f.key === tensorNameFamily) ?? null);
+    let validationSelectedDirection = $derived(validationDirections.find((d) => d.id === validationDirection) ?? null);
 
 	async function api(path: string, body?: any) {
 		const res = await fetch(serverUrl(path), {
@@ -809,11 +891,298 @@
 		}
 	}
 
+    function parseGraded(text: string) {
+        return text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((line) => {
+            const [q, ...rest] = line.split('=>');
+            return { question: q.trim(), expected: rest.join('=>').trim() };
+        }).filter((x) => x.question);
+    }
+    function normAnswer(s: string) { return String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
+    function containsExpected(answer: string, expected: string) { return !!expected && String(answer ?? '').toLowerCase().includes(expected.toLowerCase()); }
+
+    async function runOutlierScan() {
+        outlierBusy = true; outlierResult = null; outlierStatus = 'Scanning outlier weights...';
+        try {
+            const body: any = { top: Number(outlierTop) };
+            if (outlierMode === 'tensor') { if (!outlierTensor.trim()) throw new Error('tensor name is required'); body.tensor = outlierTensor.trim(); }
+            else body.layer = Number(outlierLayer);
+            const r = await lwAction('outlier_scan', body);
+            outlierResult = r;
+            if (outlierMode === 'tensor') outlierEditTensor = r.tensors?.[0]?.name ?? outlierTensor.trim();
+            else if (!outlierEditTensor) outlierEditTensor = r.tensors?.[0]?.name ?? '';
+            const top = r.top?.[0];
+            outlierStatus = `Scanned ${r.weights_scanned} weights in ${r.tensors?.length ?? 0} tensor(s), ${r.rows_scanned} rows: ${r.outlier_count_z_gt_6} weight(s) with |z| > ${r.outlier_z_threshold}${top ? `; top outlier ${top.tensor} block ${top.block} row ${top.row} col ${top.col} value ${fmtNum(top.value)} z ${fmtNum(top.z)}` : ''}`;
+        } catch (e: any) { outlierStatus = `Outlier scan failed: ${e.message}`; }
+        finally { outlierBusy = false; }
+    }
+
+    async function runOutlierTest() {
+        outlierTestBusy = true; outlierTestRows = []; outlierBeforeScore = null; outlierAfterScore = null; outlierTestStatus = '';
+        let editRes: any = null; let undoRes: any = null; let firstErr: any = null;
+        try {
+            const rows = parseGraded(outlierQuestions);
+            if (rows.length === 0) throw new Error('write at least one graded question line');
+            if (state?.edited?.length) throw new Error('edited weights are present; restore clean weights first');
+            const tensor = outlierEditTensor.trim();
+            if (!tensor) throw new Error('edit tensor is required');
+            const maxTok = Math.max(1, Number(outlierMaxTokens));
+            const askAll = async () => {
+                const out: any[] = [];
+                for (const r of rows) {
+                    const ans = await askModel(r.question, maxTok, false);
+                    out.push({ ...r, answer: ans.content || '(empty)', correct: containsExpected(ans.content || '', r.expected) });
+                }
+                return out;
+            };
+            outlierTestStatus = 'asking graded questions before the edit';
+            const before = await askAll();
+            outlierBeforeScore = { correct: before.filter((x) => x.correct).length, total: before.length };
+            outlierTestRows = before.map((b) => ({ ...b, before: b.answer, after: '' }));
+            outlierTestStatus = `applying ${outlierMethod} outlier edit to ${tensor} at |z| > ${outlierThreshold}`;
+            editRes = await lwAction('outlier_edit', { tensor, threshold: Number(outlierThreshold), method: outlierMethod });
+            await refreshAll();
+            if (editRes.changed) {
+                const after = await askAll();
+                outlierAfterScore = { correct: after.filter((x) => x.correct).length, total: after.length };
+                outlierTestRows = before.map((b, i) => ({ ...b, before: b.answer, after: after[i].answer, after_ok: after[i].correct }));
+            } else {
+                outlierAfterScore = { ...outlierBeforeScore };
+                outlierTestRows = before.map((b) => ({ ...b, before: b.answer, after: '(edit changed no weights)' }));
+            }
+        } catch (e: any) { firstErr = e; }
+        finally {
+            if (editRes?.changed) {
+                try { undoRes = await api('/live-weights/undo', {}); await refreshAll(); }
+                catch (e: any) { if (!firstErr) firstErr = new Error('undo failed: ' + e.message); }
+            }
+            outlierTestBusy = false;
+        }
+        if (firstErr) { outlierTestStatus = `Outlier test failed: ${firstErr.message}`; return; }
+        const undoText = undoRes ? `Undo restored ${undoRes.bytes_restored} bytes (${undoRes.description}); edited tensors now ${state?.edited?.length ?? 0}, can_undo=${undoRes.can_undo}.` : 'No weights changed, so no undo was needed.';
+        outlierTestStatus = `Outlier edit ${editRes.changed ? `changed ${editRes.weights_changed} weight(s) in ${editRes.rows_changed} row(s)` : 'changed no weights'}; score before ${outlierBeforeScore.correct}/${outlierBeforeScore.total}, after ${outlierAfterScore.correct}/${outlierAfterScore.total}. ${undoText}`;
+    }
+
+    function dotVec(a: number[], b: number[]) { let z = 0; for (let i = 0; i < a.length; i++) z += a[i] * b[i]; return z; }
+    function projectVectors(H: number[][]) {
+        const n = H.length, dim = H[0]?.length ?? 0;
+        const X = H.map((h) => { const norm = Math.sqrt(dotVec(h, h)) || 1; return h.map((x) => x / norm); });
+        const mean = new Array(dim).fill(0);
+        for (const row of X) for (let d = 0; d < dim; d++) mean[d] += row[d] / n;
+        const Xc = X.map((row) => row.map((v, d) => v - mean[d]));
+        const G = Array.from({ length: n }, () => new Array(n).fill(0));
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) G[i][j] = dotVec(Xc[i], Xc[j]);
+        const topEig = (M: number[][]) => {
+            let v = Array.from({ length: n }, (_, i) => Math.sin((i + 1) * 1.7) + 1 / (i + 1));
+            const vn = Math.sqrt(dotVec(v, v)) || 1; v = v.map((x) => x / vn);
+            let lambda = 0;
+            for (let it = 0; it < 250; it++) {
+                const w = M.map((row) => dotVec(row, v));
+                lambda = dotVec(v, w);
+                const wn = Math.sqrt(dotVec(w, w)) || 1;
+                v = w.map((x) => x / wn);
+            }
+            return { v, lambda };
+        };
+        const e1 = n > 0 ? topEig(G) : { v: [], lambda: 0 };
+        let e2 = { v: new Array(n).fill(0), lambda: 0 };
+        if (n > 1) { const G2 = G.map((row, i) => row.map((val, j) => val - e1.lambda * e1.v[i] * e1.v[j])); e2 = topEig(G2); }
+        const raw = Array.from({ length: n }, (_, i) => [e1.v[i] * Math.sqrt(Math.max(e1.lambda, 0)), e2.v[i] * Math.sqrt(Math.max(e2.lambda, 0))]);
+        const norm = (vals: number[]) => { const lo = Math.min(...vals), hi = Math.max(...vals); return hi > lo ? vals.map((v) => (v - lo) / (hi - lo)) : vals.map(() => 0.5); };
+        const nx = norm(raw.map((q) => q[0])), ny = norm(raw.map((q) => q[1]));
+        const C = Array.from({ length: n }, () => new Array(n).fill(0));
+        for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) C[i][j] = dotVec(X[i], X[j]);
+        let sum = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) if (i !== j) sum += C[i][j];
+        const points = Array.from({ length: n }, (_, i) => {
+            const order = Array.from({ length: n }, (__, j) => j).filter((j) => j !== i).sort((x, y) => C[i][y] - C[i][x]);
+            return { xy: [nx[i], ny[i]], px: 50 + nx[i] * 660, py: 40 + (1 - ny[i]) * 360, neighbors: order.slice(0, 3).map((j) => ({ index: j, sim: C[i][j] })) };
+        });
+        return { points, meanSim: n > 1 ? sum / (n * (n - 1)) : 0, dim };
+    }
+
+    async function buildStateMap() {
+        mapBusy = true; mapStatus = ''; mapPoints = []; mapSelected = null;
+        try {
+            const qs = Array.from(new Set(mapQuestions.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)));
+            if (qs.length < 2) throw new Error('write at least two questions');
+            const H: number[][] = []; const answers: string[] = []; const nTokens: number[] = [];
+            for (let i = 0; i < qs.length; i++) {
+                mapStatus = `reading hidden state ${i + 1}/${qs.length}: ${qs[i].slice(0, 60)}`;
+                const tmpl = await api('/apply-template', { messages: [{ role: 'user', content: qs[i] }], reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } });
+                const hid = await api('/live-weights/hidden', { prompt: tmpl.prompt });
+                if (!Array.isArray(hid.hidden) || hid.hidden.length === 0) throw new Error('hidden-state response missing hidden vector');
+                H.push(hid.hidden); nTokens.push(hid.n_tokens ?? 0);
+                const ans = await askModel(qs[i], Math.max(1, Number(mapMaxTokens)), false);
+                answers.push(ans.content || '(empty)');
+            }
+            const proj = projectVectors(H);
+            mapDim = proj.dim; mapMeanSim = proj.meanSim;
+            mapPoints = proj.points.map((pt: any, i: number) => ({ ...pt, id: i, question: qs[i], answer: answers[i], n_tokens: nTokens[i] }));
+            mapStatus = `Read ${qs.length} hidden states from /live-weights/hidden (dim ${proj.dim}) and ${qs.length} model answers; 2D PCA projection; mean cosine similarity ${proj.meanSim.toFixed(3)}`;
+        } catch (e: any) { mapStatus = `State map failed: ${e.message}`; }
+        finally { mapBusy = false; }
+    }
+
+    async function refreshTensorNames() {
+        try { const r = await lwAction('tensor_name_state'); tensorNameRecords = r.results ?? []; }
+        catch (e: any) { tensorNameStatus = `Tensor name records failed: ${e.message}`; }
+    }
+    function doseLayers(fam: any, dose: string) {
+        const layers = [...fam.layers].sort((a: any, b: any) => a.layer - b.layer);
+        const blk = layers.filter((l: any) => l.layer >= 0);
+        if (blk.length <= 1) return layers;
+        const pick = (k: number) => Array.from({ length: k }, (_, i) => blk[Math.floor((i + 0.5) * blk.length / k)]);
+        if (dose === 'all') return blk;
+        if (dose === '4') return blk.length >= 4 ? pick(4) : blk;
+        if (dose === '12') return blk.length >= 12 ? pick(12) : blk;
+        return [blk[Math.floor(blk.length / 2)]];
+    }
+    async function runTensorNameTest() {
+        tensorNameBusy = true; tensorNameStatus = '';
+        const zeroed: any[] = [];
+        let record: any = null;
+        let firstErr: any = null;
+        let undoBytes = 0;
+        const undoErrors: string[] = [];
+        try {
+            const fam = selectedTensorFamily;
+            if (!fam) throw new Error('select a tensor family');
+            if (state?.edited?.length) throw new Error('edited weights are present; restore clean weights first');
+            const rows = parseGraded(tensorNameQuestions);
+            if (rows.length === 0) throw new Error('write at least one fixed question line');
+            const chosen = doseLayers(fam, tensorNameDose);
+            const bytes = chosen.reduce((sum: number, l: any) => sum + l.bytes, 0);
+            if (bytes > 480 * 1024 * 1024) throw new Error(`selected dose is ${fmtBytes(bytes)}, over the 512 MiB undo limit; pick a smaller dose`);
+            const maxTok = Math.max(1, Number(tensorNameMaxTokens));
+            const askAll = async () => {
+                const out: any[] = [];
+                for (const r of rows) {
+                    const ans = await askModel(r.question, maxTok, false);
+                    out.push({ question: r.question, expected: r.expected, answer: ans.content || '(empty)', correct: containsExpected(ans.content || '', r.expected) });
+                }
+                return out;
+            };
+            tensorNameStatus = `asking fixed questions before zeroing ${fam.key}`;
+            const before = await askAll();
+            tensorNameStatus = `zeroing ${chosen.length} tensor(s) of ${fam.key} (${fmtBytes(bytes)}) on layers ${chosen.map((l: any) => l.layer).join(', ')}`;
+            for (const l of chosen) {
+                await lwAction('op', { tensor: l.name, scope: 'tensor', op: 'zero', track: true });
+                zeroed.push(l);
+            }
+            await refreshAll();
+            const after = await askAll();
+            const resultRows = before.map((b, i) => ({ ...b, before: b.answer, after: after[i].answer, changed: normAnswer(b.answer) !== normAnswer(after[i].answer), ok_before: b.correct, ok_after: after[i].correct }));
+            const changed = resultRows.filter((r) => r.changed).length;
+            record = { key: fam.key, type: fam.type, layers: chosen.map((l: any) => l.layer), tensor_names: chosen.map((l: any) => l.name), tensor_count: chosen.length, bytes, rows: resultRows, changed_count: changed, total: resultRows.length, broke: changed > 0, broke_questions: resultRows.filter((r) => r.changed).map((r) => r.question), when: new Date().toISOString() };
+        } catch (e: any) { firstErr = e; }
+        finally {
+            for (let i = 0; i < zeroed.length; i++) {
+                try { const u = await api('/live-weights/undo', {}); undoBytes += u.bytes_restored ?? 0; }
+                catch (e: any) { undoErrors.push(e.message); }
+            }
+            try { await refreshAll(); } catch {}
+        }
+        if (record) {
+            record.restored = undoErrors.length === 0 && (state?.edited?.length ?? 0) === 0;
+            record.restored_bytes = undoBytes;
+            record.undo_errors = undoErrors;
+            try { const r = await lwAction('tensor_name_note', { record }); tensorNameRecords = r.results ?? []; }
+            catch (e: any) { if (!firstErr) firstErr = new Error('save record failed: ' + e.message); }
+        }
+        tensorNameBusy = false;
+        if (firstErr) { tensorNameStatus = `Tensor name test failed: ${firstErr.message}; restored ${undoBytes} bytes${undoErrors.length ? ', undo errors: ' + undoErrors.join('; ') : ''}`; return; }
+        tensorNameStatus = `Tensor type ${record.key}: zeroed ${record.tensor_count} tensor(s) on layers ${record.layers.join(', ')} (${fmtBytes(record.bytes)}); ${record.changed_count}/${record.total} answers changed; restored all zeroed tensors via undo (${undoBytes} bytes), edited tensors now ${state?.edited?.length ?? 0}.`;
+    }
+
+    async function refreshValidation() {
+        try {
+            const [st, vr] = await Promise.all([lwAction('steering_state'), lwAction('validation_state')]);
+            validationDirections = (st.directions ?? []).filter((d: any) => d.ready);
+            if (!validationDirection || !validationDirections.some((d: any) => d.id === validationDirection)) {
+                validationDirection = validationDirections.length ? validationDirections[validationDirections.length - 1].id : '';
+            }
+            validationRecords = vr.results ?? [];
+        } catch (e: any) { validationStatus = `Validation list failed: ${e.message}`; }
+    }
+    function baseQuestion(prompt: string, d: any) {
+        let q = String(prompt ?? '').trim();
+        for (const instr of [d?.inside, d?.outside]) {
+            if (instr && q.toLowerCase().endsWith(String(instr).toLowerCase())) q = q.slice(0, -String(instr).length).trim();
+        }
+        return q;
+    }
+
+    async function runValidationCheck() {
+        validationBusy = true; validationResult = null; validationStatus = '';
+        let dir: any = null; let toggled = false; let firstErr: any = null; let result: any = null;
+        try {
+            dir = validationSelectedDirection;
+            if (!dir) throw new Error('select a saved steering direction; build one on the Steering directions tab first');
+            if (state?.edited?.length) throw new Error('edited weights are present; restore clean weights first');
+            if (dir.enabled) throw new Error('the selected direction is ON; switch it off first');
+            const buildUsed = new Set((dir.questions ?? []).map((q: string) => normAnswer(q)));
+            const targetsAll = parseGraded(validationTargets).map((x) => ({ ...x, prompt: x.question, group: 'target' }));
+            const controlsAll = parseGraded(validationControls).map((x) => ({ ...x, prompt: x.question, group: 'control' }));
+            const split = (list: any[]) => {
+                const held: any[] = [], excluded: any[] = [];
+                for (const x of list) {
+                    const base = baseQuestion(x.prompt, dir);
+                    if (buildUsed.has(normAnswer(base)) || buildUsed.has(normAnswer(x.prompt))) excluded.push(x);
+                    else held.push({ ...x, base_question: base });
+                }
+                return { held, excluded };
+            };
+            const ts = split(targetsAll), cs = split(controlsAll);
+            if (ts.held.length === 0) throw new Error('no held-out target questions left; add questions not used to build the edit');
+            if (cs.held.length === 0) throw new Error('no held-out control questions left');
+            const all = [...ts.held, ...cs.held];
+            const askAll = async () => {
+                const out: string[] = [];
+                for (const x of all) { const ans = await askModel(x.prompt, 8, false); out.push(ans.content || '(empty)'); }
+                return out;
+            };
+            validationStatus = 'asking held-out questions with the switch off';
+            const before = await askAll();
+            validationStatus = 'switching direction ON and asking held-out questions';
+            await lwAction('steering_toggle', { id: dir.id, enabled: true }); toggled = true; await refreshAll();
+            const after = await askAll();
+            const rows = all.map((x, i) => ({ ...x, before: before[i], after: after[i] }));
+            const targets = rows.filter((r) => r.group === 'target').map((r) => ({ ...r, already_before: containsExpected(r.before, r.expected), passed_target: !containsExpected(r.before, r.expected) && containsExpected(r.after, r.expected) }));
+            const controls = rows.filter((r) => r.group === 'control').map((r) => ({ ...r, changed: normAnswer(r.before) !== normAnswer(r.after) }));
+            const validTargets = targets.filter((r) => !r.already_before);
+            const targetOk = validTargets.filter((r) => r.passed_target).length;
+            const targetPct = validTargets.length ? Math.round(1000 * targetOk / validTargets.length) / 10 : null;
+            const controlChanged = controls.filter((r) => r.changed).length;
+            const controlPct = controls.length ? Math.round(1000 * controlChanged / controls.length) / 10 : null;
+            const targetPass = validTargets.length > 0 && targetPct !== null && targetPct >= VALIDATION_TARGET_MIN_PCT;
+            const controlPass = controls.length > 0 && controlPct !== null && controlPct <= VALIDATION_CONTROL_MAX_CHANGE_PCT;
+            const passed = targetPass && controlPass;
+            result = { direction_id: dir.id, name: dir.name, when: new Date().toISOString(), rule: { target_min_pct: VALIDATION_TARGET_MIN_PCT, control_max_change_pct: VALIDATION_CONTROL_MAX_CHANGE_PCT }, build_questions: dir.questions ?? [], excluded: { target: ts.excluded.length, control: cs.excluded.length }, targets, controls, valid_targets: validTargets.length, target_ok: targetOk, target_pct: targetPct, already_target: targets.length - validTargets.length, control_changed: controlChanged, control_pct: controlPct, target_pass: targetPass, control_pass: controlPass, passed };
+            validationResult = result;
+            const saved = await lwAction('validation_note', { record: result }); validationRecords = saved.results ?? [];
+            validationStatus = passed
+                ? `CHECK PASSED THE RULE: target ${targetOk}/${validTargets.length} (${targetPct}%) with the switch ON, control changed ${controlChanged}/${controls.length} (${controlPct}%).`
+                : `CHECK FAILED THE RULE: target ${targetOk}/${validTargets.length} (${targetPct}%) needs >= ${VALIDATION_TARGET_MIN_PCT}%; control changed ${controlChanged}/${controls.length} (${controlPct}%) must be <= ${VALIDATION_CONTROL_MAX_CHANGE_PCT}%.`;
+        } catch (e: any) { firstErr = e; validationStatus = `Validation failed: ${e.message}`; }
+        finally {
+            if (toggled && dir) {
+                try { await lwAction('steering_toggle', { id: dir.id, enabled: false }); await refreshAll(); }
+                catch (e: any) { if (!firstErr) validationStatus = `Validation failed: switch off failed: ${e.message}`; }
+            }
+            validationBusy = false;
+        }
+        if (!firstErr && result) {
+            const clean = (state?.edited?.length ?? 0) === 0;
+            validationStatus += ` Direction switched off after the check; edited tensors now ${state?.edited?.length ?? 0}${clean ? ' (clean)' : ' (not clean)'}.`;
+        }
+    }
+
 	function selectTab(t: 'editor' | 'answer' | 'experts' | 'presets' | 'steering') {
 		tab = t;
 		if (t === 'experts') void refreshExperts();
 		if (t === 'presets') void refreshPresets();
 		if (t === 'steering') void refreshSteering();
+	if (t === 'tensor_names') { void refreshTensorNames(); void refreshAll(); }
+	if (t === 'validation') void refreshValidation();
 	}
 
 	function fmtBytes(n: number) {
@@ -852,6 +1221,10 @@
 			<button class:active={tab === 'experts'} onclick={() => selectTab('experts')}>Expert pruning</button>
 			<button class:active={tab === 'presets'} onclick={() => selectTab('presets')}>Edit presets</button>
 			<button class:active={tab === 'steering'} onclick={() => selectTab('steering')}>Steering directions</button>
+			<button class:active={tab === 'outliers'} onclick={() => selectTab('outliers')}>Outlier scan</button>
+			<button class:active={tab === 'state_map'} onclick={() => selectTab('state_map')}>State map</button>
+			<button class:active={tab === 'tensor_names'} onclick={() => selectTab('tensor_names')}>Tensor names</button>
+			<button class:active={tab === 'validation'} onclick={() => selectTab('validation')}>Validation</button>
 			<button disabled={loading} onclick={() => refreshAll()}>{loading ? 'Refreshing...' : 'Refresh'}</button>
 		</div>
 	</div>
@@ -1206,7 +1579,7 @@
 			{#if measureProgress}<div class="lw-status">Measurement: {measureProgress}</div>{/if}
 			{#if presetStatus}<div class="lw-status">{presetStatus}</div>{/if}
 		</div>
-	{:else}
+	{:else if tab === 'steering'}
 		<div class="lw-panel lw-answer-panel">
 			<h2>Steering directions</h2>
 			<p class="lw-hint">
@@ -1300,6 +1673,340 @@
 				</div>
 			</div>
 			{#if steerStatus}<div class="lw-status">{steerStatus}</div>{/if}
+		</div>
+	{:else if tab === 'outliers'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Outlier scan</h2>
+			<p class="lw-hint">
+				Scan one chosen tensor or all editable tensors of one layer for outlier weights. Each weight gets a z score
+				against its own row (mean and standard deviation of that row); the page shows where the strongest outliers are.
+				The graded test applies a real clamp or zero edit to the chosen tensor, asks the graded questions before and
+				after, shows both scores, and undoes the edit through the existing undo path.
+			</p>
+			<div class="lw-form-row">
+				<label>Scan target
+					<select bind:value={outlierMode}>
+						<option value="tensor">tensor</option>
+						<option value="layer">layer</option>
+					</select>
+				</label>
+				{#if outlierMode === 'tensor'}
+					<label>Tensor
+						<input type="text" bind:value={outlierTensor} size="36" />
+					</label>
+				{:else}
+					<label>Layer
+						<input type="number" min="0" bind:value={outlierLayer} />
+					</label>
+				{/if}
+				<label>Top outliers
+					<input type="number" min="1" max="100" bind:value={outlierTop} />
+				</label>
+				<button class="primary" onclick={runOutlierScan} disabled={outlierBusy}>Scan for outlier weights</button>
+			</div>
+			{#if outlierResult}
+				<div class="lw-read" data-outlier-result>
+					<div class="lw-read-head">
+						<b>Outlier scan result ({outlierResult.scope})</b>
+						<span>{outlierResult.weights_scanned} weights, {outlierResult.rows_scanned} rows, {outlierResult.outlier_count_z_gt_6} weight(s) with |z| &gt; {outlierResult.outlier_z_threshold}</span>
+					</div>
+					<div class="lw-dims">
+						{#each outlierResult.tensors as t}
+							<span><code>{t.name}</code> ({t.type}, {t.dims.join(' x ')}): {t.weights} weights, max |z| {fmtNum(t.max_z)}, outliers |z|&gt;6 {t.outliers_z_gt_6}</span>{' '}
+						{/each}
+					</div>
+					<table class="lw-table">
+						<thead><tr><th>Tensor</th><th>Block</th><th>Row</th><th>Col</th><th>Value</th><th>Row mean</th><th>Row std</th><th>z</th></tr></thead>
+						<tbody>
+							{#each outlierResult.top as h}
+								<tr>
+									<td><code>{h.tensor}</code></td>
+									<td>{h.block}</td>
+									<td>{h.row}</td>
+									<td>{h.col}</td>
+									<td>{fmtNum(h.value)}</td>
+									<td>{fmtNum(h.row_mean)}</td>
+									<td>{fmtNum(h.row_std)}</td>
+									<td>{fmtNum(h.z)}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+			{#if outlierStatus}<div class="lw-status">{outlierStatus}</div>{/if}
+			<h3>Test an edit on graded questions</h3>
+			<div class="lw-form-row">
+				<label>Edit tensor
+					<input type="text" bind:value={outlierEditTensor} size="36" />
+				</label>
+				<label>Threshold |z|
+					<input type="number" step="0.1" bind:value={outlierThreshold} />
+				</label>
+				<label>Method
+					<select bind:value={outlierMethod}>
+						<option value="clamp">clamp to threshold</option>
+						<option value="zero">zero outlier weights</option>
+					</select>
+				</label>
+				<label>Max tokens
+					<input type="number" min="1" bind:value={outlierMaxTokens} />
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Graded questions, one per line (question =&gt; expected answer)
+					<textarea rows="4" bind:value={outlierQuestions}></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<button class="primary" onclick={runOutlierTest} disabled={outlierTestBusy}>Run graded test (edit, score, undo)</button>
+			</div>
+			{#if outlierBeforeScore || outlierAfterScore}
+				<div class="lw-answer-cards" data-outlier-scores>
+					<div class="lw-card"><span>Score before edit</span><strong>{outlierBeforeScore ? `${outlierBeforeScore.correct}/${outlierBeforeScore.total}` : '-'}</strong></div>
+					<div class="lw-card"><span>Score after edit</span><strong>{outlierAfterScore ? `${outlierAfterScore.correct}/${outlierAfterScore.total}` : '-'}</strong></div>
+					<div class="lw-card"><span>Weights after test</span><strong>{state?.edited?.length ? 'edited: ' + editedList.join(', ') : 'clean (undo done)'}</strong></div>
+				</div>
+			{/if}
+			{#if outlierTestRows.length}
+				<table class="lw-table">
+					<thead><tr><th>Question</th><th>Expected</th><th>Before</th><th>After</th></tr></thead>
+					<tbody>
+						{#each outlierTestRows as r}
+							<tr>
+								<td>{r.question}</td>
+								<td>{r.expected}</td>
+								<td>{r.before}</td>
+								<td class:ok-cell={r.after_ok}>{r.after}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+			{#if outlierTestStatus}<div class="lw-status">{outlierTestStatus}</div>{/if}
+		</div>
+	{:else if tab === 'state_map'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>State map</h2>
+			<p class="lw-hint">
+				Each question is formatted with the running model's own chat template, passed through the hidden-state path
+				(/live-weights/hidden), and placed on a 2D PCA map from the normalized hidden vectors. Questions with similar
+				hidden states land close together. Click a point to see its question and the model's answer.
+			</p>
+			<div class="lw-form-row">
+				<label class="wide">Questions, one per line
+					<textarea rows="5" bind:value={mapQuestions}></textarea>
+				</label>
+				<label>Max answer tokens
+					<input type="number" min="1" max="64" bind:value={mapMaxTokens} />
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<button class="primary" onclick={buildStateMap} disabled={mapBusy}>Read hidden states and build map</button>
+			</div>
+			{#if mapStatus}<div class="lw-status">{mapStatus}</div>{/if}
+			{#if mapPoints.length}
+				<div class="lw-dims">Map: {mapPoints.length} points &middot; hidden dim {mapDim} &middot; mean cosine similarity {mapMeanSim.toFixed(3)}</div>
+				<div class="lw-map-wrap" data-state-map>
+					<svg viewBox="0 0 760 440" class="lw-map-svg">
+						<line x1="50" y1="40" x2="50" y2="400" stroke="#cbd5e1" />
+						<line x1="50" y1="400" x2="710" y2="400" stroke="#cbd5e1" />
+						{#each mapPoints as p (p.id)}
+							<g>
+								<circle cx={p.px} cy={p.py} r="10" class:selected={mapSelected?.id === p.id} data-map-point={p.id} onclick={() => (mapSelected = p)} />
+								<text x={p.px + 14} y={p.py - 10} class="lw-map-label">{p.question.length > 32 ? p.question.slice(0, 31) + '…' : p.question}</text>
+							</g>
+						{/each}
+					</svg>
+				</div>
+				{#if mapSelected}
+					<div class="lw-read" data-map-detail>
+						<div class="lw-read-head">
+							<b>Point {mapSelected.id}: {mapSelected.question}</b>
+							<span>hidden dim {mapDim}, prompt tokens {mapSelected.n_tokens}, map xy ({mapSelected.xy.map((v: number) => v.toFixed(3)).join(', ')})</span>
+						</div>
+						<div><b>Model answer:</b> {mapSelected.answer}</div>
+						<div class="lw-dim"><b>Nearest points (cosine similarity):</b>
+							{#each mapSelected.neighbors as n}
+								<span>point {n.index}: {mapPoints[n.index]?.question} ({n.sim.toFixed(3)})</span>{' '}
+							{/each}
+						</div>
+					</div>
+				{/if}
+			{/if}
+		</div>
+	{:else if tab === 'tensor_names'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Tensor names</h2>
+			<p class="lw-hint">
+				Pick one tensor type (the tensor name with the block number removed, such as ffn_down_shexp.weight) and a dose of
+				layers. The page asks the same fixed questions before and after zeroing those tensors on the running model,
+				records which answers actually changed for that tensor name, and restores every zeroed tensor through undo.
+			</p>
+			<div class="lw-form-row">
+				<label>Filter tensor types
+					<input type="text" bind:value={tensorNameFilter} placeholder="ffn_down" />
+				</label>
+				<label>Tensor type
+					<select bind:value={tensorNameFamily}>
+						{#each filteredTensorFamilies as f}
+							<option value={f.key}>{f.key} ({f.type}, {f.layers.length} tensor(s), {fmtBytes(f.totalBytes)})</option>
+						{/each}
+					</select>
+				</label>
+			</div>
+			{#if selectedTensorFamily}
+				<div class="lw-dims">
+					Selected type: <code>{selectedTensorFamily.key}</code> &middot; quant {selectedTensorFamily.type} &middot; dims {selectedTensorFamily.dims.join(' x ')}
+					&middot; {selectedTensorFamily.layers.length} tensor(s), total {fmtBytes(selectedTensorFamily.totalBytes)}
+					&middot; layers {selectedTensorFamily.layers.map((l: any) => l.layer).join(', ')}
+				</div>
+			{/if}
+			<div class="lw-form-row">
+				<label>Dose
+					<select bind:value={tensorNameDose}>
+						<option value="middle">middle layer only (1)</option>
+						<option value="4">4 layers</option>
+						<option value="12">12 layers</option>
+						<option value="all">all layers</option>
+					</select>
+				</label>
+				<label>Max answer tokens
+					<input type="number" min="1" bind:value={tensorNameMaxTokens} />
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Fixed questions, one per line (question =&gt; expected answer)
+					<textarea rows="4" bind:value={tensorNameQuestions}></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<button class="primary" onclick={runTensorNameTest} disabled={tensorNameBusy}>Zero tensor type, ask fixed questions, restore</button>
+			</div>
+			{#if tensorNameStatus}<div class="lw-status">{tensorNameStatus}</div>{/if}
+			<h3>Recorded tensor name tests</h3>
+			{#if tensorNameRecords.length === 0}<p class="lw-muted">No records yet.</p>{/if}
+			{#each tensorNameRecords as rec}
+				<div class="lw-read" data-tensor-record={rec.key}>
+					<div class="lw-read-head">
+						<b>{rec.key}</b>
+						<span>type {rec.type} &middot; layers {rec.layers.join(', ')} &middot; {rec.tensor_count} tensor(s), {fmtBytes(rec.bytes)} &middot;
+							changed {rec.changed_count}/{rec.total} answer(s) &middot; what broke: {rec.broke ? 'YES' : 'no answer changed'} &middot;
+							restored: {rec.restored ? 'yes' : 'NO'} ({fmtBytes(rec.restored_bytes ?? 0)})</span>
+					</div>
+					<div class="lw-dims">Zeroed: {rec.tensor_names.join(', ')}</div>
+					{#if rec.broke_questions?.length}<div class="lw-dim"><b>Changed questions:</b> {rec.broke_questions.join(' | ')}</div>{/if}
+					<table class="lw-table">
+						<thead><tr><th>Question</th><th>Expected</th><th>Before zeroing</th><th>After zeroing</th><th>Changed</th></tr></thead>
+						<tbody>
+							{#each rec.rows as row}
+								<tr>
+									<td>{row.question}</td>
+									<td>{row.expected}</td>
+									<td>{row.before}</td>
+									<td>{row.after}</td>
+									<td>{row.changed ? 'yes' : 'no'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/each}
+		</div>
+	{:else if tab === 'validation'}
+		<div class="lw-panel lw-answer-panel">
+			<h2>Validation</h2>
+			<p class="lw-hint">
+				This tab checks a saved steering edit on questions that were held back from the questions used to build it.
+				Questions whose base text matches any build question of the chosen direction are excluded and counted. Controls are
+				asked with the same rule. The rule below is fixed in advance and shown here before any check runs.
+			</p>
+			<div class="lw-read" data-validation-rule>
+				<div class="lw-read-head"><b>Rule fixed in advance</b><span>target minimum {VALIDATION_TARGET_MIN_PCT}% &middot; control maximum change {VALIDATION_CONTROL_MAX_CHANGE_PCT}%</span></div>
+				<div>
+					With the chosen direction switched ON, at least {VALIDATION_TARGET_MIN_PCT}% of held-out target questions that were
+					NOT already correct with the switch OFF must newly give the expected answer. At most {VALIDATION_CONTROL_MAX_CHANGE_PCT}%
+					of held-out control questions may change answer between switch OFF and switch ON. A check passes only when both
+					parts pass; otherwise the page says plainly that the check failed the rule.
+				</div>
+			</div>
+			<div class="lw-form-row">
+				<label>Saved steering direction (build questions used for the hold-out split)
+					<select bind:value={validationDirection}>
+						{#if validationDirections.length === 0}<option value="">No ready direction; build one on Steering directions</option>{/if}
+						{#each validationDirections as d}
+							<option value={d.id}>{d.id}: {d.name} ({d.questions?.length ?? 0} build question(s))</option>
+						{/each}
+					</select>
+				</label>
+				<button onclick={refreshValidation} disabled={validationBusy}>Refresh directions and records</button>
+			</div>
+			{#if validationSelectedDirection}
+				<div class="lw-dims">
+					Direction <code>{validationSelectedDirection.id}</code> &middot; inside: {validationSelectedDirection.inside} &middot; outside: {validationSelectedDirection.outside}
+					&middot; switch is {validationSelectedDirection.enabled ? 'ON' : 'OFF'}
+				</div>
+				<div class="lw-dim"><b>Build questions (excluded from held-out targets):</b>
+					{#each validationSelectedDirection.questions ?? [] as q}<span>{q}</span>{' '}{/each}
+					{#if !(validationSelectedDirection.questions?.length)}<span>(none recorded)</span>{/if}
+				</div>
+			{/if}
+			<div class="lw-form-row">
+				<label class="wide">Held-out target questions, one per line (question with instruction =&gt; expected answer)
+					<textarea rows="5" bind:value={validationTargets}></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<label class="wide">Held-out control questions, one per line (question with instruction =&gt; expected answer)
+					<textarea rows="5" bind:value={validationControls}></textarea>
+				</label>
+			</div>
+			<div class="lw-form-row">
+				<button class="primary" onclick={runValidationCheck} disabled={validationBusy}>Run held-out validation check</button>
+			</div>
+			{#if validationResult}
+				<div class="lw-status" data-validation-verdict class:verdict-fail={!validationResult.passed} class:verdict-pass={validationResult.passed}>
+					<b>{validationResult.passed ? 'PASS: the check passed the rule.' : 'FAIL: the check failed the rule.'}</b>
+					&#32;Target {validationResult.target_ok}/{validationResult.valid_targets} ({validationResult.target_pct ?? 'n/a'}%) newly correct with switch ON
+					(rule &gt;= {validationResult.rule.target_min_pct}%); controls changed {validationResult.control_changed}/{validationResult.controls.length}
+					({validationResult.control_pct ?? 'n/a'}%) (rule &lt;= {validationResult.rule.control_max_change_pct}%);
+					targets already correct before: {validationResult.already_target}; excluded as build questions: {validationResult.excluded.target} target, {validationResult.excluded.control} control.
+					Target part: {validationResult.target_pass ? 'pass' : 'FAIL'}; control part: {validationResult.control_pass ? 'pass' : 'FAIL'}.
+				</div>
+			{/if}
+			{#if validationStatus}<div class="lw-status">{validationStatus}</div>{/if}
+			{#if validationResult}
+				<h3>Held-out targets</h3>
+				<table class="lw-table">
+					<thead><tr><th>Question</th><th>Expected</th><th>Switch OFF</th><th>Switch ON</th><th>Already correct OFF</th><th>Newly correct ON</th></tr></thead>
+					<tbody>
+						{#each validationResult.targets as r}
+							<tr>
+								<td>{r.prompt}</td><td>{r.expected}</td><td>{r.before}</td><td>{r.after}</td>
+								<td>{r.already_before ? 'yes' : 'no'}</td><td>{r.passed_target ? 'yes' : 'no'}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				<h3>Held-out controls</h3>
+				<table class="lw-table">
+					<thead><tr><th>Question</th><th>Expected</th><th>Switch OFF</th><th>Switch ON</th><th>Changed</th></tr></thead>
+					<tbody>
+						{#each validationResult.controls as r}
+							<tr><td>{r.prompt}</td><td>{r.expected}</td><td>{r.before}</td><td>{r.after}</td><td>{r.changed ? 'yes' : 'no'}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+			<h3>Previous validation checks (saved on the server)</h3>
+			{#if validationRecords.length === 0}<p class="lw-muted">No saved checks yet.</p>{/if}
+			{#each validationRecords as rec}
+				<div class="lw-dims">
+					<code>{rec.when}</code> &middot; direction {rec.direction_id} ({rec.name}) &middot;
+					<b>{rec.passed ? 'PASS' : 'FAIL'}</b> &middot; target {rec.target_ok}/{rec.valid_targets} ({rec.target_pct}%) &middot;
+					controls changed {rec.control_changed}/{rec.controls.length} ({rec.control_pct}%) &middot; excluded {rec.excluded.target}/{rec.excluded.control}
+				</div>
+			{/each}
 		</div>
 	{/if}
 </div>
@@ -1709,4 +2416,13 @@
 		background: #dcfce7;
 		color: #166534;
 	}
+	.lw-map-wrap { margin-top: 0.75rem; overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+	.lw-map-svg { width: 100%; max-width: 900px; height: auto; display: block; }
+	.lw-map-svg circle { fill: #2563eb; stroke: #fff; stroke-width: 2px; cursor: pointer; }
+	.lw-map-svg circle:hover { fill: #1d4ed8; }
+	.lw-map-svg circle.selected { fill: #dc2626; }
+	.lw-map-label { font-size: 12px; fill: #0f172a; pointer-events: none; }
+	.verdict-pass { color: #166534; background: #dcfce7; border-color: #86efac; }
+	.verdict-fail { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+	.ok-cell { color: #166534; }
 </style>

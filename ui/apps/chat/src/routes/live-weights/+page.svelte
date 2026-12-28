@@ -2096,7 +2096,7 @@ What is the capital of Italy? You are in Germany. Answer with one word. => Rome`
 					</div>
 					<p class="lw-hint">
 						Quantized tensors are written back in their own quant format ({selectedInfo.type}) in the tensor's
-						live Vulkan device mapping. A read after apply shows the changed numbers; Undo copies the old
+						live GPU device mapping. A read after apply shows the changed numbers; Undo copies the old
 						bytes back.
 					</p>
 				{:else}
@@ -3160,7 +3160,7 @@ What is the capital of Italy? You are in Germany. Answer with one word. => Rome`
 	{:else if tab === 'residency'}
 		<div class="lw-panel lw-answer-panel" data-residency>
 			<h2>Layer residency</h2>
-			<p class="lw-hint">Shows where each layer's weights live right now. Resident layers stay in Vulkan VRAM. Non-resident layers stay in host RAM and are copied into the Vulkan staging buffer when that layer runs. All compute stays on Vulkan; there is no CPU inference.</p>
+			<p class="lw-hint">Shows where each layer's weights live right now. Resident layers stay in GPU VRAM. Non-resident layers stay in host RAM and are copied into the GPU staging buffer when that layer runs. All compute stays on the GPU; there is no CPU inference.</p>
 			<div class="lw-status" data-res-expert-note>
 				<b>Expert use is not measured.</b>
 				{#if resState}{resState.expert_usage_note}{:else}No MoE routing counter exists in this build, so no expert-use counts are shown.{/if}

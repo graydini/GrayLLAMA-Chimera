@@ -17,6 +17,10 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+#if !defined(GGML_USE_HIP)
+        case GGML_TYPE_PTQ1_0:
+#endif
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
@@ -24,8 +28,14 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q4_1:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q6_0:
+        case GGML_TYPE_Q3_0:
+        case GGML_TYPE_Q2_0S:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q6_1:
+        case GGML_TYPE_Q3_1:
+        case GGML_TYPE_Q2_1:
             return MMQ_Q8_1_DS_LAYOUT_DS4;
         case GGML_TYPE_Q8_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
@@ -800,10 +810,6 @@ void quantize_mmq_q8_1_scaled_cuda(
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_DS4, false, true><<<grid, block, 0, stream>>>(
-                x, nullptr, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0, scale);
-            break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D2S6, false, true><<<grid, block, 0, stream>>>(
                 x, nullptr, vy, ne00, s01, s02, s03, ne0, ne1, ne2, 0, scale);
             break;
         default: GGML_ABORT("unsupported scaled Q8 layout");

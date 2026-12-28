@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "common-context.cuh"
 
 #define CUDA_DIAG_MASK_INF_BLOCK_SIZE 32
 

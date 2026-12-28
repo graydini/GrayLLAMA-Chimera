@@ -269,7 +269,8 @@ static inline std::string stop_type_to_str(stop_type type) {
         case STOP_TYPE_LIMIT_TOKEN:
         case STOP_TYPE_LIMIT_CONTEXT:
         case STOP_TYPE_LIMIT_INDENTATION:
-        case STOP_TYPE_LIMIT_TIME:        return "limit";
+        case STOP_TYPE_LIMIT_TIME:
+        case STOP_TYPE_LIMIT_LOOP_GUARD:  return "limit";
         default:                          return "none";
     }
 }
@@ -592,6 +593,7 @@ static const char * responses_incomplete_reason(stop_type stop) {
         case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
         case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
         case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_LIMIT_LOOP_GUARD:  return "loop_guard";
         case STOP_TYPE_NONE:
         case STOP_TYPE_EOS:
         case STOP_TYPE_WORD:              return nullptr;

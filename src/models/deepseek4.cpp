@@ -194,11 +194,20 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 cparams.kv_unified,
                 cparams.n_ctx_seq,
                 cparams.n_seq_max,
+                cparams.n_batch,
                 cparams.n_ubatch,
                 nullptr,
                 filter_mtp,
                 nullptr,
-                nullptr);
+                nullptr,
+                params.kvarn,
+                params.kv_tail_tokens,
+                params.kv_tail_tokens_swa,
+                params.kv_tail_type,
+                params.kv_tail_tokens_requested,
+                params.kv_tail_tokens_swa_requested,
+                params.kv_tail_rollback_tokens,
+                params.kv_tail_native_exact_swa);
     }
 
     return new llama_kv_cache_dsv4(
@@ -215,7 +224,11 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
             cparams.n_ubatch,
             cparams.n_rs_seq,
             nullptr,
-            nullptr);
+            nullptr,
+            params.kv_tail_tokens_swa,
+            params.kv_tail_type,
+            params.kv_tail_tokens_swa_requested,
+            params.kv_tail_rollback_tokens);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek4::build_arch_graph(const llm_graph_params & params) const {

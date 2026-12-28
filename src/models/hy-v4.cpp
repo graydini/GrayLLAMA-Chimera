@@ -194,6 +194,11 @@ llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & pa
             nullptr,
             filter_lid,
             nullptr,
+            cparams.n_ubatch,
+            params.kv_tail_tokens,
+            params.kv_tail_type,
+            params.kv_tail_tokens_requested,
+            params.kv_tail_rollback_tokens,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 

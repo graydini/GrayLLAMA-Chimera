@@ -1959,7 +1959,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             if (n_inputs >= split->inputs_capacity) {
                                 ggml_backend_sched_split_inputs_grow(split);
                             }
-                            split->inputs[n_inputs] = dep_src;
+                            split->inputs[n_inputs] = { dep_src, tensor_id_copy(dep_src_id, cur_backend_id, 0), false, false };
                         }
                         *src_ptr = tensor_id_copy(dep_src_id, cur_backend_id, sched->cur_copy);
                     }
@@ -2599,7 +2599,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // retain both projections under this scheduler allocation's split UIDs.
     const auto can_call_copy_callback = [&](const ggml_backend_sched_split & split) {
         for (int i = 0; i < split.n_inputs; ++i) {
-            struct ggml_tensor * input = split.inputs[i];
+            struct ggml_tensor * input = split.inputs[i].tensor;
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
                 return true;
             }

@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 #include "mmvdq.cuh"
 #include "unary.cuh"
 

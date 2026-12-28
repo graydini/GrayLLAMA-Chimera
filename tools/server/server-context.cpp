@@ -546,7 +546,7 @@ struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return nullptr;
         }
@@ -1291,8 +1291,7 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
     if (mtmd_input_chunk_is_placeholder(chunk.get())) {
-        SLT_ERR(slot, "refusing to encode a placeholder media chunk, idx = %zu
-", idx);
+        SLT_ERR(slot, "refusing to encode a placeholder media chunk, idx = %zu\n", idx);
         return -1;
     }
     if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
@@ -2396,6 +2395,7 @@ private:
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* json_schema           */ params_base.sampling.json_schema,
+                /* preamble_cache        */ nullptr,
                 /* prompt_hints          */ params_base.prompt_hints,
             };
             preamble_cache_init(); // fork: auto disk cache
@@ -2999,7 +2999,7 @@ private:
 
         event.interventions = slot.loop_guard_interventions;
         event.action = "stop";
-        slot.stop = STOP_TYPE_LIMIT;
+        slot.stop = STOP_TYPE_LIMIT_LOOP_GUARD;
         slot.stop_detail = "reasoning_loop_guard";
         slot.has_next_token = false;
         SLT_WRN(slot,
@@ -7554,7 +7554,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // even when no media is attached.
             std::vector<common_chat_prompt_part> parts;
             for (const auto & p : data.at("prompt_parts")) {
-                parts.push_back({p.at("text").get<std::string>(), p.at("is_input").get<bool>()});
+                parts.push_back({p.at("text").get<std::string>(), p.at("is_input").get<bool>() ? COMMON_CHAT_MARK_INPUT : 0});
             }
             inputs.push_back(server_tokenize_prompt_parts(ctx_server.vocab, ctx_server.mctx, parts, files, ctx_server.init_opt, /*add_special=*/true));
         } else if (chat_session.has_template()) {
@@ -9991,7 +9991,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     if (body_parsed.contains("prompt_parts") && body_parsed.at("prompt_parts").is_array() && !body_parsed.at("prompt_parts").empty()) {
         std::vector<common_chat_prompt_part> parts;
         for (const auto & p : body_parsed.at("prompt_parts")) {
-            parts.push_back({p.at("text").get<std::string>(), p.at("is_input").get<bool>()});
+            parts.push_back({p.at("text").get<std::string>(), p.at("is_input").get<bool>() ? COMMON_CHAT_MARK_INPUT : 0});
         }
         n_tokens = server_tokenize_prompt_parts(ctx_server.vocab, ctx_server.mctx, parts, files, ctx_server.init_opt, /*add_special=*/true, /*is_placeholder=*/true).size();
     } else if (session.has_template()) {

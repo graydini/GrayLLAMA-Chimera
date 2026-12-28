@@ -790,6 +790,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_token id = LLAMA_TOKEN_NULL;
 
+    auto & rbudget = gsmpl->rbudget;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     // the reasoning budget changes logits only while forcing, the grammar only when applied first
@@ -820,7 +821,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    return common_sampler_sample_tail(gsmpl, grammar_first, [&]() { gsmpl->set_logits(ctx, idx); });
+    return common_sampler_sample_tail(gsmpl, grammar_first, [&]() { gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0); });
 }
 
 // Rebuild the candidate set from a raw full-vocab logits buffer, mirroring

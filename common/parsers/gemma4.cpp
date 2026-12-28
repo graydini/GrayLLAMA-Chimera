@@ -342,7 +342,7 @@ common_chat_params gemma4_dialect::init(
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

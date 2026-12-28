@@ -72,7 +72,7 @@ common_chat_params muse_dialect::init(
         }
 
         for (const auto & part : gen_parts) {
-            data.prompt.append(part.text, part.is_input);
+            data.prompt.append(part.text, part.mark);
         }
     }
 

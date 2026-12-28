@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #pragma once
 
 #include "fattn-common.cuh"

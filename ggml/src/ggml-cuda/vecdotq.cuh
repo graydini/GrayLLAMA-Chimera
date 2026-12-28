@@ -480,6 +480,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
 }
 
 #define VDR_Q3_K_Q8_1_MMVQ 2
+#define VDR_Q3_K_Q8_1_MMQ  2
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
@@ -733,6 +734,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 }
 
 #define VDR_Q6_K_Q8_1_MMVQ 2
+#define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
@@ -1125,6 +1127,8 @@ static __device__ __forceinline__ float vec_dot_pq2_0_q8_1(const void * __restri
 
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d2 * d8 * sumi;
+}
+
 static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

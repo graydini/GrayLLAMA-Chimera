@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #pragma once
 
 template <int DKQ, int DV, int ncols1, int ncols2>

@@ -1220,7 +1220,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             if (tensor->view_src != nullptr) {
                 // full-tensor view created with ggml_view_tensor (including scheduler alloc_dep nodes),
                 // transparent for the split state regardless of any dummy src[] entries
-                return ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+                return ggml_backend_meta_get_split_state(buf_ctx, stc, tensor->view_src, assume_sync);
             }
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }

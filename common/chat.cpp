@@ -1389,7 +1389,7 @@ bool common_chat_parts_have_special_input(
     const struct llama_vocab * vocab,
     const std::vector<common_chat_prompt_part> & parts) {
     for (const auto & part : parts) {
-        if (!part.is_input || part.text.empty()) {
+        if (!part.is_input() || part.text.empty()) {
             continue;
         }
         // Tokenize the input part in isolation with parse_special=true: if any
@@ -1452,7 +1452,7 @@ std::vector<llama_token> common_tokenize_parts(
     std::vector<common_chat_prompt_part> merged;
     merged.reserve(parts.size());
     for (const auto & part : parts) {
-        if (!merged.empty() && merged.back().is_input == part.is_input) {
+        if (!merged.empty() && merged.back().mark == part.mark) {
             merged.back().text += part.text;
         } else {
             merged.push_back(part);
@@ -1471,7 +1471,7 @@ std::vector<llama_token> common_tokenize_parts(
         const bool part_add_special = add_special && first;
         first = false;
 
-        const auto tokens = common_tokenize(vocab, part.text, part_add_special, /*parse_special=*/!part.is_input);
+        const auto tokens = common_tokenize(vocab, part.text, part_add_special, /*parse_special=*/!part.is_input());
         result.insert(result.end(), tokens.begin(), tokens.end());
     }
 

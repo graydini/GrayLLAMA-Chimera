@@ -69,7 +69,8 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
     kv_dsa = std::make_unique<llama_kv_cache_dsa>(
             model, no_alloc, type_k, type_v,
             v_trans, offload, unified, size_dsa, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap);
+            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse,
+            n_ubatch, 0, GGML_TYPE_F16, UINT32_MAX, 0, mmap_dir, filter_mmap);
 
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 

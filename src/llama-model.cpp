@@ -419,7 +419,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_KIMI_K31:
             return new llama_model_kimi_k31(params);
         case LLM_ARCH_MISTRAL_LARGE5:
-        case LLM_ARCH_NEMOCHONK: // upstream's files of the same models: the same graph (load_arch_hparams)
             return new llama_model_mistral_large5(params);
         case LLM_ARCH_RAON1_MINI:
             return new llama_model_raon1_mini(params);
@@ -432,7 +431,6 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
-            return new llama_model_kolibri1(params);
         case LLM_ARCH_BIENENELFE1:
             return new llama_model_bienenelfe1(params);
         case LLM_ARCH_DOMYN_EDGE:
@@ -4546,8 +4544,8 @@ llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_par
         res.attn = [](uint32_t) { return true; };
         res.recr = [](uint32_t) { return true; };
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_DORY2) {
-        res.attn = [this, arch](uint32_t il) {
-            if (arch == LLM_ARCH_DORY2 && static_cast<const llama_model_dory2 &>(*this).cache_layer[il] != il) {
+        res.attn = [this](uint32_t il) {
+            if (this->arch == LLM_ARCH_DORY2 && static_cast<const llama_model_dory2 &>(*this).cache_layer[il] != il) {
                 return false;
             }
             return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
@@ -4860,7 +4858,6 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
         case LLM_ARCH_MISTRAL_LARGE5:
-        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:
@@ -5023,7 +5020,6 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_BEAM:
         case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_KOLIBRI1:
-        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_DOMYN_EDGE:
         case LLM_ARCH_COHERE_ASR_V2:
             return LLAMA_ROPE_TYPE_NEOX;

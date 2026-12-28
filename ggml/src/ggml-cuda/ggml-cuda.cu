@@ -2051,6 +2051,23 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+struct ggml_cuda_op_timer {
+    ggml_backend_cuda_context & ctx;
+    struct ggml_tensor * dst;
+    int64_t t0;
+    bool enabled;
+    ~ggml_cuda_op_timer() {
+        if (!enabled) {
+            return;
+        }
+        cudaStreamSynchronize(ctx.stream());
+        const double ms = (ggml_time_us() - t0) / 1000.0;
+        const char * id = ggml_internal_op_id(dst);
+        GGML_LOG_INFO("GGML_OP_TIMING op=%s id=%s name=%s ms=%.3f\n",
+            ggml_op_name(dst->op), id ? id : "-", dst->name, ms);
+    }
+};
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     static const bool op_timing = getenv("GGML_CUDA_OP_TIMING") != nullptr;
     ggml_cuda_op_timer timer{ctx, dst, 0, false};

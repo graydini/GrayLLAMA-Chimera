@@ -1125,7 +1125,7 @@ enum common_params_fit_status common_fit_params(
                 uint32_t target_nex = 0;
                 const auto target_snapshot = common_get_device_memory_data_impl(
                         paths_model, &pristine_mparams, &pristine_cparams,
-                        target_devs, target_ngl, target_nsk, target_nct, target_nex, log_level);
+                        target_devs, target_ngl, target_nsk, target_nct, target_nex, nullptr, log_level);
                 if (target_snapshot.empty()) {
                     throw std::runtime_error("Bee fit target snapshot returned no memory data");
                 }
@@ -1153,7 +1153,7 @@ enum common_params_fit_status common_fit_params(
                 uint32_t hp_nex = 0;
                 const auto exact = common_get_device_memory_data_impl(
                         paths_model, mparams, cparams, devs,
-                        hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                        hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level);
                 if (exact.empty()) {
                     throw std::runtime_error("Bee exact fit validation returned no memory data");
                 }

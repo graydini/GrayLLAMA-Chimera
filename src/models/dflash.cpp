@@ -166,11 +166,20 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
                 cparams.kv_unified,
                 cparams.n_ctx_seq,
                 cparams.n_seq_max,
+                cparams.n_batch,
                 cparams.n_ubatch,
                 nullptr,
                 nullptr,
                 nullptr,
-                nullptr);
+                nullptr,
+                params.kvarn,
+                params.kv_tail_tokens,
+                params.kv_tail_tokens_swa,
+                params.kv_tail_type,
+                params.kv_tail_tokens_requested,
+                params.kv_tail_tokens_swa_requested,
+                params.kv_tail_rollback_tokens,
+                params.kv_tail_native_exact_swa);
     }
 
     return llama_model_base::create_memory(params, cparams);

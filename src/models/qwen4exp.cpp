@@ -261,7 +261,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
         }
     }
-    }
 
     // flat [ple_head_dim, n_rows] gather target
     if (hparams.ple_n_heads > 0) {

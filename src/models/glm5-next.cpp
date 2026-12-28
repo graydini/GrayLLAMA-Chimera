@@ -221,6 +221,7 @@ llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params 
         /* n_seq_max         */ cparams.n_seq_max,
         /* n_rs_seq          */ cparams.n_rs_seq,
         /* rs_replay         */ cparams.rs_replay,
+        /* n_ubatch          */ cparams.n_ubatch,
         /* offload           */ cparams.offload_kqv,
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(filter_attn),

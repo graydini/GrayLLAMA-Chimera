@@ -1460,7 +1460,7 @@ static void mul_mat_vec_q_moe_launch(
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
-        const bool has_ids) {
+        const int nrows_x, const bool has_ids) {
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -1576,7 +1576,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Avoid compiling a second GB10 kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
-    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
+    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, nrows_x, has_ids) : std::pair<bool, bool>{};
     const bool small_k     = flags.first;
     const bool halve_iters = can_halve_iters && flags.second;
 
@@ -1891,7 +1891,7 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
     switch (ncols_dst) {
         case 1:
             // small_k as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; halve_iters needs the cc 12.1 table, which groups never get
-            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false).first) {
+            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, 0, /*has_ids =*/ false).first) {
                 mul_mat_vec_q_group_launch<type, 1, true>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
             } else {
                 mul_mat_vec_q_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
@@ -1952,33 +1952,7 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = nullptr;
-    const bool paired_input = fusion && fusion->gate_input_scale;
-    if (paired_input || input_scale) {
-        const size_t input_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
-        src1_q8_1.alloc(input_bytes*(paired_input ? 2 : 1));
-        if (paired_input) {
-            GGML_ASSERT(!ids && input_scale && fusion->gate && !fusion->shared_up);
-            GGML_ASSERT(ne11 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1));
-            GGML_ASSERT(input_scale->type == GGML_TYPE_F32 && ggml_nelements(input_scale) == ne10);
-            GGML_ASSERT(fusion->gate_input_scale->type == GGML_TYPE_F32 && ggml_nelements(fusion->gate_input_scale) == ne10);
-            quantize_row_q8_1_pair_cuda((const float *) src1->data, (const float *) input_scale->data,
-                                      (const float *) fusion->gate_input_scale->data, src1_q8_1.get(),
-                                      ne10, ne10_padded, stream);
-            fusion_local.gate_input = src1_q8_1.get() + input_bytes;
-        } else {
-            const int64_t s11 = src1->nb[1] / ts_src1;
-            const int64_t s12 = src1->nb[2] / ts_src1;
-            const int64_t s13 = src1->nb[3] / ts_src1;
-            GGML_ASSERT(!ids && input_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(input_scale));
-            GGML_ASSERT(ggml_nelements(input_scale) == ne10);
-            quantize_row_q8_1_scaled_cuda((const float *) src1->data, (const float *) input_scale->data, src1_q8_1.get(), src0->type,
-                                        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        }
-        src1_q8_1_d = src1_q8_1.get();
-    } else {
-        src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
-    }
+    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
 
     // one launch per weight type, in the order of first appearance
     bool done[MMVQ_MAX_GROUP_SIZE] = {};
@@ -2124,7 +2098,33 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    const void * src1_q8_1_d = nullptr;
+    const bool paired_input = fusion && fusion->gate_input_scale;
+    if (paired_input || input_scale) {
+        const size_t input_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+        src1_q8_1.alloc(input_bytes*(paired_input ? 2 : 1));
+        if (paired_input) {
+            GGML_ASSERT(!ids && input_scale && fusion->gate && !fusion->shared_up);
+            GGML_ASSERT(ne11 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1));
+            GGML_ASSERT(input_scale->type == GGML_TYPE_F32 && ggml_nelements(input_scale) == ne10);
+            GGML_ASSERT(fusion->gate_input_scale->type == GGML_TYPE_F32 && ggml_nelements(fusion->gate_input_scale) == ne10);
+            quantize_row_q8_1_pair_cuda((const float *) src1->data, (const float *) input_scale->data,
+                                      (const float *) fusion->gate_input_scale->data, src1_q8_1.get(),
+                                      ne10, ne10_padded, stream);
+            fusion_local.gate_input = src1_q8_1.get() + input_bytes;
+        } else {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            GGML_ASSERT(!ids && input_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(input_scale));
+            GGML_ASSERT(ggml_nelements(input_scale) == ne10);
+            quantize_row_q8_1_scaled_cuda((const float *) src1->data, (const float *) input_scale->data, src1_q8_1.get(), src0->type,
+                                        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
+        src1_q8_1_d = src1_q8_1.get();
+    } else {
+        src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;

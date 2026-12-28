@@ -133,6 +133,7 @@ enum stop_type {
     STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
     STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
     STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
+    STOP_TYPE_LIMIT_LOOP_GUARD,  // Reasoning loop guard stopped generation.
 };
 
 enum server_control_action {

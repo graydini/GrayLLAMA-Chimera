@@ -172,6 +172,11 @@ llama_memory_i * llama_model_mistral_large4::create_memory(const llama_memory_pa
             nullptr,
             filter_lid,
             reuse,
+            cparams.n_ubatch,
+            params.kv_tail_tokens,
+            params.kv_tail_type,
+            params.kv_tail_tokens_requested,
+            params.kv_tail_rollback_tokens,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 

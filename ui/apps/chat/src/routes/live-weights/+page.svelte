@@ -296,6 +296,14 @@ What is the capital of Italy? You are in Germany. Answer with one word. => Rome`
     let perLayerTensor = $derived(tensors.find((t) => t.name === 'per_layer_token_embd.weight') ?? null);
 
 	async function api(path: string, body?: any) {
+		const m = await fetchModelId();
+		if (body === undefined) {
+			if (m && path.startsWith('/live-weights/')) {
+				path += (path.includes('?') ? '&' : '?') + 'model=' + encodeURIComponent(m);
+			}
+		} else if (m && body && typeof body === 'object' && !Array.isArray(body) && !('model' in body)) {
+			body = { model: m, ...body };
+		}
 		const res = await fetch(serverUrl(path), {
 			method: body === undefined ? 'GET' : 'POST',
 			headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -439,7 +447,13 @@ What is the capital of Italy? You are in Germany. Answer with one word. => Rome`
 		if (modelId) return modelId;
 		const r = await fetch(serverUrl('/v1/models'));
 		const data = await r.json();
-		modelId = data?.data?.[0]?.id ?? '';
+		const list = Array.isArray(data?.data) ? data.data : [];
+		if (list.some((m: any) => m && typeof m === 'object' && m.status)) {
+			const loaded = list.find((m: any) => m.status?.value === 'loaded' || m.status?.value === 'ready');
+			modelId = loaded?.id ?? '';
+		} else {
+			modelId = list[0]?.id ?? '';
+		}
 		return modelId;
 	}
 

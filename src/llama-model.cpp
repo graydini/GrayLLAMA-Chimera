@@ -3442,6 +3442,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // transform of their input does not change what the cache keeps. The token table is restored by
             // build_inp_embd before the streams are made from it
             case LLM_ARCH_MISTRAL_LARGE5:
+            // muse-glimmer: attn q/k/v/gate/output and ffn weights are read through build_lora_mm
+            case LLM_ARCH_MUSE_GLIMMER:
             case LLM_ARCH_NEMOCHONK:
                 break;
             default:

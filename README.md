@@ -66,8 +66,9 @@ work. The credit for those belongs to Anbeeld.
   output table) loaded directly from the packed GGUF.
 - Millie 2 types: `q1_sym32k` and `q4_sym16k`, with the Vulkan kernels.
 - Muse-Glimmer 1.5: native text, vision and video support (`muse-glimmer` architecture,
-  `conversion/muse_glimmer.py`, `muse-glimmer-1.5` projector), with DFlash2 speculative
-  drafting (`--spec-type draft-dflash2 --spec-draft-model <draft.gguf>`).
+  `conversion/muse_glimmer.py`, `muse-glimmer-1.5` projector), including Hadamard-folded
+  `PTQ1_0` ternary GGUFs, with DFlash2 speculative drafting
+  (`--spec-type draft-dflash2 --spec-draft-model <draft.gguf>`).
 - NVIDIA Nemotron-Labs Dory 2.0: a looped hybrid GDN model with a native `dory2` architecture
   (`src/models/dory2.cpp`) and converter (`conversion/dory2.py`); the recurrent mixer uses a
   rectangular key/value state, and each loop is conditioned by the loop conditioner and seam
@@ -144,7 +145,8 @@ request, and the sequence budget a given architecture affords are in
 
 ## Where it came from
 
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) — the engine.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — the engine, originally created by Georgi Gerganov
+  and contributors.
 - [BeeLlama.cpp](https://github.com/Anbeeld/beellama.cpp) — the common ancestor: KVarN KV
   cache, the precision tail, the low-bit cache types, adaptive draft control, loop protection.
   Its feature docs are still accurate for those parts.

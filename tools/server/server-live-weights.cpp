@@ -25,6 +25,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <thread>
 #include <filesystem>
 #include <fstream>
@@ -293,6 +296,53 @@ static std::string sandbox_join_argv(const std::vector<std::string> & argv) {
 static bool sandbox_file_exists(const std::string & path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0;
+}
+
+static bool sandbox_origin_host_is_local(const std::string & host) {
+    if (host == "localhost") return true;
+    in_addr v4;
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        const uint32_t ip = ntohl(v4.s_addr);
+        if ((ip >> 24) == 127) return true;
+    }
+    in6_addr v6;
+    if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        static const in6_addr loopback = IN6ADDR_LOOPBACK_INIT;
+        if (memcmp(&v6, &loopback, sizeof(v6)) == 0) return true;
+    }
+    ifaddrs * ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) return false;
+    bool local = false;
+    for (ifaddrs * it = ifs; it != nullptr && !local; it = it->ifa_next) {
+        if (!it->ifa_addr) continue;
+        char buf[INET6_ADDRSTRLEN];
+        const void * addr = nullptr;
+        if (it->ifa_addr->sa_family == AF_INET) {
+            addr = &reinterpret_cast<sockaddr_in *>(it->ifa_addr)->sin_addr;
+        } else if (it->ifa_addr->sa_family == AF_INET6) {
+            addr = &reinterpret_cast<sockaddr_in6 *>(it->ifa_addr)->sin6_addr;
+        } else {
+            continue;
+        }
+        if (inet_ntop(it->ifa_addr->sa_family, addr, buf, sizeof(buf)) && host == buf) local = true;
+    }
+    freeifaddrs(ifs);
+    return local;
+}
+
+static bool sandbox_origin_is_allowed(const std::string & server_url) {
+    static const std::regex url_re(R"(^http://(\[[0-9A-Fa-f:]+\]|[^/:]+)(?::([0-9]+))?$)");
+    std::smatch m;
+    if (!std::regex_match(server_url, m, url_re)) return false;
+    std::string host = m[1].str();
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    if (!sandbox_origin_host_is_local(host)) return false;
+    const char * router_port = std::getenv("LLAMA_SERVER_ROUTER_PORT");
+    if (router_port && *router_port) {
+        const std::string port = m[2].matched ? m[2].str() : "80";
+        if (port != router_port) return false;
+    }
+    return true;
 }
 
 static std::string sandbox_tool_path(const char * name) {
@@ -3859,12 +3909,13 @@ struct server_live_weights::impl {
         return out;
     }
 
-    void sandbox_run_cage(std::string server_url, std::string token, std::string scratch,
+    void sandbox_run_cage(std::string server_url, std::string model_name, std::string token, std::string scratch,
                           std::string gate_path, std::string socket_path, std::string gate_log,
                           std::vector<std::string> cage_argv) {
         std::vector<std::string> gate_argv = {
             "/usr/bin/python3", "-I", gate_path, socket_path, token, server_url, gate_log,
         };
+        if (!model_name.empty()) gate_argv.push_back(model_name);
         pid_t gate_pid = sandbox_spawn_logged(gate_argv, gate_log);
         bool gate_ready = false;
         for (int i = 0; i < 80; ++i) {
@@ -3926,11 +3977,11 @@ struct server_live_weights::impl {
         if (script.empty()) throw std::runtime_error("sandbox_start requires a non-empty \"script\"");
         if (script.size() > 65536) throw std::runtime_error("sandbox script is too large (limit 65536 bytes)");
         const std::string task = json_string(req, "task", "");
+        const std::string model_name = json_string(req, "model", "");
         std::string server_url = json_string(req, "server_url", "");
         while (!server_url.empty() && server_url.back() == '/') server_url.pop_back();
-        static const std::regex url_re(R"(^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$)");
-        if (!std::regex_match(server_url, url_re)) {
-            throw std::runtime_error("sandbox_start requires server_url as http://127.0.0.1:<port> or http://localhost:<port>");
+        if (!sandbox_origin_is_allowed(server_url)) {
+            throw std::runtime_error("sandbox_start requires server_url as the local page origin (for example http://127.0.0.1:<port>, http://localhost:<port>, or this server's own address and port)");
         }
         const std::string worker_path = sandbox_tool_path("sandbox_worker.py");
         const std::string gate_path = sandbox_tool_path("sandbox_gate.py");
@@ -3989,8 +4040,8 @@ struct server_live_weights::impl {
             sandbox_token = token;
             sandbox_restore_result = json::object();
         }
-        sandbox_thread = std::thread([this, server_url, token, scratch, gate_path, socket_path, gate_log, cage_argv]() {
-            sandbox_run_cage(server_url, token, scratch, gate_path, socket_path, gate_log, cage_argv);
+        sandbox_thread = std::thread([this, server_url, model_name, token, scratch, gate_path, socket_path, gate_log, cage_argv]() {
+            sandbox_run_cage(server_url, model_name, token, scratch, gate_path, socket_path, gate_log, cage_argv);
         });
         return sandbox_state_to_json();
     }

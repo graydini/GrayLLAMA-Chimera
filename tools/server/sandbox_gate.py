@@ -22,6 +22,7 @@ def main():
         print("sandbox_gate: usage: gate.py SOCKET TOKEN SERVER_URL LOG_PATH", file=sys.stderr)
         return 2
     sock_path, token, server_url, log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    model_name = sys.argv[5] if len(sys.argv) > 5 else ""
     if os.path.exists(sock_path):
         os.unlink(sock_path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -37,16 +38,24 @@ def main():
         try:
             conn.settimeout(120)
             buf = b""
-            while b"\n" not in buf and len(buf) < (1 << 20):
+            req = None
+            while len(buf) < (1 << 20):
+                try:
+                    candidate = json.loads(buf.decode("utf-8")) if buf.strip() else None
+                except (ValueError, UnicodeDecodeError):
+                    candidate = None
+                if isinstance(candidate, dict):
+                    req = candidate
+                    break
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
                 buf += chunk
-            line = buf.split(b"\n", 1)[0]
-            try:
-                req = json.loads(line.decode("utf-8")) if line.strip() else {}
-            except ValueError:
-                req = None
+            if req is None:
+                try:
+                    req = json.loads(buf.decode("utf-8")) if buf.strip() else {}
+                except (ValueError, UnicodeDecodeError):
+                    req = None
             if not isinstance(req, dict) or req.get("action") != "edit" or not isinstance(req.get("edits"), list):
                 resp = {"ok": False, "error": "gate refused: the cage may only send {\"action\":\"edit\",\"edits\":[...]}", "gate": "cage"}
                 log(log_path, {"t": time.time(), "refused": "gate request", "request": str(req)[:400]})
@@ -59,6 +68,8 @@ def main():
                 conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 continue
             body = {"action": "sandbox_gate_edit", "token": token, "edits": edits}
+            if model_name:
+                body["model"] = model_name
             log(log_path, {"t": time.time(), "forward": "sandbox_gate_edit", "edits": edits})
             http_req = urllib.request.Request(base + "/live-weights/action", data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
             status = 0

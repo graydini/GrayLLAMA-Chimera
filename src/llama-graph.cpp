@@ -989,9 +989,14 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
+    // (e.g. DFlash's KV-injection pass) or when sparse QSA masks replace the full body mask
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_attn_mask.raw &&
+            (self_attn_mask.raw->buffer != nullptr ||
+             (self_kq_mask_tail && self_kq_mask_tail->buffer) ||
+             (self_tail_run_desc && self_tail_run_desc->buffer))) {
         mctx->set_input_kq_mask_tail(self_attn_mask.raw, self_kq_mask_tail,
                 self_tail_read_idxs, self_tail_body_read_idxs, self_tail_bias_read_idxs,
                 ubatch, cparams.causal_attn);
@@ -3771,9 +3776,10 @@ ggml_tensor * llm_graph_context::build_attn_bias_tail(
 
     // Repack [body, query, head, stream] into vectors of heads indexed by the
     // flattened (body, query, stream) row selected during mask preparation.
-    ggml_tensor * bias_rows = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 1, 2, 0, 3));
-    bias_rows = ggml_reshape_2d(ctx0, bias_rows, kq_b->ne[2],
-            kq_b->ne[0]*kq_b->ne[1]*kq_b->ne[3]);
+    ggml_tensor * bias_rows = (kq_b->ne[2] == 1 && ggml_is_contiguous(kq_b))
+        ? ggml_reshape_2d(ctx0, kq_b, 1, ggml_nelements(kq_b))
+        : ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 1, 2, 0, 3)),
+              kq_b->ne[2], kq_b->ne[0]*kq_b->ne[1]*kq_b->ne[3]);
     ggml_tensor * flat_idxs = ggml_reshape_1d(ctx0, bias_read_idxs, ggml_nelements(bias_read_idxs));
     ggml_tensor * tail = ggml_get_rows(ctx0, bias_rows, flat_idxs);
     tail = ggml_reshape_4d(ctx0, tail, kq_b->ne[2], kq_mask_tail->ne[0],
@@ -4489,7 +4495,9 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * kq_mask_override,
-        int64_t n_kv_max) const {
+        int64_t n_kv_max,
+        ggml_tensor * kq_mask_tail_override,
+        bool kq_mask_override_has_body_mask) const {
     const llm_arch arch = model.arch;
     GGML_ASSERT(v_mla == nullptr);
 
@@ -4601,7 +4609,7 @@ ggml_tensor * llm_graph_context::build_attn(
     // An explicit selection is in physical cache order, not the per-slice row-list order.
     ggml_tensor * kv_rows = kq_mask_override ? nullptr : inp->self_attn_mask.rows;
     ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
-    if (kq_mask_override && mctx_cur->get_tail_tokens() > 0) {
+    if (kq_mask_override && mctx_cur->get_tail_tokens() > 0 && !kq_mask_override_has_body_mask) {
         // Keep the planner's body/exact exclusion mask live even when QSA
         // supplies selection independently of the ordinary causal mask.
         kq_mask = ggml_add(ctx0, kq_mask_override, inp->get_kq_mask());
@@ -4693,10 +4701,12 @@ ggml_tensor * llm_graph_context::build_attn(
             }
         }
     }
-    ggml_tensor * kq_mask_tail = tail_route == LLAMA_KV_TAIL_ROUTE_NONE ? nullptr : inp->get_kq_mask_tail();
+    ggml_tensor * kq_mask_tail = tail_route == LLAMA_KV_TAIL_ROUTE_NONE ? nullptr :
+        (kq_mask_tail_override ? kq_mask_tail_override : inp->get_kq_mask_tail());
     ggml_tensor * kq_b_tail = build_attn_bias_tail(
             kq_b, inp->get_tail_bias_read_idxs(), kq_mask_tail);
-    if (kq_mask_override && kq_mask_tail) {
+    GGML_ASSERT(!kq_mask_override_has_body_mask || !kq_mask_tail || kq_mask_tail_override != nullptr);
+    if (kq_mask_override && kq_mask_tail && !kq_mask_tail_override) {
         ggml_tensor * selected = build_attn_bias_tail(
                 kq_mask_override,
                 inp->get_tail_bias_read_idxs(), kq_mask_tail);

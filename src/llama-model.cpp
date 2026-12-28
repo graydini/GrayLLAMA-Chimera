@@ -2987,6 +2987,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
+        // fork: partial residency owns one host buffer per non-resident layer. Keep the
+        // mmap-backed layer context in a single backend buffer instead of splitting it by file range.
+        const bool lw_host_layer = params.lw_resident_layers > 0 &&
+                ctx_key.layer >= params.lw_resident_layers &&
+                ctx_key.layer < (int) hparams.n_layer();
+
         // file buffers: the device reads its weights from the file, nothing is mapped
         typedef ggml_backend_buffer_t (*buffer_from_file_t)(ggml_backend_dev_t dev, int fd, size_t offs, size_t size);
         buffer_from_file_t buffer_from_file = nullptr;
@@ -3007,7 +3013,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
-        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        } else if (!lw_host_layer && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 

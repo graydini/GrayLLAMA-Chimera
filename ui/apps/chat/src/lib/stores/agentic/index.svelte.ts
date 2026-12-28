@@ -46,6 +46,7 @@ import {
 } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/index.ts';
 import { ImageGenerationService } from '#lib/services/image-generation.service.ts';
+import { LiveWeightsService } from '#lib/services/live-weights.service.ts';
 import { ReadMediaService } from '#lib/services/read-media.service.ts';
 import { SandboxService } from '#lib/services/sandbox.service.ts';
 import { SearchChatsService } from '#lib/services/search-chats.service.ts';
@@ -541,6 +542,18 @@ class AgenticStore {
 					signal,
 					conversationsStore.activeConversation?.cwd
 				);
+			}
+
+			if (
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_ACTION ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_EDIT ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_READ ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_RESTORE ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_STATE ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_TENSORS ||
+				toolName === BuiltInTool.BROWSER_LIVE_WEIGHTS_UNDO
+			) {
+				return LiveWeightsService.executeTool(toolName, args, signal);
 			}
 
 			return SandboxService.executeTool(toolName, args, signal);

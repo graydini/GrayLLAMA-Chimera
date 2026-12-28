@@ -18,6 +18,7 @@ import {
 	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
 	HOME_TILDE,
+	SETTINGS_KEYS,
 	TOOL_GROUP_LABELS,
 	TOOL_SERVER_LABELS
 } from '#lib/constants/index.ts';
@@ -37,6 +38,7 @@ import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { OpenAIToolDefinition, ToolEntry, ToolGroup } from '#lib/types/index.ts';
 import { ApiError, buildSandboxToolDefinition } from '#lib/utils/index.ts';
+import { buildLiveWeightsToolDefinitions } from '#lib/utils/live-weights-tool.ts';
 import { browser } from '$app/env';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
@@ -127,6 +129,11 @@ class ToolsStore {
 			// disabled by default, see searchChatsDefaultDisabledMigration
 			buildSearchChatsToolDefinition()
 		];
+
+		if (settingsStore.config[SETTINGS_KEYS.LIVE_WEIGHT_TOOLS] === true) {
+			tools.push(...buildLiveWeightsToolDefinitions());
+		}
+
 		const readMedia = this.readMediaTool();
 
 		if (readMedia) tools.push(readMedia);

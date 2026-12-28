@@ -7,6 +7,7 @@
 // (see ChatMessageToolCallBlockGetDatetime and
 // ChatMessageToolCallBlockSearchResults for prior art).
 
+import Activity from '@lucide/svelte/icons/activity';
 import Braces from '@lucide/svelte/icons/braces';
 import CircleDashed from '@lucide/svelte/icons/circle-dashed';
 import Clock from '@lucide/svelte/icons/clock';
@@ -17,9 +18,14 @@ import FileSearch from '@lucide/svelte/icons/file-search';
 import FileText from '@lucide/svelte/icons/file-text';
 import ImagePlus from '@lucide/svelte/icons/image-plus';
 import Info from '@lucide/svelte/icons/info';
+import List from '@lucide/svelte/icons/list';
 import MessagesSquare from '@lucide/svelte/icons/messages-square';
+import Pencil from '@lucide/svelte/icons/pencil';
+import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
 import SearchCode from '@lucide/svelte/icons/search-code';
 import Terminal from '@lucide/svelte/icons/terminal';
+import Undo2 from '@lucide/svelte/icons/undo-2';
+import Wrench from '@lucide/svelte/icons/wrench';
 import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
 import type { ToolUiEntry } from '#lib/types/index.ts';
 
@@ -32,6 +38,41 @@ export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
 	[BuiltInTool.BROWSER_GET_DATETIME]: {
 		icon: Clock,
 		label: 'Current time',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_ACTION]: {
+		icon: Wrench,
+		label: 'Live weights action',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_EDIT]: {
+		icon: Pencil,
+		label: 'Edit live weights',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_READ]: {
+		icon: Eye,
+		label: 'Read live weights',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_RESTORE]: {
+		icon: RotateCcw,
+		label: 'Restore live weights',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_STATE]: {
+		icon: Activity,
+		label: 'Live weight state',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_TENSORS]: {
+		icon: List,
+		label: 'List live weight tensors',
+		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_UNDO]: {
+		icon: Undo2,
+		label: 'Undo live weight edit',
 		source: ToolSource.BROWSER
 	},
 	[BuiltInTool.BROWSER_READ_MEDIA]: { icon: Eye, label: 'Read media', source: ToolSource.BROWSER },

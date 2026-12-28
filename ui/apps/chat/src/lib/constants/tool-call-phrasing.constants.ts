@@ -35,6 +35,48 @@ export const TOOL_CALL_PHRASING: Readonly<Record<string, ToolCallPhrasing>> = {
 		present: 'Checking',
 		summary: ToolCallSummaryKind.OTHER
 	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_ACTION]: {
+		object: 'a live weights action',
+		past: 'Ran',
+		present: 'Running',
+		summary: ToolCallSummaryKind.OTHER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_EDIT]: {
+		object: 'live weights',
+		past: 'Edited',
+		present: 'Editing',
+		summary: ToolCallSummaryKind.OTHER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_READ]: {
+		object: 'live weights',
+		past: 'Read',
+		present: 'Reading',
+		summary: ToolCallSummaryKind.VIEW
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_RESTORE]: {
+		object: 'live weights',
+		past: 'Restored',
+		present: 'Restoring',
+		summary: ToolCallSummaryKind.OTHER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_STATE]: {
+		object: 'the live weight state',
+		past: 'Read',
+		present: 'Reading',
+		summary: ToolCallSummaryKind.OTHER
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_TENSORS]: {
+		object: 'live weight tensors',
+		past: 'Listed',
+		present: 'Listing',
+		summary: ToolCallSummaryKind.SEARCH
+	},
+	[BuiltInTool.BROWSER_LIVE_WEIGHTS_UNDO]: {
+		object: 'the last live weight edit',
+		past: 'Undid',
+		present: 'Undoing',
+		summary: ToolCallSummaryKind.OTHER
+	},
 	[BuiltInTool.BROWSER_READ_MEDIA]: {
 		object: 'media',
 		past: 'Viewed',

@@ -609,6 +609,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
+				defaultValue: false,
+				help: 'Let chats use live-weight tools to inspect and edit the loaded model in GPU memory: state, tensors, read, edit, restore, undo, and advanced actions. Off by default. The GGUF file on disk is unchanged unless a tool saves a new file.',
+				key: SETTINGS_KEYS.LIVE_WEIGHT_TOOLS,
+				label: 'Live weight tools in chat',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
 				defaultValue: DEFAULT_AGENTIC_CONFIG.maxTurns,
 				help: 'Maximum number of tool execution cycles before stopping (prevents infinite loops).',
 				isPositiveInteger: true,

@@ -44,6 +44,13 @@ export enum GlobSearchType {
 export enum BuiltInTool {
 	BROWSER_GENERATE_IMAGE = 'generate_image',
 	BROWSER_GET_DATETIME = 'get_datetime',
+	BROWSER_LIVE_WEIGHTS_ACTION = 'live_weights_action',
+	BROWSER_LIVE_WEIGHTS_EDIT = 'live_weights_edit',
+	BROWSER_LIVE_WEIGHTS_READ = 'live_weights_read',
+	BROWSER_LIVE_WEIGHTS_RESTORE = 'live_weights_restore',
+	BROWSER_LIVE_WEIGHTS_STATE = 'live_weights_state',
+	BROWSER_LIVE_WEIGHTS_TENSORS = 'live_weights_tensors',
+	BROWSER_LIVE_WEIGHTS_UNDO = 'live_weights_undo',
 	BROWSER_READ_MEDIA = 'read_media',
 	BROWSER_RUN_JAVASCRIPT = 'run_javascript',
 	BROWSER_SEARCH_CHATS = 'search_chats',

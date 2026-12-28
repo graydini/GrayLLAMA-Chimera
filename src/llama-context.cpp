@@ -4470,7 +4470,7 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     if (model.lw_partial_enabled()) {
-        model.lw_begin_pass();
+        model.lw_begin_pass(gf);
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);

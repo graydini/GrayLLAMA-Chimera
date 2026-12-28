@@ -1613,6 +1613,7 @@ struct llama_lw_residency {
     int n_layer = 0;          // physical layer weight sets managed here
     int n_layer_logical = 0;  // graph layer steps; looped models reuse physical layers
     std::vector<int> layer_map; // logical layer step -> physical layer
+    std::vector<int> visit_order; // logical layer slots in graph execution order
     size_t alignment = 256;
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_buffer_type_t gpu_buft = nullptr;
@@ -2019,13 +2020,16 @@ struct llama_lw_residency {
         return true;
     }
 
-    void begin_pass() {
+    void begin_pass(const std::vector<int> & order) {
+        visit_order = order;
         {
             std::lock_guard<std::mutex> lock(mutex);
             pass_id++;
         }
-        if (!layer_map.empty() && !layers[layer_map[0]].resident) {
-            pull_layer(layer_map[0]);
+        const int first_logical = visit_order.empty() ? 0 : visit_order[0];
+        if (!layer_map.empty() && first_logical >= 0 && first_logical < n_layer_logical &&
+                !layers[layer_map[first_logical]].resident) {
+            pull_layer(layer_map[first_logical]);
         }
     }
 
@@ -2035,8 +2039,19 @@ struct llama_lw_residency {
             return false;
         }
         const int il = layer_map[logical];
-        const int next_logical = logical + 1;
-        const bool next_nonresident = (next_logical < n_layer_logical) && !layers[layer_map[next_logical]].resident;
+        int next_logical = -1;
+        if (!visit_order.empty()) {
+            auto it = std::find(visit_order.begin(), visit_order.end(), logical);
+            if (it != visit_order.end()) {
+                auto next = std::next(it);
+                if (next != visit_order.end()) {
+                    next_logical = *next;
+                }
+            }
+        } else if (logical + 1 < n_layer_logical) {
+            next_logical = logical + 1;
+        }
+        const bool next_nonresident = next_logical >= 0 && !layers[layer_map[next_logical]].resident;
         if (ask) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -2321,9 +2336,20 @@ bool llama_model::lw_set_resident(const std::vector<bool> & want, std::string & 
     return pimpl->lw->set_resident(want, err);
 }
 
-void llama_model::lw_begin_pass() const {
+void llama_model::lw_begin_pass(ggml_cgraph * gf) const {
     if (pimpl->lw && pimpl->lw->enabled) {
-        pimpl->lw->begin_pass();
+        std::vector<int> order;
+        if (gf) {
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                ggml_tensor * t = ggml_graph_node(gf, i);
+                const int logical = llama_lw_residency::parse_l_last_layer(ggml_get_name(t));
+                if (logical >= 0 && logical < pimpl->lw->n_layer_logical) {
+                    order.push_back(logical);
+                }
+            }
+        }
+        pimpl->lw->begin_pass(order);
     }
 }
 

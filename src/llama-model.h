@@ -1184,7 +1184,7 @@ struct llama_model {
     bool lw_partial_enabled() const;
     void lw_get_state(llama_lw_state_info & out) const;
     bool lw_set_resident(const std::vector<bool> & want, std::string & err);
-    void lw_begin_pass() const;
+    void lw_begin_pass(ggml_cgraph * gf) const;
     bool lw_eval_callback(ggml_tensor * t, bool ask) const;
 
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode

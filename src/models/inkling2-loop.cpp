@@ -30,6 +30,7 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     hparams.n_layer_all = n_slot;
     for (int il = n_phys; il < (int) n_slot; ++il) {
         const int p = layer_phys(il);
+        layer_reuse.push_back((uint32_t) p);
         hparams.n_head_arr[il]        = hparams.n_head_arr[p];
         hparams.n_head_kv_arr[il]     = hparams.n_head_kv_arr[p];
         hparams.n_ff_arr[il]          = hparams.n_ff_arr[p];

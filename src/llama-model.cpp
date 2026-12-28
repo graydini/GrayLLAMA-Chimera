@@ -3882,6 +3882,9 @@ const float * llama_model::tensor_split() const {
 }
 
 int llama_model::n_layer_offload() const {
+    if (!layer_reuse.empty()) {
+        return (int) (hparams.n_layer_all - layer_reuse.size());
+    }
     int n = 0;
     for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
         n = std::max(n, layer_phys(il) + 1);

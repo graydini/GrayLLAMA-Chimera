@@ -1666,7 +1666,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // fork: partial layer residency. Non-resident repeating layers are stored in host RAM by the loader;
-        // the residency manager repoints their tensors to a Vulkan staging buffer before any graph is built.
+        // the residency manager repoints their tensors to a GPU staging buffer before any graph is built.
         // Compute stays on the GPU device selected above.
         if (lw_resident_layers > 0 && info.layer == LLM_TENSOR_LAYER_REPEATING &&
                 tn.bid >= lw_resident_layers && tn.bid < (int) hparams.n_layer()) {

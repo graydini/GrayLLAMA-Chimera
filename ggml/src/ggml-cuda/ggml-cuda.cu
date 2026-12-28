@@ -5436,8 +5436,36 @@ static bool ggml_backend_cuda_greedy_ids_async(ggml_backend_t backend, const ggm
     return true;
 }
 
+static bool ggml_backend_cuda_tensor_live_copy(const ggml_tensor * tensor, size_t offset, void * host, size_t size, int write) {
+    if (!tensor || !tensor->data || !tensor->buffer || !host) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_cuda(tensor->buffer)) {
+        return false;
+    }
+    if (offset > ggml_nbytes(tensor) || size > ggml_nbytes(tensor) - offset) {
+        return false;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) tensor->buffer->context;
+    ggml_cuda_set_device(ctx->device);
+    cudaError_t err;
+    if (write) {
+        err = cudaMemcpy((char *) tensor->data + offset, host, size, cudaMemcpyHostToDevice);
+    } else {
+        err = cudaMemcpy(host, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost);
+    }
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_tensor_live_copy") == 0) {
+        return (void *) ggml_backend_cuda_tensor_live_copy;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

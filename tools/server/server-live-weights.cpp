@@ -162,6 +162,19 @@ vk_mapped_ptr_fn get_vk_mapped_ptr_fn() {
     return fn;
 }
 
+using cuda_live_copy_fn = bool (*)(const ggml_tensor *, size_t, void *, size_t, int);
+
+cuda_live_copy_fn get_cuda_live_copy_fn() {
+    static cuda_live_copy_fn fn = []() -> cuda_live_copy_fn {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        if (!reg) {
+            return nullptr;
+        }
+        return (cuda_live_copy_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_tensor_live_copy");
+    }();
+    return fn;
+}
+
 std::string json_string(const json & body, const std::string & key, const std::string & def = "") {
     if (!body.contains(key) || body.at(key).is_null()) {
         return def;
@@ -303,14 +316,26 @@ static std::string sandbox_tool_path(const char * name) {
     return "";
 }
 
+static std::string sandbox_home_mount_target() {
+    std::error_code ec;
+    if (std::filesystem::is_symlink("/home", ec)) {
+        const auto target = std::filesystem::weakly_canonical("/home", ec);
+        if (!ec && !target.empty()) {
+            return target.generic_string();
+        }
+    }
+    return "/home";
+}
+
 static std::vector<std::string> sandbox_cage_argv(
         const std::string & scratch, const std::string & empty_home,
         const std::string & worker_path, const std::string & script_in_cage) {
     (void) worker_path;
+    const std::string home_target = sandbox_home_mount_target();
     return {
         "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session",
         "--ro-bind", "/", "/",
-        "--ro-bind", empty_home, "/home",
+        "--ro-bind", empty_home, home_target,
         "--proc", "/proc",
         "--dev", "/dev",
         "--bind", scratch, "/tmp",
@@ -693,7 +718,7 @@ struct server_live_weights::impl {
     }
 
     // Returns the host-accessible mapping pointer of the live GPU tensor and
-    // its byte offset within that Vulkan buffer. Null when not mapped.
+    // its byte offset within that GPU buffer. Null when not mapped.
     static uint8_t * live_tensor_base(ggml_tensor * t, size_t * offset) {
         if (!t || !t->buffer) {
             return nullptr;
@@ -718,6 +743,79 @@ struct server_live_weights::impl {
             *offset = off;
         }
         return (uint8_t *) base;
+    }
+
+    static bool is_cuda_tensor(ggml_tensor * t) {
+        if (!t || !t->buffer) {
+            return false;
+        }
+        return buffer_name(t).rfind("CUDA", 0) == 0;
+    }
+
+    static bool live_tensor_accessible(ggml_tensor * t) {
+        if (!is_gpu_tensor(t) || !is_editable_type(t->type)) {
+            return false;
+        }
+        if (is_cuda_tensor(t)) {
+            return get_cuda_live_copy_fn() != nullptr;
+        }
+        size_t off = 0;
+        return live_tensor_base(t, &off) != nullptr;
+    }
+
+    void live_write(ggml_tensor * t, size_t byte_offset, const uint8_t * data, size_t size) {
+        if (!is_gpu_tensor(t)) {
+            throw std::runtime_error(std::string("refusing to write a non-GPU tensor: ") + ggml_get_name(t));
+        }
+        const size_t nb = ggml_nbytes(t);
+        if (byte_offset > nb || size > nb - byte_offset) {
+            throw std::runtime_error("write past end of tensor");
+        }
+        if (is_cuda_tensor(t)) {
+            cuda_live_copy_fn fn = get_cuda_live_copy_fn();
+            if (!fn || !fn(t, byte_offset, (void *) data, size, 1)) {
+                throw std::runtime_error(std::string("CUDA live write failed: ") + ggml_get_name(t));
+            }
+            return;
+        }
+        size_t off = 0;
+        uint8_t * base = live_tensor_base(t, &off);
+        if (!base) {
+            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
+        }
+        const auto maps = read_maps();
+        if (!in_mapping(maps, base + off + byte_offset, size)) {
+            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + ggml_get_name(t));
+        }
+        memcpy(base + off + byte_offset, data, size);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    void live_read(ggml_tensor * t, size_t byte_offset, uint8_t * dst, size_t size) {
+        if (!is_gpu_tensor(t)) {
+            throw std::runtime_error(std::string("tensor is not on the GPU: ") + ggml_get_name(t));
+        }
+        const size_t nb = ggml_nbytes(t);
+        if (byte_offset > nb || size > nb - byte_offset) {
+            throw std::runtime_error("read past end of tensor");
+        }
+        if (is_cuda_tensor(t)) {
+            cuda_live_copy_fn fn = get_cuda_live_copy_fn();
+            if (!fn || !fn(t, byte_offset, (void *) dst, size, 0)) {
+                throw std::runtime_error(std::string("CUDA live read failed: ") + ggml_get_name(t));
+            }
+            return;
+        }
+        size_t off = 0;
+        uint8_t * base = live_tensor_base(t, &off);
+        if (!base) {
+            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
+        }
+        const auto maps = read_maps();
+        if (!in_mapping(maps, base + off + byte_offset, size)) {
+            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + ggml_get_name(t));
+        }
+        memcpy(dst, base + off + byte_offset, size);
     }
 
     static std::vector<map_range> read_maps() {
@@ -935,10 +1033,11 @@ struct server_live_weights::impl {
             }
             size_t off = 0;
             uint8_t * base = live_tensor_base(t, &off);
-            if (base) {
+            const bool cuda_live = is_cuda_tensor(t) && get_cuda_live_copy_fn() != nullptr;
+            if (base || cuda_live) {
                 n_mapped++;
                 mapped_bytes += nb;
-                if (in_mapping(maps, base + off, nb)) {
+                if (base && in_mapping(maps, base + off, nb)) {
                     n_dev_dri++;
                     dev_dri_bytes += nb;
                 }
@@ -995,8 +1094,9 @@ struct server_live_weights::impl {
             const size_t nb = ggml_nbytes(t);
             size_t off = 0;
             uint8_t * base = live_tensor_base(t, &off);
-            const bool mapped = base != nullptr;
-            const bool dev_dri = mapped && in_mapping(maps, base + off, nb);
+            const bool cuda_live = is_cuda_tensor(t) && get_cuda_live_copy_fn() != nullptr;
+            const bool mapped = base != nullptr || cuda_live;
+            const bool dev_dri = base != nullptr && in_mapping(maps, base + off, nb);
             const bool gpu = is_gpu_tensor(t);
             json dims = json::array();
             const int nd = ggml_n_dims(t);
@@ -1018,7 +1118,7 @@ struct server_live_weights::impl {
                 {"editable", gpu && mapped && is_editable_type(t->type)},
                 {"readable", true},
                 {"edited", edited.count(name) > 0},
-                {"address", mapped ? hex_ptr(base + off) : std::string()},
+                {"address", base ? hex_ptr(base + off) : (cuda_live ? hex_ptr(t->data) : std::string())},
             });
         }
         return json {
@@ -1040,17 +1140,20 @@ struct server_live_weights::impl {
         if (!is_gpu_tensor(t)) {
             throw std::runtime_error("tensor is not on the GPU: " + name);
         }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error("tensor live memory is not host-mapped: " + name);
-        }
-        if (off + nb > (size_t) -1) {
-            throw std::runtime_error("invalid tensor mapping");
-        }
         const size_t count = (size_t) n;
-        std::vector<float> vals = dequant_slice(t->type, base + off + sel.byte_start, sel.byte_count,
-                                                (size_t) col, count);
+        const size_t blck = ggml_blck_size(t->type);
+        const size_t tsz  = ggml_type_size(t->type);
+        const size_t first_block = (size_t) col / blck;
+        const size_t last_block  = ((size_t) col + count - 1) / blck;
+        const size_t byte_off    = first_block * tsz;
+        const size_t byte_len    = (last_block - first_block + 1) * tsz;
+        if (sel.byte_start + byte_off + byte_len > nb) {
+            throw std::runtime_error("read past end of tensor");
+        }
+        std::vector<uint8_t> raw(byte_len);
+        live_read(t, sel.byte_start + byte_off, raw.data(), byte_len);
+        std::vector<float> vals = dequant_slice(t->type, raw.data(), raw.size(),
+                                                (size_t) col - first_block * blck, count);
 
         json values = json::array();
         double mean = 0.0, norm2 = 0.0;
@@ -1065,7 +1168,10 @@ struct server_live_weights::impl {
         if (!vals.empty()) {
             mean /= (double) vals.size();
         }
-        const bool editable = is_gpu_tensor(t) && is_editable_type(t->type) && get_vk_mapped_ptr_fn() != nullptr;
+        const bool editable = live_tensor_accessible(t);
+        size_t live_off = 0;
+        uint8_t * live_base = live_tensor_base(t, &live_off);
+        const std::string live_addr = live_base ? hex_ptr(live_base + live_off + sel.byte_start) : hex_ptr((const uint8_t *) t->data + sel.byte_start);
         return json {
             {"tensor", name},
             {"type", ggml_type_name(t->type)},
@@ -1082,44 +1188,16 @@ struct server_live_weights::impl {
             }},
             {"edited", edited.count(name) > 0},
             {"editable", editable},
-            {"address", hex_ptr(base + off + sel.byte_start)},
+            {"address", live_addr},
         };
     }
 
     void write_bytes_live(ggml_tensor * t, size_t byte_offset, const uint8_t * data, size_t size) {
-        if (!is_gpu_tensor(t)) {
-            throw std::runtime_error(std::string("refusing to write a non-GPU tensor: ") + ggml_get_name(t));
-        }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
-        }
-        const size_t nb = ggml_nbytes(t);
-        if (byte_offset + size > nb) {
-            throw std::runtime_error("write past end of tensor");
-        }
-        const auto maps = read_maps();
-        if (!in_mapping(maps, base + off + byte_offset, size)) {
-            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + ggml_get_name(t));
-        }
-        memcpy(base + off + byte_offset, data, size);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        live_write(t, byte_offset, data, size);
     }
 
     void read_bytes_live(ggml_tensor * t, size_t byte_offset, uint8_t * dst, size_t size) {
-        if (!is_gpu_tensor(t)) {
-            throw std::runtime_error(std::string("tensor is not on the GPU: ") + ggml_get_name(t));
-        }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
-        }
-        if (byte_offset + size > ggml_nbytes(t)) {
-            throw std::runtime_error("read past end of tensor");
-        }
-        memcpy(dst, base + off + byte_offset, size);
+        live_read(t, byte_offset, dst, size);
     }
 
     static json step_to_json(const preset_step & s) {
@@ -1220,15 +1298,6 @@ struct server_live_weights::impl {
         if (sel.byte_start + sel.byte_count > nb) {
             throw std::runtime_error("selection is out of tensor bounds");
         }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + ggml_get_name(t));
-        }
-        const auto maps = read_maps();
-        if (!in_mapping(maps, base + off + sel.byte_start, sel.byte_count)) {
-            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + ggml_get_name(t));
-        }
         const size_t max_chunk_bytes = 32ull * 1024ull * 1024ull;
         size_t chunk_rows = std::max<size_t>(1, max_chunk_bytes / std::max<size_t>(1, row_bytes));
         if (chunk_rows > sel.n_rows) {
@@ -1242,8 +1311,10 @@ struct server_live_weights::impl {
             const size_t elems_this = rows_this * (size_t) ne0;
             const size_t bytes_this = rows_this * row_bytes;
             const size_t byte_off = sel.byte_start + rows_done * row_bytes;
+            std::vector<uint8_t> src_bytes(bytes_this);
+            live_read(t, byte_off, src_bytes.data(), bytes_this);
             std::vector<float> f32(elems_this);
-            to_float_chunk(t->type, base + off + byte_off, f32.data(), elems_this);
+            to_float_chunk(t->type, src_bytes.data(), f32.data(), elems_this);
             for (size_t i = 0; i < elems_this; i++) {
                 const double x = (double) f32[i];
                 double y = x;
@@ -1263,7 +1334,7 @@ struct server_live_weights::impl {
             if (qbytes != bytes_this) {
                 throw std::runtime_error("quantize size mismatch");
             }
-            memcpy(base + off + byte_off, quantized.data(), bytes_this);
+            live_write(t, byte_off, quantized.data(), bytes_this);
             rows_done += rows_this;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1325,17 +1396,6 @@ struct server_live_weights::impl {
             read_bytes_live(t, sel.byte_start, old_bytes.data(), sel.byte_count);
         }
 
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + name);
-        }
-        // Make sure the target is a GPU device mapping.
-        const auto maps = read_maps();
-        if (!in_mapping(maps, base + off + sel.byte_start, sel.byte_count)) {
-            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + name);
-        }
-
         const size_t blck = ggml_blck_size(t->type);
         const size_t tsz  = ggml_type_size(t->type);
         const size_t n_elems = sel.elem_count;
@@ -1361,7 +1421,9 @@ struct server_live_weights::impl {
                 src_bytes = read_file_range(loc->path, loc->offset + byte_off, bytes_this);
                 src_ptr = src_bytes.data();
             } else {
-                src_ptr = base + off + byte_off;
+                src_bytes.resize(bytes_this);
+                live_read(t, byte_off, src_bytes.data(), bytes_this);
+                src_ptr = src_bytes.data();
             }
 
             std::vector<float> f32(elems_this);
@@ -1397,7 +1459,7 @@ struct server_live_weights::impl {
             if (qbytes != bytes_this) {
                 throw std::runtime_error("quantize size mismatch");
             }
-            memcpy(base + off + byte_off, quantized.data(), bytes_this);
+            live_write(t, byte_off, quantized.data(), bytes_this);
             rows_done += rows_this;
         }
         (void) blck;
@@ -2366,21 +2428,12 @@ struct server_live_weights::impl {
         if (!is_gpu_tensor(t)) {
             throw std::runtime_error("tensor is not on the GPU: " + name);
         }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
-        if (!base) {
-            throw std::runtime_error("tensor live memory is not host-mapped: " + name);
-        }
-        const auto maps = read_maps();
-        if (!in_mapping(maps, base + off + byte_start, byte_count)) {
-            throw std::runtime_error("tensor memory is not in a GPU device mapping (/dev/dri): " + name);
-        }
         const size_t chunk = 16ull * 1024ull * 1024ull;
         size_t done = 0;
         while (done < byte_count) {
             const size_t n = std::min(chunk, byte_count - done);
             std::vector<uint8_t> data = read_file_range(loc.path, loc.offset + byte_start + done, n);
-            memcpy(base + off + byte_start + done, data.data(), n);
+            live_write(t, byte_start + done, data.data(), n);
             done += n;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2458,11 +2511,9 @@ struct server_live_weights::impl {
             if (!is_gpu_tensor(t)) {
                 throw std::runtime_error("tensor is not on the GPU: " + name);
             }
-            size_t off = 0;
-            uint8_t * base = live_tensor_base(t, &off);
             const size_t nb = ggml_nbytes(t);
-            if (!base || !in_mapping(maps, base + off, nb)) {
-                throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + name);
+            if (!live_tensor_accessible(t)) {
+                throw std::runtime_error(std::string("tensor live memory is not host-accessible: ") + name);
             }
             const int64_t ne0 = t->ne[0];
             const int64_t ne1 = t->ne[1];
@@ -2474,12 +2525,14 @@ struct server_live_weights::impl {
             if (row_bytes * (size_t) (ne1 * ne2) > nb) {
                 throw std::runtime_error("tensor row layout does not fit its byte size: " + name);
             }
+            std::vector<uint8_t> row_raw(row_bytes);
             std::vector<float> row((size_t) ne0);
             double max_z = 0.0;
             size_t tensor_outliers = 0;
             const size_t n_rows = (size_t) (ne1 * ne2);
             for (size_t flat = 0; flat < n_rows; flat++) {
-                to_float_chunk(t->type, base + off + flat * row_bytes, row.data(), (size_t) ne0);
+                live_read(t, flat * row_bytes, row_raw.data(), row_bytes);
+                to_float_chunk(t->type, row_raw.data(), row.data(), (size_t) ne0);
                 double mean = 0.0;
                 for (int64_t c = 0; c < ne0; c++) mean += (double) row[(size_t) c];
                 mean /= (double) ne0;
@@ -2585,15 +2638,9 @@ struct server_live_weights::impl {
         if (!is_gpu_tensor(t)) {
             throw std::runtime_error("tensor is not on the GPU: " + name);
         }
-        size_t off = 0;
-        uint8_t * base = live_tensor_base(t, &off);
         const size_t nb = ggml_nbytes(t);
-        if (!base) {
-            throw std::runtime_error(std::string("tensor live memory is not host-mapped: ") + name);
-        }
-        const auto maps = read_maps();
-        if (!in_mapping(maps, base + off, nb)) {
-            throw std::runtime_error(std::string("tensor memory is not in a GPU device mapping (/dev/dri): ") + name);
+        if (!live_tensor_accessible(t)) {
+            throw std::runtime_error(std::string("tensor live memory is not host-accessible: ") + name);
         }
         if (nb == 0 || nb > MAX_UNDO_BYTES || history_bytes + nb > MAX_UNDO_BYTES) {
             throw std::runtime_error("outlier edit is too large for the undo history; undo or restore other edits first");
@@ -2618,7 +2665,9 @@ struct server_live_weights::impl {
             const size_t elems_this = rows_this * (size_t) ne0;
             const size_t bytes_this = rows_this * row_bytes;
             f32.resize(elems_this);
-            to_float_chunk(t->type, base + off + rows_done * row_bytes, f32.data(), elems_this);
+            std::vector<uint8_t> raw(bytes_this);
+            live_read(t, rows_done * row_bytes, raw.data(), bytes_this);
+            to_float_chunk(t->type, raw.data(), f32.data(), elems_this);
             for (size_t r = 0; r < rows_this; r++) {
                 float * rowp = f32.data() + r * (size_t) ne0;
                 double mean = 0.0;
@@ -2653,7 +2702,7 @@ struct server_live_weights::impl {
             if (qbytes != bytes_this) {
                 throw std::runtime_error("quantize size mismatch while applying outlier edit");
             }
-            memcpy(base + off + rows_done * row_bytes, quantized.data(), bytes_this);
+            live_write(t, rows_done * row_bytes, quantized.data(), bytes_this);
             rows_done += rows_this;
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3209,6 +3258,7 @@ struct server_live_weights::impl {
     int debug_token_index = -1;
     int debug_n_tokens = 0;
     int debug_hc = 1;
+    bool debug_hidden_is3d = false;
     int debug_hidden_type = 0;
     int64_t debug_timeout_ms = 30000;
     int64_t debug_deadline_ms = 0;
@@ -3233,7 +3283,7 @@ struct server_live_weights::impl {
         debug_skip_done = false; debug_armed = false; debug_active = false; debug_initial_hit = false;
         debug_held = false; debug_finished = false; debug_auto_released = false; debug_top_tokens_current = false;
         debug_edit_count = 0; debug_edit_pending = false; debug_edit_refreshing = false; debug_held_branch = 0; debug_wait_branch = 0;
-        debug_token_index = -1; debug_n_tokens = 0; debug_hc = 1; debug_hidden_type = 0;
+        debug_token_index = -1; debug_n_tokens = 0; debug_hc = 1; debug_hidden_is3d = false; debug_hidden_type = 0;
         debug_timeout_ms = 30000; debug_deadline_ms = 0; debug_release_reason.clear(); debug_pending_action.clear();
         debug_hidden_t = nullptr; debug_hidden_raw.clear(); debug_hidden_vec.clear();
         debug_hidden_stats = json::object(); debug_top_tokens = json::array(); debug_top_tokens_note.clear();
@@ -3274,7 +3324,7 @@ struct server_live_weights::impl {
         const int64_t dim = debug_n_embd;
         const int64_t hc  = debug_hc;
         const int64_t tok = debug_token_index;
-        const bool is3d = debug_hc > 1 || debug_hidden_nb[2] > 0;
+        const bool is3d = debug_hidden_is3d;
         debug_hidden_vec.assign((size_t) dim, 0.0f);
         double sum_all = 0.0;
         float vmin = std::numeric_limits<float>::infinity();
@@ -3318,6 +3368,7 @@ struct server_live_weights::impl {
         debug_n_embd = (int) t->ne[0];
         debug_hidden_type = (int) t->type;
         const bool is3d = (t->ne[2] == 0) ? true : (t->ne[2] >= 1 && t->ne[1] > 1 && t->ne[1] <= 16);
+        debug_hidden_is3d = is3d;
         debug_hc = is3d ? (int) std::max<int64_t>(1, t->ne[1]) : 1;
         const int64_t nt = is3d ? t->ne[2] : t->ne[1];
         debug_n_tokens = (int) nt;
@@ -3451,12 +3502,13 @@ struct server_live_weights::impl {
         int il = -1;
         if (debug_parse_logits_name(name, il, branch)) {
             is_dbg = true;
-        } else if (std::strncmp(name, "l_last-", 7) == 0) {
-            const char * p = name + 7;
+        } else if (std::strncmp(name, "l_last-", 7) == 0 || std::strncmp(name, "l_out-", 6) == 0) {
+            const int off = std::strncmp(name, "l_last-", 7) == 0 ? 7 : 6;
+            const char * p = name + off;
             if (*p < 48 || *p > 57) return false;
             while (*p >= 48 && *p <= 57) ++p;
             if (*p != 0) return false;
-            il = std::atoi(name + 7);
+            il = std::atoi(name + off);
         } else {
             return false;
         }
@@ -3512,22 +3564,25 @@ struct server_live_weights::impl {
         }
         if (ask) {
             debug_hidden_t = t;
-            if (il + 1 == debug_stop_layer && t->ne[2] == 0 && !debug_edit_refreshing) return true;
+            if (il + 1 == debug_stop_layer && !debug_edit_refreshing) return true;
             return false;
         }
-        if (il + 1 == debug_stop_layer && t->ne[2] == 0 && !debug_edit_refreshing) {
+        if (il + 1 == debug_stop_layer && !debug_edit_refreshing) {
             try {
                 debug_capture_hidden_locked(t);
-                debug_capture_top_locked(nullptr);
             } catch (const std::exception & e) {
                 debug_release_reason = std::string("error:") + e.what();
                 debug_active = false; debug_armed = false; debug_finished = true;
                 debug_clear_top_locked("capture failed");
                 return true;
             }
-            debug_top_tokens_note = "last layer cropped to 0 output rows in this pass; there is no output-token hidden vector to hold or score";
-            debug_held_branch = 0;
-            return debug_hold_and_handle_locked(lock);
+            if (t->ne[2] == 0) {
+                debug_capture_top_locked(nullptr);
+                debug_top_tokens_note = "last layer cropped to 0 output rows in this pass; there is no output-token hidden vector to hold or score";
+                debug_held_branch = 0;
+                return debug_hold_and_handle_locked(lock);
+            }
+            return true;
         }
         return true;
     }
@@ -3609,7 +3664,7 @@ struct server_live_weights::impl {
         const int64_t hc = debug_hc;
         double sum = 0.0;
         for (int64_t st = 0; st < hc; ++st) {
-            const int64_t off = tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0];
+            const int64_t off = debug_hidden_is3d ? (tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0]) : (tok * debug_hidden_nb[1] + index * debug_hidden_nb[0]);
             const size_t idx = (size_t) (off / 4);
             if (idx >= debug_hidden_raw.size()) throw std::runtime_error("debug: hidden index out of bounds");
             sum += (double) debug_hidden_raw[idx];
@@ -3617,7 +3672,7 @@ struct server_live_weights::impl {
         const double cur = sum / (double) hc;
         const double delta = (double) value - cur;
         for (int64_t st = 0; st < hc; ++st) {
-            const int64_t off = tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0];
+            const int64_t off = debug_hidden_is3d ? (tok * debug_hidden_nb[2] + st * debug_hidden_nb[1] + index * debug_hidden_nb[0]) : (tok * debug_hidden_nb[1] + index * debug_hidden_nb[0]);
             const size_t idx = (size_t) (off / 4);
             debug_hidden_raw[idx] = (float) ((double) debug_hidden_raw[idx] + delta);
         }
@@ -3665,7 +3720,7 @@ struct server_live_weights::impl {
                 {"layer", li.layer},
                 {"resident", li.resident},
                 {"location", li.resident ? "VRAM" : "RAM"},
-                {"storage", li.resident ? "vulkan_vram_resident" : "host_ram_staged_to_vulkan"},
+                {"storage", li.resident ? "gpu_vram_resident" : "host_ram_staged_to_gpu"},
                 {"backend", st.device_name},
                 {"bytes", li.bytes},
                 {"vram_bytes", li.vram_bytes},
@@ -3695,7 +3750,7 @@ struct server_live_weights::impl {
             {"layers", layers},
             {"expert_usage_measured", false},
             {"expert_usage_note", "Expert-use counts are not measured: this build has no routing counter attached to MoE top-k expert selection, so this page shows only measured layer residency, transfers and runs."},
-            {"note", "Non-resident layer weights are kept in host RAM and copied into the Vulkan staging buffer when that layer runs. Compute is always Vulkan; no CPU inference."},
+            {"note", "Non-resident layer weights are kept in host RAM and copied into the GPU staging buffer when that layer runs. Compute is always on the GPU; no CPU inference."},
         };
     }
 

@@ -1574,10 +1574,12 @@ struct llama_lw_residency {
         uint64_t pull_time_us = 0;
         uint64_t last_pull_pass = 0;
         uint64_t last_run_pass = 0;
+        int last_run_logical = -1;
     };
 
     bool enabled = false;
-    int n_layer = 0;
+    int n_layer = 0;          // physical layer weight sets managed here
+    int n_layer_logical = 0;  // graph layer steps; looped models reuse physical layers
     size_t alignment = 256;
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_buffer_type_t gpu_buft = nullptr;
@@ -1597,10 +1599,18 @@ struct llama_lw_residency {
     }
 
     static int parse_l_last_layer(const char * name) {
-        if (!name || strncmp(name, "l_last-", 7) != 0) {
+        if (!name) {
             return -1;
         }
-        const char * p = name + 7;
+        int off = -1;
+        if (strncmp(name, "l_last-", 7) == 0) {
+            off = 7;
+        } else if (strncmp(name, "l_out-", 6) == 0) {
+            off = 6;
+        } else {
+            return -1;
+        }
+        const char * p = name + off;
         if (*p < '0' || *p > '9') {
             return -1;
         }
@@ -1610,7 +1620,7 @@ struct llama_lw_residency {
         if (*p != 0) {
             return -1;
         }
-        return atoi(name + 7);
+        return atoi(name + off);
     }
 
     bool ensure_staging(std::string & err) {
@@ -1623,13 +1633,13 @@ struct llama_lw_residency {
         try {
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(gpu_buft, staging_size * n_staging_slots);
             if (!buf) {
-                err = "could not allocate Vulkan staging buffer";
+                err = "could not allocate GPU staging buffer";
                 return false;
             }
             ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             staging_buf.reset(buf);
         } catch (const std::exception & e) {
-            err = std::string("could not allocate Vulkan staging buffer: ") + e.what();
+            err = std::string("could not allocate GPU staging buffer: ") + e.what();
             return false;
         }
         return true;
@@ -1655,9 +1665,8 @@ struct llama_lw_residency {
               std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs,
               const std::vector<std::pair<std::string, ggml_tensor *>> & tbn,
               ggml_backend_dev_t dev_, std::string & err) {
-        n_layer = n_layer_;
         dev = dev_;
-        if (n_layer <= 0 || !dev) {
+        if (n_layer_ <= 0 || !dev) {
             err = "partial residency needs layers and a GPU device";
             return false;
         }
@@ -1668,6 +1677,26 @@ struct llama_lw_residency {
             return false;
         }
         device_name = ggml_backend_dev_name(dev) ? ggml_backend_dev_name(dev) : "";
+        int n_layer_phys = 0;
+        for (const auto & kv : tbn) {
+            int il = -1;
+            if (kv.first.rfind("blk.", 0) == 0 &&
+                    sscanf(kv.first.c_str(), "blk.%d.", &il) == 1 &&
+                    il >= 0 && il < n_layer_) {
+                n_layer_phys = std::max(n_layer_phys, il + 1);
+            }
+        }
+        if (n_layer_phys <= 0) {
+            err = "partial residency: no physical layer weight tensors found";
+            return false;
+        }
+        if (n_layer_ % n_layer_phys != 0) {
+            err = "partial residency: logical layer count " + std::to_string(n_layer_) +
+                " is not a multiple of physical layers " + std::to_string(n_layer_phys);
+            return false;
+        }
+        n_layer = n_layer_phys;
+        n_layer_logical = n_layer_;
         layers.resize(n_layer);
         for (int il = 0; il < n_layer; ++il) {
             layers[il].il = il;
@@ -1948,17 +1977,20 @@ struct llama_lw_residency {
     }
 
     bool eval_callback(ggml_tensor * t, bool ask) {
-        const int il = parse_l_last_layer(ggml_get_name(t));
-        if (il < 0 || il >= n_layer) {
+        const int logical = parse_l_last_layer(ggml_get_name(t));
+        if (logical < 0 || logical >= n_layer_logical) {
             return false;
         }
-        const bool next_nonresident = (il + 1 < n_layer) && !layers[il + 1].resident;
+        const int il = logical % n_layer;
+        const int next_logical = logical + 1;
+        const bool next_nonresident = (next_logical < n_layer_logical) && !layers[next_logical % n_layer].resident;
         if (ask) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 layer_rec & L = layers[il];
-                if (L.last_run_pass != pass_id) {
+                if (L.last_run_pass != pass_id || L.last_run_logical != logical) {
                     L.last_run_pass = pass_id;
+                    L.last_run_logical = logical;
                     L.runs++;
                     if (L.resident) {
                         L.resident_runs++;
@@ -1970,7 +2002,8 @@ struct llama_lw_residency {
             return next_nonresident;
         }
         if (next_nonresident) {
-            if (!pull_layer(il + 1)) {
+            const int next_il = next_logical % n_layer;
+            if (!pull_layer(next_il)) {
                 return false;
             }
         }

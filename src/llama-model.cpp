@@ -1612,6 +1612,7 @@ struct llama_lw_residency {
     bool enabled = false;
     int n_layer = 0;          // physical layer weight sets managed here
     int n_layer_logical = 0;  // graph layer steps; looped models reuse physical layers
+    std::vector<int> layer_map; // logical layer step -> physical layer
     size_t alignment = 256;
     ggml_backend_dev_t dev = nullptr;
     ggml_backend_buffer_type_t gpu_buft = nullptr;
@@ -1696,7 +1697,7 @@ struct llama_lw_residency {
     bool init(int n_layer_, int initial_resident,
               std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs,
               const std::vector<std::pair<std::string, ggml_tensor *>> & tbn,
-              ggml_backend_dev_t dev_, std::string & err) {
+              ggml_backend_dev_t dev_, const std::vector<int> & layer_map_, std::string & err) {
         dev = dev_;
         if (n_layer_ <= 0 || !dev) {
             err = "partial residency needs layers and a GPU device";
@@ -1722,10 +1723,30 @@ struct llama_lw_residency {
             err = "partial residency: no physical layer weight tensors found";
             return false;
         }
-        if (n_layer_ % n_layer_phys != 0) {
-            err = "partial residency: logical layer count " + std::to_string(n_layer_) +
-                " is not a multiple of physical layers " + std::to_string(n_layer_phys);
-            return false;
+        if (layer_map_.empty()) {
+            if (n_layer_ % n_layer_phys != 0) {
+                err = "partial residency: logical layer count " + std::to_string(n_layer_) +
+                    " is not a multiple of physical layers " + std::to_string(n_layer_phys);
+                return false;
+            }
+            layer_map.resize(n_layer_);
+            for (int il = 0; il < n_layer_; ++il) {
+                layer_map[il] = il % n_layer_phys;
+            }
+        } else {
+            if ((int) layer_map_.size() != n_layer_) {
+                err = "partial residency: layer map size " + std::to_string(layer_map_.size()) +
+                    " does not match logical layer count " + std::to_string(n_layer_);
+                return false;
+            }
+            layer_map = layer_map_;
+            for (int il = 0; il < n_layer_; ++il) {
+                if (layer_map[il] < 0 || layer_map[il] >= n_layer_phys) {
+                    err = "partial residency: layer map entry " + std::to_string(il) +
+                        " is not a physical layer in [0, " + std::to_string(n_layer_phys) + ")";
+                    return false;
+                }
+            }
         }
         n_layer = n_layer_phys;
         n_layer_logical = n_layer_;
@@ -2003,8 +2024,8 @@ struct llama_lw_residency {
             std::lock_guard<std::mutex> lock(mutex);
             pass_id++;
         }
-        if (n_layer > 0 && !layers[0].resident) {
-            pull_layer(0);
+        if (!layer_map.empty() && !layers[layer_map[0]].resident) {
+            pull_layer(layer_map[0]);
         }
     }
 
@@ -2013,9 +2034,9 @@ struct llama_lw_residency {
         if (logical < 0 || logical >= n_layer_logical) {
             return false;
         }
-        const int il = logical % n_layer;
+        const int il = layer_map[logical];
         const int next_logical = logical + 1;
-        const bool next_nonresident = (next_logical < n_layer_logical) && !layers[next_logical % n_layer].resident;
+        const bool next_nonresident = (next_logical < n_layer_logical) && !layers[layer_map[next_logical]].resident;
         if (ask) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -2034,7 +2055,7 @@ struct llama_lw_residency {
             return next_nonresident;
         }
         if (next_nonresident) {
-            const int next_il = next_logical % n_layer;
+            const int next_il = layer_map[next_logical];
             if (!pull_layer(next_il)) {
                 return false;
             }
@@ -3230,9 +3251,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (params.lw_resident_layers > 0 && !ml.no_alloc) {
         std::string lw_err;
+        const int n_logical = (int) hparams.n_layer();
+        const int n_phys = llama_model_n_layer_offload(this);
+        std::vector<int> layer_map(n_logical, 0);
+        for (int il = 0; il < n_logical; ++il) {
+            int p = layer_phys(il);
+            if (il >= n_phys) {
+                if (!layer_reuse.empty() && (size_t) (il - n_phys) < layer_reuse.size()) {
+                    p = (int) layer_reuse[il - n_phys];
+                } else if (p < 0 || p >= n_phys) {
+                    p = il % n_phys;
+                }
+            }
+            layer_map[il] = p;
+        }
         pimpl->lw = std::make_unique<llama_lw_residency>();
         if (!pimpl->lw->init((int) hparams.n_layer(), params.lw_resident_layers, pimpl->ctxs_bufs,
-                tensors_by_name, pimpl->dev_layer.empty() ? nullptr : pimpl->dev_layer[0].dev, lw_err)) {
+                tensors_by_name, pimpl->dev_layer.empty() ? nullptr : pimpl->dev_layer[0].dev,
+                layer_map, lw_err)) {
             pimpl->lw.reset();
             throw std::runtime_error(lw_err);
         }

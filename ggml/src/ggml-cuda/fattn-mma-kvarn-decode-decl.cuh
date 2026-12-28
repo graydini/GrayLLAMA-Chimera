@@ -1,6 +1,11 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 #include "fattn-mma-kvarn.cuh"
 
 struct ggml_cuda_fattn_kvarn_decode_geometry {

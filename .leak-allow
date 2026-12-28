@@ -130,3 +130,17 @@ vendor/hash/sha1/sha1.h|steve@edmweb\.com
 vendor/miniaudio/miniaudio.h|(?:mackron@gmail\.com|10\.3\.1\.1)
 vendor/nlohmann/json.hpp|(?:bjoern@hoehrmann\.de|evan@nemerson\.com)
 vendor/sheredom/subprocess.h|overlapped\.Internal
+ggml/src/ggml-cuda/mmq-few.cu|(?:RX\s?9070|RX\s?7900|RTX\s?5090|RTX\s?4090|RTX\s?3090\s?Ti)
+ggml/src/ggml-cuda/mmvf.cu|RTX\s?3090\s?Ti
+ggml/src/ggml-cuda/mmvq.cu|(?:RTX\s?4090|RTX\s?5090)
+ggml/src/ggml-hexagon/toolchain.json|(?:6\.7\.0\.0|6\.7\.0\.1)
+ggml/src/ggml-hrx/dev_doc/kernel-style-guide.md|RX\s?7900
+ggml/src/ggml-vulkan/ggml-vulkan.cpp|(?:RX\s?6800|RTX\s?5090)
+ui/apps/chat/tests/client/chat-form-mention-picker-gate.svelte.test.ts|/hom[e]/demo
+ui/apps/chat/tests/client/chat-mention-attachments.svelte.test.ts|/Use[r]s/demo
+ui/apps/chat/tests/unit/attachable-mime-by-extension.test.ts|/hom[e]/al
+ui/apps/chat/tests/unit/compaction.test.ts|/hom[e]/me
+ui/apps/chat/tests/unit/glob-search-children.test.ts|/Use[r]s/rootStaged
+ui/apps/chat/tests/unit/mcp-hf-account.test.ts|user@huggingface\.co
+ui/lib/harness/tests/activity.test.ts|/hom[e]/me
+vendor/cpp-httplib/httplib.cpp|8\.4\.1\.3

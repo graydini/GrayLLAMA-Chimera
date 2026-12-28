@@ -2,16 +2,20 @@
 	import ChatFormBehaviorMenu from './ChatFormBehaviorMenu.svelte';
 	import ChatFormGenerateImageMenu from './ChatFormGenerateImageMenu.svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Box, Code, LoaderCircle, SkipForward, Square } from '@lucide/svelte';
+	import { Box, Code, LoaderCircle, SkipForward, Square, X } from '@lucide/svelte';
 	import {
 		ChatFormActionRecord,
 		ChatFormActionsAdd,
 		ChatFormActionSubmit,
+		ChatFormActionVoiceMenu,
 		ChatFormContextGauge,
 		ModelsSelector
 	} from '#lib/components/app/index.ts';
 	import {
+		CHAT_FORM_CONTROLS_FADE_MS,
+		CHAT_FORM_CONTROLS_GROW_MS,
 		ICON_CLASS_DEFAULT,
+		ICON_STRIP_TRANSITION_DURATION,
 		SET_WORKING_DIRECTORY_LABEL,
 		VOICE_MODE_MESSAGE
 	} from '#lib/constants/index.ts';
@@ -19,9 +23,18 @@
 	import { useChatFormModel } from '#lib/hooks/use-chat-form-model.svelte.ts';
 	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
 	import { ChatService, type GenerateImageOptions } from '#lib/services/index.ts';
-	import { conversationsStore, deviceStore, settingsStore, toolsStore } from '#lib/stores/index.ts';
+	import {
+		contextStatsStore,
+		conversationsStore,
+		deviceStore,
+		settingsStore,
+		toolsStore
+	} from '#lib/stores/index.ts';
 	import type { ChatUploadedFile } from '#lib/types/index.ts';
 	import { abbreviateWorkingDir } from '#lib/utils/index.ts';
+	import type { Snippet } from 'svelte';
+	import { cubicInOut } from 'svelte/easing';
+	import { fade, slide } from 'svelte/transition';
 
 	interface Props {
 		canGenerateImage?: boolean;
@@ -43,11 +56,15 @@
 		isVoiceRefining?: boolean;
 		/** Why the microphone can't record, shown on its button. */
 		micWarning?: string | null;
+		/** While a recording runs: its waveform, in the room left of the actions. */
+		recording?: Snippet;
 		/** Voice input: whether the microphone shows, what it does, and why it can't. */
 		voice?: {
 			action: string;
 			hint: string | null;
 			show: boolean;
+			/** A recording runs: the microphone shows it, and a press stops it. */
+			recording?: boolean;
 			unavailableReason: string | null;
 			/** The pointer or the focus came to the microphone button, a press may follow */
 			prepare?: () => void;
@@ -58,6 +75,8 @@
 		showModelSelector?: boolean;
 		/** Files attached in the composer, available as image-to-image / dense sources. */
 		uploadedFiles?: ChatUploadedFile[];
+		/** Draws the context gauge and model selector here; off when the form shows them below. */
+		showModelControls?: boolean;
 		/** The chat's working directory, which the + menu names. */
 		workingDirectory?: string | null;
 		onFileUpload?: () => void;
@@ -67,7 +86,13 @@
 		onGenerateSvg?: (count?: string) => void;
 		onMicClick?: () => void;
 		onStop?: () => void;
+		/** Leaves system message mode: the button sits at the very left of the row. */
+		onSystemModeExit?: () => void;
 		onSystemPromptClick?: () => void;
+		/** Called as the + menu opens. */
+		onAddMenuOpen?: () => void;
+		onToolsClick?: () => void;
+		onWorkingDirectoryChange?: (directory: string | null) => void;
 		onWorkingDirectoryClick?: () => void;
 	}
 
@@ -87,6 +112,7 @@
 		isSendWaiting = false,
 		isVoiceRefining = false,
 		micWarning = null,
+		onAddMenuOpen,
 		onFilesSelect,
 		onFileUpload,
 		onGenerateImage,
@@ -94,16 +120,19 @@
 		onGenerateSvg,
 		onMicClick,
 		onStop,
+		onSystemModeExit,
 		onSystemPromptClick,
+		onToolsClick,
+		onWorkingDirectoryChange,
 		onWorkingDirectoryClick,
+		recording,
 		showAddButton = true,
+		showModelControls = true,
 		showModelSelector = true,
 		uploadedFiles = [],
 		voice,
 		workingDirectory = null
 	}: Props = $props();
-
-	let currentConfig = $derived(settingsStore.config);
 
 	const formModel = useChatFormModel();
 
@@ -120,16 +149,17 @@
 		return '';
 	});
 
-	// the microphone sits beside the send or stop button: on an empty message when the setting
-	// asks for it (disabled, saying why, when no model can take a recording), and while a reply
-	// streams or the message has text or a recording, so more can be said without clearing it
+	// the microphone sits beside the send or stop button: on an empty message whenever the
+	// server has a model that hears, and while a reply streams or the message has text or a
+	// recording, disabled with its reason when no model can take a recording, so more can be
+	// said without clearing it
 	let showStop = $derived(isLoading && !canSend);
 	let showRecord = $derived.by(() => {
 		if (!voice?.show) return false;
 
-		if (showStop || canSend) return !voice.unavailableReason;
+		if (voice.recording) return true;
 
-		return currentConfig.autoMicOnEmpty;
+		return showStop || canSend ? !voice.unavailableReason : true;
 	});
 
 	let selectorModelRef: ModelsSelector | undefined = $state(undefined);
@@ -158,6 +188,9 @@
 		get hasVisionModality() {
 			return hasVisionModality;
 		},
+		get onAddMenuOpen() {
+			return onAddMenuOpen;
+		},
 		get onFilesSelect() {
 			return onFilesSelect;
 		},
@@ -166,6 +199,12 @@
 		},
 		get onSystemPromptClick() {
 			return onSystemPromptClick;
+		},
+		get onToolsClick() {
+			return onToolsClick;
+		},
+		get onWorkingDirectoryChange() {
+			return onWorkingDirectoryChange;
 		},
 		get onWorkingDirectoryClick() {
 			return onWorkingDirectoryClick;
@@ -177,6 +216,9 @@
 		},
 		get workingDirectoryLabel() {
 			return this.workingDirectory ?? SET_WORKING_DIRECTORY_LABEL;
+		},
+		get workingDirectoryPath() {
+			return workingDirectory;
 		}
 	});
 </script>
@@ -189,29 +231,72 @@
 		!showAddButton && 'justify-end'
 	]}
 >
+	{#if onSystemModeExit}
+		<!-- slides in beside the + button, which glides over as the room opens up -->
+		<div
+			transition:slide={{ axis: 'x', duration: ICON_STRIP_TRANSITION_DURATION }}
+			class={['flex items-center', inline && 'order-first']}
+		>
+			<Button
+				class="group size-8 rounded-full p-0 max-md:size-9"
+				onclick={onSystemModeExit}
+				title="Leave system message"
+				type="button"
+				variant="secondary"
+			>
+				<span class="sr-only">Leave system message</span>
+
+				<X class={ICON_CLASS_DEFAULT} />
+			</Button>
+		</div>
+	{/if}
+
 	{#if showAddButton}
 		<div class={['flex items-center gap-2', inline ? 'order-first' : 'mr-auto']}>
 			<ChatFormActionsAdd />
 		</div>
 	{/if}
 
+	{#if recording}
+		<div class="min-w-0 flex-1">
+			{@render recording()}
+		</div>
+	{/if}
+
+	<!-- the model and its gauge leave the form before the room under it opens for them, and come
+	     back once that room has closed. The gauge, the model and the voice chevron stand the same
+	     distance apart, as their visible edges show it -->
+	{#if showModelControls}
+		<div
+			in:fade={{
+				delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
+				duration: CHAT_FORM_CONTROLS_FADE_MS,
+				easing: cubicInOut
+			}}
+			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
+			class="flex items-center gap-0.5 md:gap-1.5"
+		>
+			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
+			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
+				<ChatFormContextGauge />
+			{/if}
+
+			{#if showModelSelector}
+				<!-- the model selector and its reasoning trigger -->
+				<div class="flex items-center gap-0">
+					<ModelsSelector
+						bind:this={selectorModelRef}
+						{disabled}
+						forceForegroundText
+						showReasoning
+						useGlobalSelection
+					/>
+				</div>
+			{/if}
+		</div>
+	{/if}
+
 	<div class="flex items-center gap-1.5">
-		<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-		{#if showContextGauge.current && !deviceStore.isMobile}
-			<ChatFormContextGauge />
-		{/if}
-
-		{#if showModelSelector}
-			<!-- the reasoning effort sits in the model picker, under the models -->
-			<ModelsSelector
-				bind:this={selectorModelRef}
-				{disabled}
-				forceForegroundText
-				showReasoning
-				useGlobalSelection
-			/>
-		{/if}
-
 		<ChatFormBehaviorMenu {disabled} />
 
 		{#if onGenerateImage}
@@ -285,12 +370,12 @@
 		</Button>
 	{/if}
 
-	{#snippet record(filled: boolean)}
+	{#snippet record()}
 		<ChatFormActionRecord
 			action={voice?.action}
 			{disabled}
-			{filled}
 			hint={voice?.hint}
+			isRecording={voice?.recording}
 			{micWarning}
 			{onMicClick}
 			onPrepare={voice?.prepare}
@@ -300,8 +385,8 @@
 		/>
 	{/snippet}
 
-	{#if showRecord && !showStop}
-		{@render record(false)}
+	{#if showRecord}
+		<ChatFormActionVoiceMenu children={record} {disabled} />
 	{/if}
 
 	{#if showStop}
@@ -325,10 +410,5 @@
 			showErrorState={showModelSelector && hasModelSelected && !isSelectedModelInCache}
 			tooltipLabel={submitTooltip}
 		/>
-	{/if}
-
-	<!-- while a reply streams, the microphone is the last button, filled like stop -->
-	{#if showRecord && showStop}
-		{@render record(true)}
 	{/if}
 </div>

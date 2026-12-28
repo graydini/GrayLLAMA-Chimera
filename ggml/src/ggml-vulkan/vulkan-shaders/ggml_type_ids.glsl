@@ -36,5 +36,6 @@
 #define GGML_TYPE_T3_4     72u
 #define GGML_TYPE_U9_2     73u
 #define GGML_TYPE_U27_1    66u
+#define GGML_TYPE_F8_E4M3 49u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

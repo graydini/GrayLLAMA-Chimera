@@ -1,3 +1,5 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 #include "mmf.cuh"
 #include "mmid.cuh"
@@ -74,7 +76,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         const int64_t n_experts     = ne02;
         const int64_t n_tokens      = ne12;
         const int64_t ne_get_rows   = n_tokens * n_expert_used;
-        const int64_t max_tiles     = (ne_get_rows + 16 - 1) / 16 + ne02;
+        const int64_t max_tiles     = ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, 16);
 
         ids_src_compact_dev.alloc(ctx.pool(), ne_get_rows);
         ids_dst_compact_dev.alloc(ctx.pool(), ne_get_rows);
@@ -87,7 +89,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
         ggml_cuda_launch_mm_ids_helper(ids_d, ids_src_compact_dev.get(), ids_dst_compact_dev.get(), tile_spec_dev.get(),
             static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used), static_cast<int>(ne11), 16,
-            si1, sis1, /*write_inverse =*/ false, ctx.stream());
+            si1, sis1, /*write_inverse =*/ false, dst_d, static_cast<int>(ne0), stride_channel_dst, stride_col_dst, GGML_TYPE_F32, ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
         ids_info.ids_src_compact = ids_src_compact_dev.get();
@@ -134,7 +136,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 }
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,
-        const size_t * src0_nb, const ggml_tensor * src1, const int src1_ncols, bool mul_mat_id) {
+        const size_t * src0_nb, const int src1_ncols, bool mul_mat_id) {
     if (ggml_is_quantized(type)) {
         return false;
     }
@@ -155,21 +157,9 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
         }
     }
 
-    // MMF uses float2 RHS loads and requires the base pointer plus every
-    // reachable row/channel/sample base to remain float2-aligned.
-    if (!ggml_cuda_is_aligned(src1, 2*sizeof(float))) {
-        return false;
-    }
-
     // For F16/BF16 src0, the selected column stride is divided by the number
     // of src0 values packed in T before the kernel assertion, so validate the
     // pre-division byte stride without truncating it.
-    const size_t vals_per_T = ts == sizeof(float) ? 1 : 2;
-    const size_t col_dim = mul_mat_id ? 2 : 1;
-    if (src1->nb[col_dim] % (2*vals_per_T*sizeof(float)) != 0) {
-        return false;
-    }
-
     if (src0_ne[1] % mmf_get_rows_per_block(cc) != 0) {
         return false;
     }
@@ -185,7 +175,7 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
             return false;
         }
     } else {
-        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && src1_ncols > 8) {
+        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && src1_ncols > 14) {
             return false;
         } else if (GGML_CUDA_CC_IS_CDNA2(cc) && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
             //TODO: truse CDNA2 as CDNA1, tune the perf when CDNA2 is available.

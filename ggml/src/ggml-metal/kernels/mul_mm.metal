@@ -20,6 +20,28 @@ constant bool  FC_mul_mm_ta = is_function_constant_defined(FC_mul_mm_ta_def) && 
 constant bool  FC_mul_mm_cs_def [[function_constant(FC_MUL_MM + 13)]];
 constant bool  FC_mul_mm_cs = is_function_constant_defined(FC_mul_mm_cs_def) && FC_mul_mm_cs_def;
 
+template<
+    typename S0, typename block_q, short nl,
+    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
+    typename T0, typename T1>
+struct mul_mm_dequant {
+    static inline void apply(device const block_q * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const half * lut) {
+        dequantize_func(x, il, reg);
+    }
+};
+
+template<short nl, void (*dequantize_func)(device const block_f8_e4m3 *, short, thread half4x4 &), typename T0, typename T1>
+struct mul_mm_dequant<half, block_f8_e4m3, nl, dequantize_func, T0, T1> {
+    static inline void apply(device const block_f8_e4m3 * x, short il, thread half4x4 & reg, threadgroup const half * lut) {
+        device const uint8_t * q = x->qs + 16*il;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                reg[i][j] = lut[q[4*i + j]];
+            }
+        }
+    }
+};
+
 // each block_q contains 16*nl weights
 #ifdef GGML_METAL_HAS_TENSOR
 template<

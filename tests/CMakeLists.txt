@@ -396,8 +396,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-kv-tail-input PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-nextn-flags.cpp)
     target_include_directories(test-nextn-flags PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
-    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -744,6 +744,10 @@ if (LLAMA_BUILD_SERVER)
     target_link_libraries(test-prompt-parts PRIVATE server-context)
 endif()
 # Upstream model-resolution coverage serves repositories through cpp-httplib.
+llama_build(test-backend-allreduce.cpp LINK ggml)
+
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -769,6 +773,7 @@ if (GGML_CUDA)
     llama_build_and_test(test-dflash-compact-greedy.cpp LINK ggml)
     set_tests_properties(test-dflash-compact-greedy PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+    # Need non-public ggml{,-backend}-impl.h
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
@@ -840,6 +845,8 @@ llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -875,8 +882,6 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
-
-    # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 

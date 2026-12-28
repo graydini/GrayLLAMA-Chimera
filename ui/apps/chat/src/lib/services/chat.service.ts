@@ -15,8 +15,9 @@ import {
 	CONTROL_ACTION,
 	GENERATE_IMAGE_COUNT_MAX,
 	HEADERS,
+	HTTP_STATUS,
+	IMAGE,
 	LEGACY_AGENTIC_REGEX,
-	SETTINGS_KEYS,
 	SSE_DATA_PREFIX,
 	SSE_DONE_MARKER,
 	SSE_LINE_SEPARATOR,
@@ -36,7 +37,6 @@ import {
 	StreamConnectionState
 } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
-import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type {
 	ApiChatCompletionToolCall,
 	ApiChatMessageContentPart,
@@ -48,9 +48,9 @@ import type {
 } from '#lib/types/api.js';
 import type {
 	DatabaseMessageExtraMcpPrompt,
-	DatabaseMessageExtraMcpResource
+	DatabaseMessageExtraMcpResource,
+	OpenAIToolDefinition
 } from '#lib/types/index.ts';
-import type { OpenAIToolDefinition } from '#lib/types/mcp.js';
 import { isAbortError } from '#lib/utils/abort.ts';
 import { ApiError, apiPost } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
@@ -60,6 +60,7 @@ import {
 	imageContentPart,
 	toolResultMediaParts
 } from '#lib/utils/media-content-parts.ts';
+import { serverUrl } from '#lib/utils/server-config.ts';
 import { streamIdentity } from '#lib/utils/stream-identity.ts';
 
 /** How stored messages are shaped for the model a request goes to. */
@@ -195,7 +196,9 @@ export class ChatService {
 	 */
 	static async areAllSlotsIdle(model?: string | null, signal?: AbortSignal): Promise<boolean> {
 		try {
-			const url = model ? `${API_SLOTS.LIST}?model=${encodeURIComponent(model)}` : API_SLOTS.LIST;
+			const url = model
+				? `${serverUrl(API_SLOTS.LIST)}?model=${encodeURIComponent(model)}`
+				: serverUrl(API_SLOTS.LIST);
 			const res = await fetch(url, { signal });
 
 			if (!res.ok) return true;
@@ -371,7 +374,7 @@ export class ChatService {
 			const mediaParts = await toolResultMediaParts(
 				message.extra ?? [],
 				{ audio: options.audioInput === true, vision: options.visionInput === true },
-				settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION)
+				IMAGE.MAX_MEGAPIXELS
 			);
 
 			return {
@@ -447,9 +450,7 @@ export class ChatService {
 		);
 
 		for (const image of imageFiles) {
-			contentParts.push(
-				await imageContentPart(image, settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION))
-			);
+			contentParts.push(await imageContentPart(image, IMAGE.MAX_MEGAPIXELS));
 		}
 
 		const audioFiles = message.extra.filter(
@@ -977,7 +978,7 @@ export class ChatService {
 					// an abort landing during the resume request is intentional, not a lost connection
 					if (abortSignal?.aborted) break;
 
-					if (response?.status === 200) {
+					if (response?.status === HTTP_STATUS.OK) {
 						resumeResp = response;
 
 						break;
@@ -1068,7 +1069,7 @@ export class ChatService {
 	 * conv::model identity when a model was bound at POST time.
 	 */
 	static async lookupStreamSessions(conversationIds: string[]): Promise<ApiStreamSession[]> {
-		const resp = await fetch(API_STREAM.LOOKUP, {
+		const resp = await fetch(serverUrl(API_STREAM.LOOKUP), {
 			body: JSON.stringify({ conversation_ids: conversationIds }),
 			headers: getJsonHeaders(),
 			method: 'POST'
@@ -1168,7 +1169,7 @@ export class ChatService {
 		}
 
 		try {
-			const response = await fetch(API_CHAT.COMPLETIONS, {
+			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
 				body: JSON.stringify(requestBody),
 				headers: getJsonHeaders(),
 				method: 'POST',
@@ -1554,7 +1555,7 @@ export class ChatService {
 				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
 			}
 
-			const response = await fetch(API_CHAT.COMPLETIONS, {
+			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
 				body: JSON.stringify(requestBody),
 				headers,
 				method: 'POST',
@@ -1666,7 +1667,7 @@ export class ChatService {
 		if (model) body.model = model;
 
 		try {
-			const res = await fetch(API_CHAT.CONTROL, {
+			const res = await fetch(serverUrl(API_CHAT.CONTROL), {
 				body: JSON.stringify(body),
 				headers: getJsonHeaders(),
 				method: 'POST'
@@ -1697,7 +1698,7 @@ export class ChatService {
 		const query = `${STREAM_QUERY_PARAMS.CONV_ID}=${encodeURIComponent(streamId)}`;
 		const offset = from === undefined ? '' : `&${STREAM_QUERY_PARAMS.FROM}=${from}`;
 
-		return `${API_STREAM.BASE}?${query}${offset}`;
+		return `${serverUrl(API_STREAM.BASE)}?${query}${offset}`;
 	}
 
 	/**

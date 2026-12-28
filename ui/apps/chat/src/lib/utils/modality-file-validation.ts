@@ -7,51 +7,22 @@ import { FileTypeCategory } from '#lib/enums/index.ts';
 import type { ModalityCapabilities } from '#lib/types/index.ts';
 import { getFileTypeCategory } from '#lib/utils/index.ts';
 
-/**
- * Check if a file type is supported by the given modalities
- * @param filename - The filename to check
- * @param mimeType - The MIME type of the file
- * @param capabilities - The modality capabilities to check against
- * @returns true if the file type is supported
- */
+/** Whether the model takes a file of this type: images, audio and video need its modality. */
 export function isFileTypeSupportedByModel(
-	filename: string,
 	mimeType: string | undefined,
 	capabilities: ModalityCapabilities
 ): boolean {
-	const category = mimeType ? getFileTypeCategory(mimeType) : null;
-
-	// If we can't determine the category from MIME type, fall back to general support check
-	if (!category) {
-		// For unknown types, only allow if they might be text files
-		// This is a conservative approach for edge cases
-		return true; // Let the existing isFileTypeSupported handle this
-	}
-
-	switch (category) {
-		case FileTypeCategory.TEXT:
-			// Text files are always supported
-			return true;
-
-		case FileTypeCategory.PDF:
-			// PDFs are always supported (will be processed as text for non-vision models)
-			return true;
-
+	switch (mimeType ? getFileTypeCategory(mimeType) : null) {
 		case FileTypeCategory.IMAGE:
 			// Images are always accepted: Jeveration image tasks use the image as the
 			// prompt/source and do not require a vision projector on the chat model.
 			return true;
 
 		case FileTypeCategory.AUDIO:
-			// Audio files require audio support
 			return capabilities.hasAudio;
-
 		case FileTypeCategory.VIDEO:
-			// Video files require video support
 			return capabilities.hasVideo;
-
 		default:
-			// Unknown categories - be conservative and allow
 			return true;
 	}
 }

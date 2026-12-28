@@ -379,6 +379,7 @@ struct cmd_params {
     std::vector<int>                 n_ubatch;
     std::vector<bench_cache_type>    type_k;
     std::vector<bench_cache_type>    type_v;
+    std::vector<ggml_type>           type_act;
     std::vector<uint32_t>            kv_tail_tokens;
     std::vector<ggml_type>           kv_tail_type;
     std::vector<int>                 n_threads;
@@ -428,6 +429,7 @@ static const cmd_params cmd_params_defaults = {
     /* n_ubatch             */ { 512 },
     /* type_k               */ { { GGML_TYPE_F16, 0 } },
     /* type_v               */ { { GGML_TYPE_F16, 0 } },
+    /* type_act             */ { GGML_TYPE_F32 },
     /* kv_tail_tokens       */ { 0 },
     /* kv_tail_type         */ { GGML_TYPE_F16 },
     /* n_threads            */ { common_cpu_get_num_math() },
@@ -508,6 +510,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, bench_cache_type_name), ",").c_str());
     printf("  --kv-tail-tokens <n>                              standard-cache exact tail length (default: 0)\n");
     printf("  --kv-tail-type <f16|bf16>                         exact tail storage type (default: f16)\n");
+    printf("  -at, --act-type <f32|bf16>                        (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_act, ggml_type_name), ",").c_str());
     printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
     printf("  -C, --cpu-mask <hex,hex>                          (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
     printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
@@ -766,6 +769,26 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.type_k.insert(params.type_k.end(), types.begin(), types.end());
+            } else if (arg == "-at" || arg == "--act-type") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+
+                for (const auto & t : p) {
+                    if (t == "f32") {
+                        params.type_act.push_back(GGML_TYPE_F32);
+                    } else if (t == "bf16") {
+                        params.type_act.push_back(GGML_TYPE_BF16);
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                }
+                if (invalid_param) {
+                    break;
+                }
             } else if (arg == "-ctv" || arg == "--cache-type-v") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1285,6 +1308,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.type_v.empty()) {
         params.type_v = cmd_params_defaults.type_v;
     }
+    if (params.type_act.empty()) {
+        params.type_act = cmd_params_defaults.type_act;
+    }
     if (params.kv_tail_tokens.empty()) {
         params.kv_tail_tokens = cmd_params_defaults.kv_tail_tokens;
     }
@@ -1367,6 +1393,7 @@ struct cmd_params_instance {
     int                n_ubatch;
     bench_cache_type   type_k;
     bench_cache_type   type_v;
+    ggml_type          type_act;
     uint32_t           kv_tail_tokens;
     ggml_type          kv_tail_type;
     int                n_threads;
@@ -1462,6 +1489,7 @@ struct cmd_params_instance {
         cparams.n_ubatch        = n_ubatch;
         cparams.type_k          = type_k.ggml;
         cparams.type_v          = type_v.ggml;
+        cparams.type_act        = type_act;
         cparams.kvarn           = kvarn_params_from_cache_pair(type_k, type_v);
         cparams.kv_tail_tokens  = kv_tail_tokens;
         cparams.kv_tail_type    = kv_tail_type;
@@ -1500,6 +1528,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & nub : params.n_ubatch)
     for (const auto & tk_arg : params.type_k)
     for (const auto & tv_arg : params.type_v)
+    for (const auto & ta : params.type_act)
     for (const auto & tail_n : params.kv_tail_tokens)
     for (const auto & tail_type : params.kv_tail_type)
     for (const auto & nkvo : params.no_kv_offload)
@@ -1526,6 +1555,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .kv_tail_tokens        = */ tail_n,
                 /* .kv_tail_type          = */ tail_type,
                 /* .n_threads             = */ nt,
@@ -1566,6 +1596,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .kv_tail_tokens        = */ tail_n,
                 /* .kv_tail_type          = */ tail_type,
                 /* .n_threads             = */ nt,
@@ -1606,6 +1637,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
                 /* .type_v                = */ tv,
+                /* .type_act              = */ ta,
                 /* .kv_tail_tokens        = */ tail_n,
                 /* .kv_tail_type          = */ tail_type,
                 /* .n_threads             = */ nt,
@@ -1655,6 +1687,7 @@ struct test {
     int                      poll;
     bench_cache_type         type_k;
     bench_cache_type         type_v;
+    ggml_type                type_act;
     uint32_t                 kv_tail_tokens;
     uint32_t                 kv_tail_tokens_effective;
     ggml_type                kv_tail_type;
@@ -1781,6 +1814,7 @@ struct test {
         poll           = inst.poll;
         type_k         = inst.type_k;
         type_v         = inst.type_v;
+        type_act       = inst.type_act;
         kv_tail_tokens = inst.kv_tail_tokens;
         const uint32_t tail_window = uint32_t(std::max(0, inst.n_prompt + inst.n_gen + inst.n_depth));
         if (inst.type_k.kvarn_bits != 0 || inst.type_v.kvarn_bits != 0) {
@@ -1861,7 +1895,7 @@ struct test {
             "build_commit",   "build_number",   "cpu_info",      "gpu_info",       "backends",
             "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
-            "type_k",         "type_v",         "kv_tail_tokens", "kv_tail_tokens_effective", "kv_tail_type",
+            "type_k",         "type_v",         "type_act",         "kv_tail_tokens", "kv_tail_tokens_effective", "kv_tail_type",
             "kvarn_route_split", "kvarn_route_vector", "kvarn_route_generic", "kvarn_route_prefill",
             "kvarn_route_families", "kvarn_route_portable", "kvarn_route_amd_generic",
             "kvarn_route_amd_split", "kvarn_route_amd_vector", "kvarn_route_materialize",
@@ -1991,6 +2025,7 @@ struct test {
                                             std::to_string(poll),
                                             bench_cache_type_name(type_k),
                                             bench_cache_type_name(type_v),
+                                            ggml_type_name(type_act),
                                             std::to_string(kv_tail_tokens),
                                             std::to_string(kv_tail_tokens_effective),
                                             ggml_type_name(kv_tail_type),
@@ -2156,7 +2191,7 @@ struct csv_printer : public printer {
 
 static std::string escape_json(const std::string & value) {
     std::string escaped;
-    for (auto c : value) {
+    for (unsigned char c : value) {
         if (c == '"') {
             escaped += "\\\"";
         } else if (c == '\\') {
@@ -2263,6 +2298,9 @@ struct markdown_printer : public printer {
         }
         if (field == "type_k" || field == "type_v") {
             return 6;
+        }
+        if (field == "type_act") {
+            return 8;
         }
         if (field == "split_mode") {
             return 6;
@@ -2384,6 +2422,9 @@ struct markdown_printer : public printer {
         }
         if (params.type_v.size() > 1 || params.type_v != cmd_params_defaults.type_v || cache_type_list_has_kvarn(params.type_k)) {
             fields.emplace_back("type_v");
+        }
+        if (params.type_act.size() > 1 || params.type_act != cmd_params_defaults.type_act) {
+            fields.emplace_back("type_act");
         }
         if (params.kv_tail_tokens.size() > 1 || params.kv_tail_tokens != cmd_params_defaults.kv_tail_tokens) {
             fields.emplace_back("kv_tail_tokens");

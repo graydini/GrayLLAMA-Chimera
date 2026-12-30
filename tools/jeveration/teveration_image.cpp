@@ -44,7 +44,14 @@ static float kv_f32(const gguf_context * g, const char * key) {
 void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!backend_cpu) fail("no CPU backend");
-    ggml_backend_cpu_set_n_threads(backend_cpu, n_threads);
+    {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_cpu);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto set_n_threads = reg ? (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads") : nullptr;
+        if (set_n_threads) {
+            set_n_threads(backend_cpu, n_threads);
+        }
+    }
     if (use_gpu) {
         backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!backend) backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);

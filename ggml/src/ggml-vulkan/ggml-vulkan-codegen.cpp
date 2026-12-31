@@ -1600,7 +1600,14 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     vk_pipeline anchor;
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
-        anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
+        bool b_f16 = false;
+        if (node->op == GGML_OP_MUL_MAT) {
+            const ggml_tensor * b = node->src[1];
+            b_f16 = ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == AMD_GCN &&
+                    b->ne[1] > 1 && b->type == GGML_TYPE_F32 &&
+                    ggml_vk_dim01_contiguous(b) && get_misalign_bytes(ctx, b) == 0;
+        }
+        anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y, b_f16);
     } else {
         bool partials_fit;
         if (ggml_vk_add_rms_partials(ctx, cgraph, node_idx, ep.n_nodes, &ep, partials_fit) && partials_fit) {

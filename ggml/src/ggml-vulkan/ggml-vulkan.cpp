@@ -9441,7 +9441,7 @@ static ggml_type ggml_vk_mat_vec_y_type(const ggml_tensor * b, bool indexed) {
     return widen ? GGML_TYPE_F32 : b->type;
 }
 
-vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y) {
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y, bool b_f16) {
     const bool indexed = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * a = dst->src[swap_inputs ? 1 : 0];
     const ggml_tensor * b = dst->src[swap_inputs ? 0 : 1];
@@ -9453,14 +9453,14 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
     vk_pipeline pipeline;
-    if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
+    if (!b_f16 && ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
         (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }
     quantize_y = pipeline != nullptr;
     if (!pipeline) {
-        pipeline = get_pipeline(ggml_vk_mat_vec_y_type(b, indexed));
+        pipeline = get_pipeline(b_f16 ? GGML_TYPE_F16 : ggml_vk_mat_vec_y_type(b, indexed));
     }
     if (ggml_nbytes(a) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
@@ -9509,7 +9509,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool gcn_f16_b = ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == AMD_GCN &&
                            ne11 > 1 && src1->type == GGML_TYPE_F32 && !y_non_contig;
     bool quantize_y;
-    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y);
+    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y, gcn_f16_b);
     GGML_ASSERT(!input_scaled || quantize_y);
     const ggml_type y_kernel_type = gcn_f16_b ? GGML_TYPE_F16 : ggml_vk_mat_vec_y_type(src1, false);
     const bool y_needs_copy = !quantize_y && (y_non_contig || y_kernel_type != src1->type);

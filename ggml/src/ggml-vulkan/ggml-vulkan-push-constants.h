@@ -390,6 +390,39 @@ struct vk_op_top_k_rows_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_lastkv_attn_push_constants {
+    uint32_t D;
+    uint32_t Hq;
+    uint32_t Sq;
+    uint32_t Hkv;
+    uint32_t nkv;
+
+    uint32_t ko_nb1; uint32_t ko_nb2;
+    uint32_t vo_nb1; uint32_t vo_nb2;
+    uint32_t kd_nb1; uint32_t kd_nb2;
+    uint32_t vd_nb1; uint32_t vd_nb2;
+
+    float    scale;
+    uint32_t adapter_mode;
+    uint32_t dyn_rank;
+    uint32_t gated_dyn;
+    uint32_t flags;
+
+    uint32_t q_offset;
+    uint32_t k_own_offset;
+    uint32_t v_own_offset;
+    uint32_t k_don_offset;
+    uint32_t v_don_offset;
+    uint32_t m_own_offset;
+    uint32_t m_don_offset;
+    uint32_t ad_offset;
+    uint32_t ak_offset;
+    uint32_t av_offset;
+    uint32_t d_offset;
+};
+
+static_assert(sizeof(vk_op_lastkv_attn_push_constants) <= 128, "vk_op_lastkv_attn_push_constants must be <= 128");
+
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
     uint32_t ne01;

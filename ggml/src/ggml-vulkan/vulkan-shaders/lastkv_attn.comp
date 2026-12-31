@@ -1,0 +1,535 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// The internal op ggml_internal_lastkv_attn. One workgroup per (query head, token).
+// QWEN4 selects the Qwen4 cross-head dual adapter path; KV_F16 selects F16 KV cache storage.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint D;
+    uint Hq;
+    uint Sq;
+    uint Hkv;
+    uint nkv;
+
+    uint ko_nb1; uint ko_nb2;
+    uint vo_nb1; uint vo_nb2;
+    uint kd_nb1; uint kd_nb2;
+    uint vd_nb1; uint vd_nb2;
+
+    float scale;
+    uint adapter_mode;
+    uint dyn_rank;
+    uint gated_dyn;
+    uint flags;
+
+    uint q_offset;
+    uint k_own_offset;
+    uint v_own_offset;
+    uint k_don_offset;
+    uint v_don_offset;
+    uint m_own_offset;
+    uint m_don_offset;
+    uint ad_offset;
+    uint ak_offset;
+    uint av_offset;
+    uint d_offset;
+} p;
+
+layout(binding = 0, std430) readonly buffer QBuf { float data_q[]; };
+#ifdef KV_F16
+layout(binding = 1, std430) readonly buffer KOwnBuf { uint16_t data_ko[]; };
+layout(binding = 2, std430) readonly buffer VOwnBuf { uint16_t data_vo[]; };
+layout(binding = 3, std430) readonly buffer KDonBuf { uint16_t data_kd[]; };
+layout(binding = 4, std430) readonly buffer VDonBuf { uint16_t data_vd[]; };
+#else
+layout(binding = 1, std430) readonly buffer KOwnBuf { float data_ko[]; };
+layout(binding = 2, std430) readonly buffer VOwnBuf { float data_vo[]; };
+layout(binding = 3, std430) readonly buffer KDonBuf { float data_kd[]; };
+layout(binding = 4, std430) readonly buffer VDonBuf { float data_vd[]; };
+#endif
+layout(binding = 5, std430) readonly buffer MOwnBuf { float data_mo[]; };
+layout(binding = 6, std430) readonly buffer MDonBuf { float data_md[]; };
+layout(binding = 7, std430) readonly buffer AdBuf { float data_ad[]; };
+layout(binding = 8, std430) readonly buffer AkBuf { float data_ak[]; };
+layout(binding = 9, std430) readonly buffer AvBuf { float data_av[]; };
+layout(binding = 10, std430) writeonly buffer DBuf { float data_d[]; };
+
+shared float qs[256];
+shared float qd0[256];
+shared float qd1[256];
+shared float conv[512];
+shared float qnu[256];
+shared float onu[512];
+shared float tmp[256];
+shared vec2 redv[32];
+
+#ifdef KV_F16
+float load_ko(uint i) { return unpackHalf2x16(uint(data_ko[i])).x; }
+float load_vo(uint i) { return unpackHalf2x16(uint(data_vo[i])).x; }
+float load_kd(uint i) { return unpackHalf2x16(uint(data_kd[i])).x; }
+float load_vd(uint i) { return unpackHalf2x16(uint(data_vd[i])).x; }
+#else
+float load_ko(uint i) { return data_ko[i]; }
+float load_vo(uint i) { return data_vo[i]; }
+float load_kd(uint i) { return data_kd[i]; }
+float load_vd(uint i) { return data_vd[i]; }
+#endif
+
+bool is_active(float m) {
+    return m > -1e30;
+}
+
+float lkv_tanh(float x) {
+    const float e = exp(-2.0 * abs(x));
+    const float t = (1.0 - e) / (1.0 + e);
+    return x >= 0.0 ? t : -t;
+}
+
+vec2 block_sum2(vec2 v) {
+    vec2 s = vec2(subgroupAdd(v.x), subgroupAdd(v.y));
+    const uint sg = gl_SubgroupID;
+    if (gl_SubgroupInvocationID == 0) {
+        redv[sg] = s;
+    }
+    barrier();
+    vec2 t = vec2(0.0);
+    const uint nsg = gl_NumSubgroups;
+    for (uint i = 0; i < nsg; ++i) {
+        t += redv[i];
+    }
+    barrier();
+    return t;
+}
+
+float block_sum1(float v) {
+    return block_sum2(vec2(v, 0.0)).x;
+}
+
+#ifdef QWEN4
+void main() {
+    const uint iw = gl_WorkGroupID.x;
+    const uint D = p.D;
+    const uint Hq = p.Hq;
+    const uint Sq = p.Sq;
+    const uint Hkv = p.Hkv;
+    const uint nkv = p.nkv;
+    const uint s = iw % Sq;
+    const uint h = iw / Sq;
+    const uint G = Hq / Hkv;
+    const uint hk = h / G;
+    const uint d = gl_LocalInvocationID.x;
+    const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+    const uint mk_a_off = 0;
+    const uint mk_b_off = 512;
+    const uint mk_nope_off = 1024;
+    const uint mv_off = 148480;
+    const uint dynq_w1_off = 410624;
+    const uint dynq_w3_off = 803840;
+    const uint dynq_w2_off = 1197056;
+    const uint dyno_w1_off = 1983488;
+    const uint dyno_wq_off = 3032064;
+    const uint dyno_w2_off = 3425280;
+
+    const uint R = 128u;
+
+    float qraw = 0.0;
+    if (d < D) {
+        qraw = data_q[p.q_offset + d + h*D + s*D*Hq];
+        qs[d] = qraw;
+    }
+
+    const uint mo_row = p.m_own_offset + s * nkv;
+    const uint md_row = p.m_don_offset + s * nkv;
+    float any = 0.0;
+    for (uint pp = d; pp < nkv; pp += 256u) {
+        if (is_active(data_md[md_row + pp])) {
+            any = 1.0;
+        }
+    }
+    const bool has_don = block_sum1(any) > 0.5;
+
+    if (has_don) {
+        if (d < 128u) {
+            const uint o = d / 64u;
+            const uint pair = (d / 32u) % 2u;
+            const uint r = d % 32u;
+            const float a = data_ad[p.ad_offset + mk_a_off + (o*Hkv + hk)*32u + r];
+            const float b = data_ad[p.ad_offset + mk_b_off + (o*Hkv + hk)*32u + r];
+            const float q0 = qs[r];
+            const float q1 = qs[32u + r];
+            const float val = pair == 0u ? q0*a + q1*b : -q0*b + q1*a;
+            if (o == 0u) {
+                qd0[32u*pair + r] = val;
+            } else {
+                qd1[32u*pair + r] = val;
+            }
+        }
+        for (uint t = d; t < 384u; t += 256u) {
+            const uint o = t / 192u;
+            const uint dout = t % 192u;
+            const uint wbase = p.ad_offset + mk_nope_off + (o*192u + dout)*(Hkv*192u) + hk*192u;
+            float acc = 0.0;
+            for (uint din = 0; din < 192u; ++din) {
+                acc += qs[64u + din] * data_ad[wbase + din];
+            }
+            if (o == 0u) {
+                qd0[64u + dout] = acc;
+            } else {
+                qd1[64u + dout] = acc;
+            }
+        }
+
+        const float ssq = (d >= 64u && d < D) ? qraw*qraw : 0.0;
+        const float rnq = inversesqrt(block_sum1(ssq) / 192.0 + 1e-6);
+        if (d < D) {
+            qnu[d] = (d >= 64u) ? qraw*rnq : 0.0;
+        }
+
+        const float ssp = (d >= 64u && d < D) ? qd0[d]*qd0[d] + qd1[d]*qd1[d] : 0.0;
+        const float qn_rms = sqrt(block_sum1(ssp) / 384.0 + 1e-6);
+        if (d < 128u) {
+            float h1 = 0.0;
+            float h3 = 0.0;
+            for (uint i = 0; i < 192u; ++i) {
+                const float x = qnu[64u + i];
+                const uint base = p.ad_offset + dynq_w1_off + (h*192u + i)*R + d;
+                h1 += x * data_ad[base];
+                h3 += x * data_ad[base + (dynq_w3_off - dynq_w1_off)];
+            }
+            tmp[d] = (h1 / (1.0 + exp(-h1))) * h3;
+        }
+        barrier();
+        for (uint t = d; t < 384u; t += 256u) {
+            float acc = 0.0;
+            for (uint r = 0; r < R; ++r) {
+                acc += tmp[r] * data_ad[p.ad_offset + dynq_w2_off + (h*R + r)*384u + t];
+            }
+            const float val = lkv_tanh(acc) * qn_rms;
+            const uint o = t / 192u;
+            const uint dout = t % 192u;
+            if (o == 0u) {
+                qd0[64u + dout] += val;
+            } else {
+                qd1[64u + dout] += val;
+            }
+        }
+        barrier();
+    }
+
+    float m = NEG_INF;
+    float l = 0.0;
+    float oo = 0.0;
+    float od0 = 0.0;
+    float od1 = 0.0;
+
+    const uint ko_base = hk * p.ko_nb1;
+    const uint vo_base = hk * p.vo_nb1;
+    const uint kd1_base = p.kd_nb1;
+    const uint vd1_base = p.vd_nb1;
+
+    for (uint pp = 0; pp < nkv; ++pp) {
+        const float mop = data_mo[mo_row + pp];
+        const float mdp = data_md[md_row + pp];
+        const bool own_ok = is_active(mop);
+        const bool don_ok = has_don && is_active(mdp);
+        if (!own_ok && !don_ok) {
+            continue;
+        }
+        float so = 0.0;
+        float sd = 0.0;
+        if (own_ok && d < D) {
+            so = qraw * load_ko(ko_base + pp*p.ko_nb2 + d);
+        }
+        if (don_ok && d < D) {
+            sd = qd0[d] * load_kd(pp*p.kd_nb2 + d)
+               + qd1[d] * load_kd(kd1_base + pp*p.kd_nb2 + d);
+        }
+        const vec2 sums = block_sum2(vec2(so, sd));
+        const float s_own = sums.x;
+        const float s_don = sums.y;
+
+        const float logit = (own_ok ? s_own : s_don) * p.scale;
+        const float m_new = max(m, logit);
+        const float corr = (m == NEG_INF) ? 0.0 : exp(m - m_new);
+        const float pwt = exp(logit - m_new);
+        l = l*corr + pwt;
+        m = m_new;
+        oo *= corr;
+        od0 *= corr;
+        od1 *= corr;
+        if (own_ok && d < D) {
+            oo += pwt * load_vo(vo_base + pp*p.vo_nb2 + d);
+        }
+        if (don_ok && d < D) {
+            od0 += pwt * load_vd(pp*p.vd_nb2 + d);
+            od1 += pwt * load_vd(vd1_base + pp*p.vd_nb2 + d);
+        }
+    }
+
+    const float inv_l = l > 0.0 ? 1.0 / l : 0.0;
+    const float out_own = oo * inv_l;
+    if (!has_don) {
+        if (d < D) {
+            data_d[p.d_offset + d + h*D + s*D*Hq] = out_own;
+        }
+        return;
+    }
+
+    if (d < D) {
+        conv[d] = od0 * inv_l;
+        conv[D + d] = od1 * inv_l;
+    }
+    barrier();
+
+    float olin = 0.0;
+    if (d < D) {
+        const uint mvbase = p.ad_offset + mv_off + hk*D;
+        for (uint a = 0; a < 2u*D; ++a) {
+            olin += conv[a] * data_ad[mvbase + a*(2u*D) + d];
+        }
+    }
+    const float ssc = (d < D) ? conv[d]*conv[d] + conv[D + d]*conv[D + d] : 0.0;
+    const float rnc = inversesqrt(block_sum1(ssc) / (2.0*float(D)) + 1e-6);
+    if (d < D) {
+        onu[d] = conv[d] * rnc;
+        onu[D + d] = conv[D + d] * rnc;
+    }
+
+    const float ssr = (d >= 64u && d < D) ? qraw*qraw : 0.0;
+    const float rnr = inversesqrt(block_sum1(ssr) / 192.0 + 1e-6);
+    if (d < D) {
+        qnu[d] = (d >= 64u) ? qraw*rnr : 0.0;
+    }
+    barrier();
+
+    if (d < 128u) {
+        float g1 = 0.0;
+        float gq = 0.0;
+        for (uint k = 0; k < 2u*D; ++k) {
+            g1 += onu[k] * data_ad[p.ad_offset + dyno_w1_off + (h*(2u*D) + k)*R + d];
+        }
+        for (uint i = 0; i < 192u; ++i) {
+            gq += qnu[64u + i] * data_ad[p.ad_offset + dyno_wq_off + (h*192u + i)*R + d];
+        }
+        tmp[d] = (g1 / (1.0 + exp(-g1))) * gq;
+    }
+    barrier();
+
+    float doacc = 0.0;
+    if (d < D) {
+        for (uint r = 0; r < R; ++r) {
+            doacc += tmp[r] * data_ad[p.ad_offset + dyno_w2_off + (h*R + r)*D + d];
+        }
+    }
+    const float ssol = block_sum1(olin*olin);
+    const float olrms = sqrt(ssol / float(D) + 1e-6);
+    if (d < D) {
+        data_d[p.d_offset + d + h*D + s*D*Hq] = out_own + olin + lkv_tanh(doacc) * olrms;
+    }
+}
+#else
+void main() {
+    const uint iw = gl_WorkGroupID.x;
+    const uint D = p.D;
+    const uint Hq = p.Hq;
+    const uint Sq = p.Sq;
+    const uint Hkv = p.Hkv;
+    const uint nkv = p.nkv;
+    const uint s = iw % Sq;
+    const uint h = iw / Sq;
+    const uint G = Hq / Hkv;
+    const uint hk = h / G;
+    const uint d = gl_LocalInvocationID.x;
+    const float NEG_INF = uintBitsToFloat(0xFF800000u);
+    const uint R = p.dyn_rank;
+    const uint dyn_off = 2u*Hkv*D*D;
+    const bool has_alpha = (p.flags & 1u) != 0u;
+    const bool has_ad = p.adapter_mode == 1u && (p.flags & 2u) != 0u;
+
+    float qraw = 0.0;
+    if (d < D) {
+        qraw = data_q[p.q_offset + d + h*D + s*D*Hq];
+        qs[d] = qraw;
+    }
+    barrier();
+
+    float qdon = qraw;
+    if (has_ad) {
+        if (d < D) {
+            const uint mkbase = p.ad_offset + hk*D*D;
+            float acc = 0.0;
+            for (uint i = 0; i < D; ++i) {
+                acc += qs[i] * data_ad[mkbase + d*D + i];
+            }
+            qdon = acc;
+        }
+    }
+    if (has_ad && R > 0u && p.gated_dyn != 0u) {
+        const float ssq = (d < D) ? qs[d]*qs[d] : 0.0;
+        const float rn = inversesqrt(block_sum1(ssq) / float(D) + 1e-6);
+        if (d < D) {
+            qd0[d] = qs[d] * rn;
+        }
+        barrier();
+        const uint block = Hq * D * R;
+        const uint w1base = p.ad_offset + dyn_off + h*D*R;
+        const uint w3base = w1base + block;
+        const uint w2base = p.ad_offset + dyn_off + 2u*block + h*R*D;
+        for (uint r = d; r < R; r += 256u) {
+            float a = 0.0;
+            float b = 0.0;
+            for (uint i = 0; i < D; ++i) {
+                const float x = qd0[i];
+                a += x * data_ad[w1base + i*R + r];
+                b += x * data_ad[w3base + i*R + r];
+            }
+            tmp[r] = (a / (1.0 + exp(-a))) * b;
+        }
+        barrier();
+        if (d < D) {
+            float acc = 0.0;
+            for (uint r = 0; r < R; ++r) {
+                acc += tmp[r] * data_ad[w2base + r*D + d];
+            }
+            qdon += acc;
+        }
+    }
+
+    const float ak = has_alpha ? data_ak[p.ak_offset + hk] : 0.0;
+    const float av = has_alpha ? data_av[p.av_offset + hk] : 0.0;
+
+    const uint mo_row = p.m_own_offset + s * nkv;
+    const uint md_row = p.m_don_offset + s * nkv;
+    float m = NEG_INF;
+    float l = 0.0;
+    float acc_own = 0.0;
+    float acc_don = 0.0;
+
+    for (uint pp = 0; pp < nkv; ++pp) {
+        const bool own_ok = is_active(data_mo[mo_row + pp]);
+        const bool don_ok = is_active(data_md[md_row + pp]);
+        if (!own_ok && !don_ok) {
+            continue;
+        }
+        float so = 0.0;
+        float sd = 0.0;
+        if (own_ok && d < D) {
+            so = qs[d] * load_ko(hk*p.ko_nb1 + pp*p.ko_nb2 + d);
+        }
+        if (don_ok && d < D) {
+            sd = qdon * load_kd(hk*p.kd_nb1 + pp*p.kd_nb2 + d);
+        }
+        const vec2 sums = block_sum2(vec2(so, sd));
+        float logit;
+        float wo = 0.0;
+        float wd = 0.0;
+        if (own_ok && don_ok) {
+            logit = ak*sums.x + (1.0 - ak)*sums.y;
+            wo = av;
+            wd = 1.0 - av;
+        } else if (own_ok) {
+            logit = sums.x;
+            wo = 1.0;
+        } else {
+            logit = sums.y;
+            wd = 1.0;
+        }
+        logit *= p.scale;
+        const float m_new = max(m, logit);
+        const float corr = (m == NEG_INF) ? 0.0 : exp(m - m_new);
+        const float pwt = exp(logit - m_new);
+        l = l*corr + pwt;
+        m = m_new;
+        if (d < D) {
+            acc_own *= corr;
+            acc_don *= corr;
+            if (wo != 0.0) {
+                acc_own += pwt * wo * load_vo(hk*p.vo_nb1 + pp*p.vo_nb2 + d);
+            }
+            if (wd != 0.0) {
+                acc_don += pwt * wd * load_vd(hk*p.vd_nb1 + pp*p.vd_nb2 + d);
+            }
+        }
+    }
+
+    const float inv_l = l > 0.0 ? 1.0 / l : 0.0;
+    const float out_own = acc_own * inv_l;
+    const float out_don = acc_don * inv_l;
+    if (!has_ad) {
+        if (d < D) {
+            data_d[p.d_offset + d + h*D + s*D*Hq] = out_own + out_don;
+        }
+        return;
+    }
+
+    if (d < D) {
+        qd1[d] = out_don;
+    }
+    barrier();
+
+    float oproj = 0.0;
+    if (d < D) {
+        const uint mvbase = p.ad_offset + Hkv*D*D + hk*D*D;
+        for (uint i = 0; i < D; ++i) {
+            oproj += qd1[i] * data_ad[mvbase + i*D + d];
+        }
+    }
+    if (R > 0u && p.gated_dyn == 0u) {
+        const uint block = Hq * D * R;
+        const uint dqbase = p.ad_offset + dyn_off + h*D*R;
+        const uint dobase = p.ad_offset + dyn_off + block + h*R*D;
+        for (uint r = d; r < R; r += 256u) {
+            float acc = 0.0;
+            for (uint i = 0; i < D; ++i) {
+                acc += qd1[i] * data_ad[dqbase + i*R + r];
+            }
+            tmp[r] = acc;
+        }
+        barrier();
+        if (d < D) {
+            for (uint r = 0; r < R; ++r) {
+                oproj += tmp[r] * data_ad[dobase + r*D + d];
+            }
+        }
+    } else if (R > 0u && p.gated_dyn != 0u) {
+        const float sso = (d < D) ? qd1[d]*qd1[d] : 0.0;
+        const float rno = inversesqrt(block_sum1(sso) / float(D) + 1e-6);
+        const float ssq = (d < D) ? qs[d]*qs[d] : 0.0;
+        const float rnq = inversesqrt(block_sum1(ssq) / float(D) + 1e-6);
+        if (d < D) {
+            onu[d] = qd1[d] * rno;
+            qd0[d] = qs[d] * rnq;
+        }
+        barrier();
+        const uint block = Hq * D * R;
+        const uint w1base = p.ad_offset + dyn_off + 3u*block + h*D*R;
+        const uint wqbase = p.ad_offset + dyn_off + 4u*block + h*D*R;
+        const uint w2base = p.ad_offset + dyn_off + 5u*block + h*R*D;
+        for (uint r = d; r < R; r += 256u) {
+            float a = 0.0;
+            float b = 0.0;
+            for (uint i = 0; i < D; ++i) {
+                a += onu[i] * data_ad[w1base + i*R + r];
+                b += qd0[i] * data_ad[wqbase + i*R + r];
+            }
+            tmp[r] = (a / (1.0 + exp(-a))) * b;
+        }
+        barrier();
+        if (d < D) {
+            for (uint r = 0; r < R; ++r) {
+                oproj += tmp[r] * data_ad[w2base + r*D + d];
+            }
+        }
+    }
+    if (d < D) {
+        data_d[p.d_offset + d + h*D + s*D*Hq] = out_own + oproj;
+    }
+}
+#endif

@@ -658,7 +658,7 @@ void process_shaders() {
 
     for (const std::string tname : {"q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1",
                                      "q6_0", "q6_1", "q3_0", "q3_1", "q2_0s", "q2_1"}) {
-        string_to_spv("out_prod_" + tname + "_f32", "out_prod_quant.comp", merge_maps(base_dict, {{
+        string_to_spv("out_prod_" + tname + "_f32", "out_prod_quant.comp", merge_maps(base_dict, {
                 {"DATA_A_" + to_uppercase(tname), "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     }
 
@@ -962,6 +962,10 @@ void process_shaders() {
     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
     string_to_spv("top_k_rows_f16", "top_k_rows.comp", {{"OUT_TYPE", "uint16_t"}, {"IS_LIST", "0"}});
     string_to_spv("top_k_rows_f32", "top_k_rows.comp", {{"OUT_TYPE", "uint"}, {"IS_LIST", "0"}});
+    string_to_spv("lastkv_qwen4_f16", "lastkv_attn.comp", {{"QWEN4", "1"}, {"KV_F16", "1"}});
+    string_to_spv("lastkv_qwen4_f32", "lastkv_attn.comp", {{"QWEN4", "1"}});
+    string_to_spv("lastkv_f16", "lastkv_attn.comp", {{"KV_F16", "1"}});
+    string_to_spv("lastkv_f32", "lastkv_attn.comp", {});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

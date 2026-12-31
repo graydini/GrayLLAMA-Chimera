@@ -83,11 +83,8 @@ work. The credit for those belongs to Anbeeld.
 
 ### LastKV
 
-- Qwen4-35B-A3B with one shared global KV cache: donor layer 27 stores the
-  global K/V, and the consumer QSA layers (3, 7, 11, 15, 19, 23, 31, 35, 39)
-  attend to their own recent chunk and sink tokens while reading the donor KV
-  for older tokens through trained cross-head dual adapters and gated dynamic
-  residuals.
+- LastKV lets Qwen4-35B-A3B handle much longer conversations without running out of memory for the model's conversation state (the KV cache). One layer stores the older context, and the other attention layers reuse that copy instead of each keeping a full copy of their own. Recent tokens and sink tokens stay local to each layer.
+- Use it when long prompts or long chats do not fit in VRAM or RAM, or when you want to use that memory for a larger context or other work.
 - Modes: `sliding_1c`, `blend`, and `sliding_1c_blend_1c`.
 - Flags: `--lastkv`, `--lastkv-mode MODE`, `--lastkv-chunk-size N`,
   `--lastkv-sink N`, `--lastkv-donor LAYER`, `--lastkv-alphas FILE`.

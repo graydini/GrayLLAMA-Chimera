@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-lastkv.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1004,6 +1005,10 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // (e.g. DFlash's KV-injection pass) or when sparse QSA masks replace the full body mask
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_lastkv_own_mask && self_lastkv_own_mask->buffer) {
+        mctx->get_kv()->set_input_lastkv_masks(self_lastkv_own_mask, self_lastkv_don_mask, ubatch,
+                cparams.lastkv.mode, cparams.lastkv.chunk_size, cparams.lastkv.sink_tokens);
     }
     if (self_attn_mask.raw &&
             (self_attn_mask.raw->buffer != nullptr ||
@@ -4625,6 +4630,16 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
                 inp->self_tail_idxs, inp->self_tail_read_idxs, inp->self_tail_body_read_idxs,
                 inp->self_tail_bias_read_idxs, inp->self_kq_mask_tail,
                 inp->self_tail_query_order, inp->self_tail_run_desc, true);
+
+        if (cparams.lastkv_enabled) {
+            const int64_t n_kv_lkv = mctx_cur->get_n_kv();
+            inp->self_lastkv_own_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_kv_lkv, ubatch.n_tokens, 1, 1);
+            ggml_set_input(inp->self_lastkv_own_mask);
+            ggml_set_name(inp->self_lastkv_own_mask, "lastkv_own_mask");
+            inp->self_lastkv_don_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_kv_lkv, ubatch.n_tokens, 1, 1);
+            ggml_set_input(inp->self_lastkv_don_mask);
+            ggml_set_name(inp->self_lastkv_don_mask, "lastkv_don_mask");
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -4826,6 +4841,62 @@ ggml_tensor * llm_graph_context::build_attn(
     // the other build_attn overloads do not cast Q, an arch that uses them needs the same cast before it can use BF16
     if (q_cur->type == GGML_TYPE_BF16) {
         q_cur = ggml_cast(ctx0, q_cur, GGML_TYPE_F32);
+    }
+
+    if (cparams.lastkv_enabled && inp->self_lastkv_own_mask && il != cparams.lastkv.donor_layer) {
+        GGML_ASSERT(cparams.lastkv_layers != nullptr);
+        const llama_lastkv_layer & lay = cparams.lastkv_layers[il];
+        const auto & k_idxs = inp->get_k_idxs();
+        const auto & v_idxs = inp->get_v_idxs();
+
+        ggml_build_forward_expand(gf, q_cur);
+        ggml_build_forward_expand(gf, v_cur);
+        ggml_build_forward_expand(gf, k_cur);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+
+        ggml_tensor * k_own = mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v_own = mctx_cur->get_v(ctx0, il);
+        ggml_tensor * k_don = mctx_cur->get_k(ctx0, cparams.lastkv.donor_layer);
+        ggml_tensor * v_don = mctx_cur->get_v(ctx0, cparams.lastkv.donor_layer);
+
+        ggml_tensor * ad_t = lay.adapter ? lay.adapter : q_cur;
+        ggml_tensor * ak_t = lay.alpha_k ? lay.alpha_k : k_own;
+        ggml_tensor * av_t = lay.alpha_v ? lay.alpha_v : k_own;
+
+        ggml_tensor * args[10] = {
+            q_cur, k_own, v_own, k_don, v_don,
+            inp->self_lastkv_own_mask, inp->self_lastkv_don_mask,
+            ad_t, ak_t, av_t,
+        };
+        ggml_tensor * cur = ggml_custom_4d(ctx0, GGML_TYPE_F32,
+                q_cur->ne[0], q_cur->ne[1], q_cur->ne[2], 1,
+                args, 10, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_lastkv_attn"));
+
+        const float scale_val = kq_scale;
+        const int32_t ip[7] = {
+            cparams.lastkv.mode,
+            cparams.lastkv.chunk_size,
+            cparams.lastkv.sink_tokens,
+            lay.adapter_mode,
+            lay.dyn_rank,
+            lay.gated_dyn,
+            (lay.alpha_k ? 1 : 0) | (lay.adapter ? 2 : 0),
+        };
+        memcpy(&cur->op_params[GGML_INTERNAL_OP_PARAMS + 0], &scale_val, sizeof(scale_val));
+        memcpy(&cur->op_params[GGML_INTERNAL_OP_PARAMS + 1], ip, sizeof(ip));
+
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+        cb(cur, "kqv_out", il);
+
+        if (wo) {
+            cur = build_lora_mm(wo, cur);
+        }
+        if (wo_b) {
+            cur = ggml_add(ctx0, cur, wo_b);
+        }
+        return cur;
     }
 
     // these nodes are added to the graph together so that they are not reordered

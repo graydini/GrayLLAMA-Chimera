@@ -407,6 +407,8 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_attn_mask_mapped(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch,
             bool causal_attn, const std::vector<int64_t> & read_cells) const;
+    void set_input_lastkv_masks(ggml_tensor * own, ggml_tensor * don, const llama_ubatch * ubatch,
+            int32_t mode, int32_t chunk_size, int32_t sink_tokens) const;
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
     //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one

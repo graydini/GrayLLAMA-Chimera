@@ -81,6 +81,21 @@ work. The credit for those belongs to Anbeeld.
 - A runtime loop window: a plain Qwen3.5/3.6 GGUF can run a loop without a conversion step,
   either from the checkpoint's own keys or from `--loop-start/--loop-end/--loop-count`.
 
+### LastKV
+
+- Qwen4-35B-A3B with one shared global KV cache: donor layer 27 stores the
+  global K/V, and the consumer QSA layers (3, 7, 11, 15, 19, 23, 31, 35, 39)
+  attend to their own recent chunk and sink tokens while reading the donor KV
+  for older tokens through trained cross-head dual adapters and gated dynamic
+  residuals.
+- Modes: `sliding_1c`, `blend`, and `sliding_1c_blend_1c`.
+- Flags: `--lastkv`, `--lastkv-mode MODE`, `--lastkv-chunk-size N`,
+  `--lastkv-sink N`, `--lastkv-donor LAYER`, `--lastkv-alphas FILE`.
+- Example:
+  `llama-cli -m Qwen4-35B-A3B.gguf --lastkv --lastkv-mode sliding_1c --lastkv-chunk-size 2048 --lastkv-sink 1024 --lastkv-donor 27 --lastkv-alphas lastkv_alphas.safetensors`.
+- LastKV is by Zefan Cai: https://github.com/Zefan-Cai/LastKV.
+  Weights: https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview.
+
 ### Server
 
 - Automatic disk prompt cache (`--slot-save-auto`, `--slot-save-incremental`): the server saves

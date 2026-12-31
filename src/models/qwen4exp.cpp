@@ -595,7 +595,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_idx && hparams.indexer_kpool > 0) {
+    if (mctx_idx && hparams.indexer_kpool > 0 && !cparams.lastkv_enabled) {
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
@@ -790,7 +790,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     llm_graph_input_kpool * inp_kpool = nullptr;
     // Legacy sidecars can retain trunk QSA metadata while their MTP block is
     // dense. Do not create inputs that no draft-layer graph node will consume.
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
+    if (!cparams.lastkv_enabled && mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);
@@ -1582,7 +1582,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
-    const bool qsa = inp_kpool && hparams.dsv4_compress_ratios[il] > 0;
+    const bool qsa = inp_kpool && hparams.dsv4_compress_ratios[il] > 0 && !(cparams.lastkv_enabled && inp != nullptr);
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * kq_mask_tail_sel = nullptr;

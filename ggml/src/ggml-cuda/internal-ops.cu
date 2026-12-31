@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "lastkv-cu.cuh"
 #include "convert.cuh"
 
 #include <cstring>
@@ -3530,6 +3531,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_inkling2_ctrl_down",   ggml_cuda_internal_ctrl_down_supported,   ggml_cuda_internal_ctrl_down },
     { "ggml_inkling2_ctrl_gate",   ggml_cuda_internal_ctrl_gate_supported,   ggml_cuda_internal_ctrl_gate },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_lastkv_attn",  ggml_cuda_internal_lastkv_attn_supported,  ggml_cuda_internal_lastkv_attn  },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

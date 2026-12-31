@@ -237,6 +237,22 @@ extern "C" {
         bool     fail_if_unsupported;
     };
 
+    enum llama_lastkv_mode {
+        // values match the Python reference PREV_CHUNK_MODE_TO_ID
+        LLAMA_LASTKV_MODE_BLEND               = 0,
+        LLAMA_LASTKV_MODE_SLIDING_1C          = 1,
+        LLAMA_LASTKV_MODE_SLIDING_1C_BLEND_1C = 2,
+    };
+
+    struct llama_lastkv_params {
+        bool                     enabled;
+        enum llama_lastkv_mode   mode;
+        int32_t                  chunk_size;
+        int32_t                  sink_tokens;
+        int32_t                  donor_layer; // -1 = last layer
+        const char *             alphas_path; // optional safetensors file with adapters and gates
+    };
+
     LLAMA_API const char *              llama_kvarn_type_name       (enum llama_kvarn_type type);
     LLAMA_API enum llama_kvarn_type     llama_kvarn_type_from_name  (const char * name);
     LLAMA_API struct llama_kvarn_params llama_kvarn_default_params  (void);
@@ -503,6 +519,7 @@ extern "C" {
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
         enum ggml_type type_act; // data type for activations: GGML_TYPE_F32, or GGML_TYPE_BF16 where the model and the devices support it (else F32) [EXPERIMENTAL]
         struct llama_kvarn_params kvarn; // experimental structured K/V cache
+        struct llama_lastkv_params lastkv; // LastKV donor/consumer attention
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]

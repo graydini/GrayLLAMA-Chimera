@@ -8,6 +8,8 @@
 
 #define LLAMA_MAX_SEQ 256
 
+struct llama_lastkv_layer;
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -83,6 +85,10 @@ struct llama_cparams {
     // Structured KVarN cache settings.  Kept in the internal context params so
     // memory creation does not need to depend on the public params object.
     llama_kvarn_params kvarn;
+
+    llama_lastkv_params lastkv;
+    bool lastkv_enabled = false;
+    const llama_lastkv_layer * lastkv_layers = nullptr;
 
     uint32_t  kv_tail_tokens = 0;
     uint32_t  kv_tail_tokens_swa = 0;

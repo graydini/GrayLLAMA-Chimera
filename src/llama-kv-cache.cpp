@@ -4232,6 +4232,80 @@ void llama_kv_cache::set_input_kq_mask_mapped(
     set_input_attn_mask_mapped(mask, ubatch, causal_attn, read_cells);
 }
 
+void llama_kv_cache::set_input_lastkv_masks(ggml_tensor * own, ggml_tensor * don,
+        const llama_ubatch * ubatch, int32_t mode, int32_t chunk_size, int32_t sink_tokens) const {
+    if (!own || !own->buffer) {
+        return;
+    }
+    GGML_ASSERT(don && don->buffer);
+    GGML_ASSERT(ggml_backend_buffer_is_host(own->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(don->buffer));
+    GGML_ASSERT(n_stream == 1);
+    const int64_t n_kv     = own->ne[0];
+    const int64_t n_tokens = own->ne[1];
+    GGML_ASSERT(don->ne[0] == n_kv && don->ne[1] == n_tokens);
+    GGML_ASSERT(n_tokens == (int64_t) ubatch->n_tokens);
+
+    const auto & cells = v_cells[0];
+    float * ow = (float *) own->data;
+    float * dn = (float *) don->data;
+    const int64_t ow_nb1 = own->nb[1]/sizeof(float);
+    const int64_t dn_nb1 = don->nb[1]/sizeof(float);
+    std::fill(ow, ow + n_tokens*ow_nb1, -INFINITY);
+    std::fill(dn, dn + n_tokens*dn_nb1, -INFINITY);
+
+    const int64_t C = chunk_size > 0 ? chunk_size : 1024;
+    for (int64_t s = 0; s < n_tokens; ++s) {
+        const llama_seq_id seq_id = ubatch->seq_id[s][0];
+        const llama_pos p1 = ubatch->pos[s];
+        float * orow = ow + s*ow_nb1;
+        float * drow = dn + s*dn_nb1;
+        for (int64_t c = 0; c < n_kv; ++c) {
+            if (cells.is_empty((uint32_t) c) || !cells.seq_has((uint32_t) c, seq_id)) {
+                continue;
+            }
+            const llama_pos p0 = cells.pos_get((uint32_t) c);
+            if (p0 > p1) {
+                continue;
+            }
+            const bool in_sink = sink_tokens > 0 && p0 < sink_tokens;
+            bool own_ok = false, don_ok = false;
+            if (mode == 0) {
+                const int64_t cur_c = ((int64_t) p1 / C) * C;
+                const int64_t prv_c = std::max<int64_t>(cur_c - C, std::min<int64_t>(sink_tokens, cur_c));
+                if (in_sink || p0 >= cur_c) {
+                    own_ok = true;
+                } else if (p0 >= prv_c) {
+                    own_ok = true;
+                    don_ok = true;
+                } else {
+                    don_ok = true;
+                }
+            } else if (mode == 1) {
+                const int64_t w1 = std::max<int64_t>((int64_t) p1 - C + 1, 0);
+                if (in_sink || p0 >= w1) {
+                    own_ok = true;
+                } else {
+                    don_ok = true;
+                }
+            } else {
+                const int64_t w1 = std::max<int64_t>((int64_t) p1 - C + 1, 0);
+                const int64_t w2 = std::max<int64_t>((int64_t) p1 - 2*C + 1, 0);
+                if (in_sink || p0 >= w1) {
+                    own_ok = true;
+                } else if (p0 >= w2) {
+                    own_ok = true;
+                    don_ok = true;
+                } else {
+                    don_ok = true;
+                }
+            }
+            if (own_ok) orow[c] = 0.0f;
+            if (don_ok) drow[c] = 0.0f;
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     set_input_attn_mask_mapped(attn_mask, ubatch, causal_attn, {});
 }

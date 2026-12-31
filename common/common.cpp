@@ -2513,6 +2513,19 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_v = params.cache_type_v;
     cparams.type_act = params.act_type;
     cparams.kvarn  = params.kvarn;
+    cparams.lastkv.enabled     = params.lastkv;
+    cparams.lastkv.mode        = LLAMA_LASTKV_MODE_SLIDING_1C;
+    if (params.lastkv_mode == "blend") {
+        cparams.lastkv.mode = LLAMA_LASTKV_MODE_BLEND;
+    } else if (params.lastkv_mode == "sliding_1c_blend_1c") {
+        cparams.lastkv.mode = LLAMA_LASTKV_MODE_SLIDING_1C_BLEND_1C;
+    } else if (params.lastkv_mode != "sliding_1c") {
+        throw std::invalid_argument("unknown --lastkv-mode: " + params.lastkv_mode);
+    }
+    cparams.lastkv.chunk_size  = params.lastkv_chunk_size;
+    cparams.lastkv.sink_tokens = params.lastkv_sink;
+    cparams.lastkv.donor_layer = params.lastkv_donor;
+    cparams.lastkv.alphas_path = params.lastkv_alphas.empty() ? nullptr : params.lastkv_alphas.c_str();
     cparams.kv_tail_tokens = params.kv_tail_tokens.find_first_of(",=") == std::string::npos &&
             params.kv_tail_tokens != "auto" ? std::stoul(params.kv_tail_tokens) : 0;
     cparams.kv_tail_type = params.kv_tail_type;

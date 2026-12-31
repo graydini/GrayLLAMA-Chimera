@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-lastkv.h"
 #include "llama-context-state-ext.h"
 
 #include "ggml.h"
@@ -486,6 +487,8 @@ llama_context::llama_context(
         throw std::invalid_argument("KVarN window chunk exceeds the supported range");
     }
     cparams.kvarn             = params.kvarn;
+    cparams.lastkv             = params.lastkv;
+    cparams.lastkv_enabled     = params.lastkv.enabled;
     cparams.kv_tail_tokens    = std::min(params.kv_tail_tokens, cparams.n_ctx);
     cparams.kv_tail_tokens_swa = std::min(params.kv_tail_tokens,
             std::min(cparams.n_ctx, hparams.n_swa > 0 ? hparams.n_swa : cparams.n_ctx));
@@ -787,6 +790,45 @@ llama_context::llama_context(
         cparams.auto_fa    = false;
     }
 
+    if (cparams.lastkv_enabled) {
+        const bool arch_ok = model.arch == LLM_ARCH_LLAMA || model.arch == LLM_ARCH_QWEN2 ||
+                model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_MISTRAL3 ||
+                model.arch == LLM_ARCH_QWEN4EXP;
+        if (!arch_ok) {
+            throw std::invalid_argument("lastkv: model architecture is not supported");
+        }
+        if (cparams.n_seq_max != 1) {
+            throw std::invalid_argument("lastkv: n_seq_max must be 1");
+        }
+        if (params.embeddings) {
+            throw std::invalid_argument("lastkv: embeddings mode is not supported");
+        }
+        if (!cparams.causal_attn) {
+            throw std::invalid_argument("lastkv: causal attention is required");
+        }
+        if (params.type_k != GGML_TYPE_F16 && params.type_k != GGML_TYPE_F32) {
+            throw std::invalid_argument("lastkv: cache type K must be F16 or F32");
+        }
+        if (params.type_v != GGML_TYPE_F16 && params.type_v != GGML_TYPE_F32) {
+            throw std::invalid_argument("lastkv: cache type V must be F16 or F32");
+        }
+        if (params.lastkv.chunk_size <= 0) {
+            throw std::invalid_argument("lastkv: chunk size must be positive");
+        }
+        cparams.flash_attn = true;
+        cparams.auto_fa = false;
+        lastkv = llama_lastkv_state_create(model, cparams.lastkv);
+        cparams.lastkv.mode = (llama_lastkv_mode) lastkv->mode;
+        cparams.lastkv.chunk_size = lastkv->chunk_size;
+        cparams.lastkv.sink_tokens = lastkv->sink_tokens;
+        cparams.lastkv.donor_layer = lastkv->donor_layer;
+        cparams.lastkv.alphas_path = nullptr;
+        cparams.lastkv_layers = lastkv->layers.data();
+        LLAMA_LOG_INFO("%s: lastkv enabled: mode=%d chunk=%d sink=%d donor=%d adapters=%s\n",
+                __func__, lastkv->mode, lastkv->chunk_size, lastkv->sink_tokens,
+                lastkv->donor_layer, lastkv->has_adapters ? "yes" : "no");
+    }
+
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
@@ -808,6 +850,9 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    if (cparams.lastkv_enabled && cparams.n_ubatch > (uint32_t) cparams.lastkv.chunk_size) {
+        cparams.n_ubatch = (uint32_t) cparams.lastkv.chunk_size;
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -866,7 +911,8 @@ llama_context::llama_context(
             // a unified cache attends to the cells of each sequence only
             // mistral-large5: the indexer scores every cell of the cache, so the attention keeps the whole cache too
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = ((cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1)) &&
+            cparams.auto_fkvr = !cparams.lastkv_enabled &&
+                                ((cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1)) &&
                                 model.arch != LLM_ARCH_MISTRAL_LARGE5 && model.arch != LLM_ARCH_NEMOCHONK);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
@@ -1289,8 +1335,10 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
-        cparams.fused_kv_rows = cparams.flash_attn;
-        resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        cparams.fused_kv_rows = cparams.flash_attn && !cparams.lastkv_enabled;
+        if (cparams.fused_kv_rows) {
+            resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        }
         if (cparams.fused_kv_rows && cparams.kv_unified) {
             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
@@ -6100,6 +6148,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.type_act                    =*/ GGML_TYPE_F32,
         /*.kvarn                       =*/ llama_kvarn_default_params(),
+        /*.lastkv                      =*/ { false, LLAMA_LASTKV_MODE_SLIDING_1C, 1024, 0, -1, nullptr },
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_offload_dir              =*/ nullptr,

@@ -732,6 +732,13 @@ struct common_params : common_params_disk_cache { // fork: disk-cache fields liv
         /*.window_chunk        =*/ 0,
         /*.fail_if_unsupported =*/ true,
     };
+    bool lastkv = false;
+    std::string lastkv_mode = "sliding_1c";
+    int32_t lastkv_chunk_size = 1024;
+    int32_t lastkv_sink = 0;
+    int32_t lastkv_donor = -1;
+    std::string lastkv_alphas = "";
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit

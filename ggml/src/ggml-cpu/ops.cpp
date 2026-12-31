@@ -14743,6 +14743,487 @@ static void ggml_compute_forward_internal_qsa_body_mask(
     }
 }
 
+// LastKV donor/consumer attention, see src/llama-lastkv.h and src/llama-graph.cpp
+static inline float lkv_load(const void * base, int64_t i, int64_t nb, ggml_type type) {
+    const char * p = (const char *) base + i*nb;
+    if (type == GGML_TYPE_F16) {
+        return GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) p);
+    }
+    return *(const float *) p;
+}
+
+static inline float lkv_rmsnorm(const float * x, int64_t D) {
+    float ss = 0.0f;
+    for (int64_t i = 0; i < D; ++i) {
+        ss += x[i]*x[i];
+    }
+    return 1.0f / sqrtf(ss / (float) D + 1e-6f);
+}
+
+static inline float lkv_kv_at(const ggml_tensor * t, int64_t d, int64_t h, int64_t p) {
+    const char * base = (const char *) t->data + d*t->nb[0] + h*t->nb[1] + p*t->nb[2];
+    if (t->type == GGML_TYPE_F16) {
+        return GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) base);
+    }
+    return *(const float *) base;
+}
+
+static inline float lkv_q_at(const ggml_tensor * t, int64_t d, int64_t h, int64_t s) {
+    return *(const float *) ((const char *) t->data + d*t->nb[0] + h*t->nb[1] + s*t->nb[2]);
+}
+
+static inline float lkv_mask_at(const ggml_tensor * t, int64_t p, int64_t s) {
+    return *(const float *) ((const char *) t->data + p*t->nb[0] + s*t->nb[1]);
+}
+
+static void ggml_compute_forward_internal_lastkv_attn_qwen4(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k_own   = dst->src[1];
+    const ggml_tensor * v_own   = dst->src[2];
+    const ggml_tensor * k_don   = dst->src[3];
+    const ggml_tensor * v_don   = dst->src[4];
+    const ggml_tensor * m_own   = dst->src[5];
+    const ggml_tensor * m_don   = dst->src[6];
+    const ggml_tensor * adapter = dst->src[7];
+
+    const float scale = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t D   = q->ne[0];
+    const int64_t Hq  = q->ne[1];
+    const int64_t Sq  = q->ne[2];
+    const int64_t Hkv = k_own->ne[1];
+    const int64_t nkv = k_own->ne[2];
+    GGML_ASSERT(D == 256 && Hkv == 2 && Hq == 16);
+    const int64_t G = Hq / Hkv;
+    const int64_t rope_d = 64;
+    const int64_t half_r = 32;
+    const int64_t nope_d = 192;
+    const int64_t R = 128;
+
+    const float * ad = (const float *) adapter->data;
+    const int64_t mk_a_off     = 0;
+    const int64_t mk_b_off     = 512;
+    const int64_t mk_nope_off  = 1024;
+    const int64_t mv_off       = 148480;
+    const int64_t dynq_w1_off  = 410624;
+    const int64_t dynq_w3_off  = 803840;
+    const int64_t dynq_w2_off  = 1197056;
+    const int64_t dyno_w1_off  = 1983488;
+    const int64_t dyno_wq_off  = 3032064;
+    const int64_t dyno_w2_off  = 3425280;
+
+    std::vector<float> q_raw(D), qd0(D), qd1(D), qnu(D), conv(2*D), onu(2*D), olin(D), tmp(R), qn_in(D);
+    const int64_t n_work = Hq*Sq;
+    for (int64_t iw = params->ith; iw < n_work; iw += params->nth) {
+        const int64_t s  = iw % Sq;
+        const int64_t h  = iw / Sq;
+        const int64_t hk = h / G;
+
+        for (int64_t d = 0; d < D; ++d) {
+            q_raw[d] = lkv_q_at(q, d, h, s);
+            qn_in[d] = q_raw[d];
+        }
+
+        bool has_don = false;
+        for (int64_t p = 0; p < nkv; ++p) {
+            const float v = lkv_mask_at(m_don, p, s);
+            if (std::isfinite(v) && v > -1e30f) {
+                has_don = true;
+                break;
+            }
+        }
+
+        if (has_don) {
+            for (int64_t o = 0; o < 2; ++o) {
+                for (int64_t r = 0; r < half_r; ++r) {
+                    const float a = ad[mk_a_off + (o*Hkv + hk)*half_r + r];
+                    const float b = ad[mk_b_off + (o*Hkv + hk)*half_r + r];
+                    const float q0 = q_raw[r];
+                    const float q1 = q_raw[half_r + r];
+                    float * qd = (o == 0) ? qd0.data() : qd1.data();
+                    qd[r] = q0*a + q1*b;
+                    qd[half_r + r] = -q0*b + q1*a;
+                }
+                for (int64_t dout = 0; dout < nope_d; ++dout) {
+                    const int64_t row = o*nope_d + dout;
+                    const float * w = ad + mk_nope_off + row*(Hkv*nope_d) + hk*nope_d;
+                    float acc = 0.0f;
+                    for (int64_t din = 0; din < nope_d; ++din) {
+                        acc += q_raw[rope_d + din]*w[din];
+                    }
+                    float * qd = (o == 0) ? qd0.data() : qd1.data();
+                    qd[rope_d + dout] = acc;
+                }
+            }
+
+            float ss = 0.0f;
+            for (int64_t i = 0; i < nope_d; ++i) {
+                ss += q_raw[rope_d + i]*q_raw[rope_d + i];
+            }
+            const float rn = 1.0f/sqrtf(ss/(float) nope_d + 1e-6f);
+            for (int64_t d = 0; d < D; ++d) {
+                qnu[d] = (d >= rope_d) ? q_raw[d]*rn : 0.0f;
+            }
+            float ssp = 0.0f;
+            for (int64_t d = 0; d < nope_d; ++d) {
+                const float a = qd0[rope_d + d];
+                const float b = qd1[rope_d + d];
+                ssp += a*a + b*b;
+            }
+            const float qn_rms = sqrtf(ssp/(float) (2*nope_d) + 1e-6f);
+            for (int64_t r = 0; r < R; ++r) {
+                float h1 = 0.0f, h3 = 0.0f;
+                for (int64_t i = 0; i < nope_d; ++i) {
+                    const float x = qnu[rope_d + i];
+                    h1 += x*ad[dynq_w1_off + ((h*nope_d + i)*R + r)];
+                    h3 += x*ad[dynq_w3_off + ((h*nope_d + i)*R + r)];
+                }
+                tmp[r] = (h1/(1.0f + expf(-h1)))*h3;
+            }
+            for (int64_t o = 0; o < 2; ++o) {
+                for (int64_t dout = 0; dout < nope_d; ++dout) {
+                    float acc = 0.0f;
+                    for (int64_t r = 0; r < R; ++r) {
+                        acc += tmp[r]*ad[dynq_w2_off + ((h*R + r)*(2*nope_d)) + o*nope_d + dout];
+                    }
+                    float * qd = (o == 0) ? qd0.data() : qd1.data();
+                    qd[rope_d + dout] += tanhf(acc)*qn_rms;
+                }
+            }
+        }
+
+        std::vector<float> oo(D, 0.0f), od0(D, 0.0f), od1(D, 0.0f);
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (int64_t p = 0; p < nkv; ++p) {
+            const float mo = lkv_mask_at(m_own, p, s);
+            const float md = lkv_mask_at(m_don, p, s);
+            const bool own_ok = std::isfinite(mo) && mo > -1e30f;
+            const bool don_ok = has_don && std::isfinite(md) && md > -1e30f;
+            if (!own_ok && !don_ok) {
+                continue;
+            }
+            float logit;
+            if (own_ok) {
+                float so = 0.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    so += q_raw[d]*lkv_kv_at(k_own, d, hk, p);
+                }
+                logit = so;
+            } else {
+                float sd = 0.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    sd += qd0[d]*lkv_kv_at(k_don, d, 0, p);
+                    sd += qd1[d]*lkv_kv_at(k_don, d, 1, p);
+                }
+                logit = sd;
+            }
+            logit *= scale;
+            const float m_new = fmaxf(m, logit);
+            const float corr = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            const float pwt = expf(logit - m_new);
+            l = l*corr + pwt;
+            m = m_new;
+            for (int64_t d = 0; d < D; ++d) {
+                oo[d] *= corr;
+                od0[d] *= corr;
+                od1[d] *= corr;
+                if (own_ok) {
+                    oo[d] += pwt*lkv_kv_at(v_own, d, hk, p);
+                }
+                if (don_ok) {
+                    od0[d] += pwt*lkv_kv_at(v_don, d, 0, p);
+                    od1[d] += pwt*lkv_kv_at(v_don, d, 1, p);
+                }
+            }
+        }
+        const float inv_l = (l > 0.0f) ? 1.0f/l : 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            q_raw[d] = oo[d]*inv_l;
+        }
+        if (!has_don) {
+            for (int64_t d = 0; d < D; ++d) {
+                *(float *) ((char *) dst->data + d*dst->nb[0] + h*dst->nb[1] + s*dst->nb[2]) = q_raw[d];
+            }
+            continue;
+        }
+
+        for (int64_t d = 0; d < D; ++d) {
+            conv[d] = od0[d]*inv_l;
+            conv[D + d] = od1[d]*inv_l;
+        }
+        for (int64_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (int64_t a = 0; a < 2*D; ++a) {
+                acc += conv[a]*ad[mv_off + a*(2*D) + hk*D + d];
+            }
+            olin[d] = acc;
+        }
+        float ssc = 0.0f;
+        for (int64_t k = 0; k < 2*D; ++k) {
+            ssc += conv[k]*conv[k];
+        }
+        const float rnc = 1.0f/sqrtf(ssc/(float) (2*D) + 1e-6f);
+        for (int64_t k = 0; k < 2*D; ++k) {
+            onu[k] = conv[k]*rnc;
+        }
+        float ssr = 0.0f;
+        for (int64_t i = 0; i < nope_d; ++i) {
+            ssr += qn_in[rope_d + i]*qn_in[rope_d + i];
+        }
+        const float rnr = 1.0f/sqrtf(ssr/(float) nope_d + 1e-6f);
+        for (int64_t d = 0; d < D; ++d) {
+            qnu[d] = (d >= rope_d) ? qn_in[d]*rnr : 0.0f;
+        }
+        for (int64_t r = 0; r < R; ++r) {
+            float g1 = 0.0f, gq = 0.0f;
+            for (int64_t k = 0; k < 2*D; ++k) {
+                g1 += onu[k]*ad[dyno_w1_off + ((h*(2*D) + k)*R + r)];
+            }
+            for (int64_t i = 0; i < nope_d; ++i) {
+                gq += qnu[rope_d + i]*ad[dyno_wq_off + ((h*nope_d + i)*R + r)];
+            }
+            tmp[r] = (g1/(1.0f + expf(-g1)))*gq;
+        }
+        float ssol = 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            ssol += olin[d]*olin[d];
+        }
+        const float ol_rms = sqrtf(ssol/(float) D + 1e-6f);
+        for (int64_t d = 0; d < D; ++d) {
+            float acc = 0.0f;
+            for (int64_t r = 0; r < R; ++r) {
+                acc += tmp[r]*ad[dyno_w2_off + ((h*R + r)*D) + d];
+            }
+            const float out = q_raw[d] + olin[d] + tanhf(acc)*ol_rms;
+            *(float *) ((char *) dst->data + d*dst->nb[0] + h*dst->nb[1] + s*dst->nb[2]) = out;
+        }
+    }
+}
+
+static void ggml_compute_forward_internal_lastkv_attn(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 4) == 3) {
+        ggml_compute_forward_internal_lastkv_attn_qwen4(params, dst);
+        return;
+    }
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k_own   = dst->src[1];
+    const ggml_tensor * v_own   = dst->src[2];
+    const ggml_tensor * k_don   = dst->src[3];
+    const ggml_tensor * v_don   = dst->src[4];
+    const ggml_tensor * m_own   = dst->src[5];
+    const ggml_tensor * m_don   = dst->src[6];
+    const ggml_tensor * adapter = dst->src[7];
+    const ggml_tensor * alpha_k = dst->src[8];
+    const ggml_tensor * alpha_v = dst->src[9];
+
+    const float   scale        = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t adapter_mode = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 4);
+    const int32_t dyn_rank     = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 5);
+    const int32_t gated_dyn    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 6);
+    const int32_t flags        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 7);
+
+    const int64_t D   = q->ne[0];
+    const int64_t Hq  = q->ne[1];
+    const int64_t Sq  = q->ne[2];
+    const int64_t Hkv = k_own->ne[1];
+    const int64_t nkv = k_own->ne[2];
+    const int64_t G   = Hq / Hkv;
+
+    GGML_ASSERT(k_own->type == GGML_TYPE_F16 || k_own->type == GGML_TYPE_F32);
+    GGML_ASSERT(v_own->type == k_own->type && k_don->type == k_own->type && v_don->type == k_own->type);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(k_don->ne[0] == D && k_don->ne[1] == Hkv && k_don->ne[2] == nkv);
+    GGML_ASSERT(m_own->type == GGML_TYPE_F32 && m_don->type == GGML_TYPE_F32);
+    GGML_ASSERT(m_own->ne[0] == nkv && m_don->ne[0] == nkv);
+
+    const float * ad = adapter_mode ? (const float *) adapter->data : nullptr;
+    const int64_t mk_off = 0;
+    const int64_t mv_off = Hkv*D*D;
+    const int64_t dyn_off = 2*Hkv*D*D;
+    const bool has_alpha = (flags & 1) != 0;
+
+    std::vector<float> q_raw(D), q_don(D), o_own_acc(D), o_don_acc(D), o_don(D), o_proj(D), tmp(dyn_rank > 0 ? dyn_rank : 1), qn(D), on(D);
+
+    const int64_t n_work = Hq*Sq;
+    for (int64_t iw = params->ith; iw < n_work; iw += params->nth) {
+        const int64_t s  = iw % Sq;
+        const int64_t h  = iw / Sq;
+        const int64_t hk = h / G;
+
+        for (int64_t d = 0; d < D; ++d) {
+            q_raw[d] = *(const float *) ((const char *) q->data + d*q->nb[0] + h*q->nb[1] + s*q->nb[2]);
+        }
+
+        // donor-aligned query
+        if (ad && adapter_mode == 1) {
+            const float * mk = ad + mk_off + hk*D*D;
+            for (int64_t o = 0; o < D; ++o) {
+                float acc = 0.0f;
+                const float * mk_row = mk + o*D;
+                for (int64_t i = 0; i < D; ++i) {
+                    acc += q_raw[i]*mk_row[i];
+                }
+                q_don[o] = acc;
+            }
+        } else {
+            for (int64_t d = 0; d < D; ++d) {
+                q_don[d] = q_raw[d];
+            }
+        }
+
+        if (ad && adapter_mode == 1 && dyn_rank > 0 && gated_dyn) {
+            const float * w1 = ad + dyn_off + 0*Hq*D*dyn_rank + h*D*dyn_rank;
+            const float * w3 = ad + dyn_off + 1*Hq*D*dyn_rank + h*D*dyn_rank;
+            const float * w2 = ad + dyn_off + 2*Hq*D*dyn_rank + h*dyn_rank*D;
+            const float rn = lkv_rmsnorm(q_raw.data(), D);
+            for (int64_t d = 0; d < D; ++d) qn[d] = q_raw[d]*rn;
+            for (int64_t r = 0; r < dyn_rank; ++r) {
+                float a = 0.0f, b = 0.0f;
+                for (int64_t i = 0; i < D; ++i) {
+                    const float x = qn[i];
+                    a += x*w1[i*dyn_rank + r];
+                    b += x*w3[i*dyn_rank + r];
+                }
+                tmp[r] = (a / (1.0f + expf(-a))) * b;
+            }
+            for (int64_t o = 0; o < D; ++o) {
+                float acc = 0.0f;
+                for (int64_t r = 0; r < dyn_rank; ++r) acc += tmp[r]*w2[r*D + o];
+                q_don[o] += acc;
+            }
+        }
+
+        const float ak = has_alpha ? ((const float *) alpha_k->data)[hk] : 0.0f;
+        const float av = has_alpha ? ((const float *) alpha_v->data)[hk] : 0.0f;
+
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            o_own_acc[d] = 0.0f;
+            o_don_acc[d] = 0.0f;
+        }
+
+        const char * k_own_h = (const char *) k_own->data + hk*k_own->nb[1];
+        const char * v_own_h = (const char *) v_own->data + hk*v_own->nb[1];
+        const char * k_don_h = (const char *) k_don->data + hk*k_don->nb[1];
+        const char * v_don_h = (const char *) v_don->data + hk*v_don->nb[1];
+        const float * mo = (const float *) ((const char *) m_own->data + s*m_own->nb[1]);
+        const float * md = (const float *) ((const char *) m_don->data + s*m_don->nb[1]);
+
+        for (int64_t p = 0; p < nkv; ++p) {
+            const bool own_ok = isfinite(mo[p]) && mo[p] > -1e30f;
+            const bool don_ok = isfinite(md[p]) && md[p] > -1e30f;
+            if (!own_ok && !don_ok) {
+                continue;
+            }
+            float s_own = 0.0f, s_don = 0.0f;
+            for (int64_t d = 0; d < D; ++d) {
+                const float ko = lkv_load(k_own_h + p*k_own->nb[2], d, k_own->nb[0], k_own->type);
+                s_own += q_raw[d]*ko;
+                const float kd = lkv_load(k_don_h + p*k_don->nb[2], d, k_don->nb[0], k_don->type);
+                s_don += q_don[d]*kd;
+            }
+            float logit;
+            float wo = 0.0f, wd = 0.0f;
+            if (own_ok && don_ok) {
+                logit = ak*s_own + (1.0f - ak)*s_don;
+                wo = av;
+                wd = 1.0f - av;
+            } else if (own_ok) {
+                logit = s_own;
+                wo = 1.0f;
+            } else {
+                logit = s_don;
+                wd = 1.0f;
+            }
+            logit *= scale;
+
+            const float m_new = fmaxf(m, logit);
+            const float corr = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            const float pwt = expf(logit - m_new);
+            l = l*corr + pwt;
+            m = m_new;
+            for (int64_t d = 0; d < D; ++d) {
+                o_own_acc[d] *= corr;
+                o_don_acc[d] *= corr;
+                if (wo != 0.0f) {
+                    const float vo = lkv_load(v_own_h + p*v_own->nb[2], d, v_own->nb[0], v_own->type);
+                    o_own_acc[d] += pwt*wo*vo;
+                }
+                if (wd != 0.0f) {
+                    const float vd = lkv_load(v_don_h + p*v_don->nb[2], d, v_don->nb[0], v_don->type);
+                    o_don_acc[d] += pwt*wd*vd;
+                }
+            }
+        }
+
+        const float inv_l = (l > 0.0f) ? 1.0f / l : 0.0f;
+        for (int64_t d = 0; d < D; ++d) {
+            o_own_acc[d] *= inv_l;
+            o_don[d] = o_don_acc[d] * inv_l;
+        }
+
+        if (ad && adapter_mode == 1) {
+            const float * mv = ad + mv_off + hk*D*D;
+            for (int64_t o = 0; o < D; ++o) {
+                float acc = 0.0f;
+                for (int64_t i = 0; i < D; ++i) {
+                    acc += o_don[i]*mv[i*D + o];
+                }
+                o_proj[o] = acc;
+            }
+            if (dyn_rank > 0 && !gated_dyn) {
+                const float * dyn_q = ad + dyn_off + h*D*dyn_rank;
+                const float * dyn_o = ad + dyn_off + Hq*D*dyn_rank + h*dyn_rank*D;
+                for (int64_t r = 0; r < dyn_rank; ++r) {
+                    float acc = 0.0f;
+                    for (int64_t i = 0; i < D; ++i) acc += o_don[i]*dyn_q[i*dyn_rank + r];
+                    tmp[r] = acc;
+                }
+                for (int64_t o = 0; o < D; ++o) {
+                    float acc = 0.0f;
+                    for (int64_t r = 0; r < dyn_rank; ++r) acc += tmp[r]*dyn_o[r*D + o];
+                    o_proj[o] += acc;
+                }
+            } else if (dyn_rank > 0 && gated_dyn) {
+                const float * dyno_w1 = ad + dyn_off + 3*Hq*D*dyn_rank + h*D*dyn_rank;
+                const float * dyno_wq = ad + dyn_off + 4*Hq*D*dyn_rank + h*D*dyn_rank;
+                const float * dyno_w2 = ad + dyn_off + 5*Hq*D*dyn_rank + h*dyn_rank*D;
+                const float rn_o = lkv_rmsnorm(o_don.data(), D);
+                const float rn_q = lkv_rmsnorm(q_raw.data(), D);
+                for (int64_t d = 0; d < D; ++d) {
+                    on[d] = o_don[d]*rn_o;
+                    qn[d] = q_raw[d]*rn_q;
+                }
+                for (int64_t r = 0; r < dyn_rank; ++r) {
+                    float a = 0.0f, b = 0.0f;
+                    for (int64_t i = 0; i < D; ++i) {
+                        a += on[i]*dyno_w1[i*dyn_rank + r];
+                        b += qn[i]*dyno_wq[i*dyn_rank + r];
+                    }
+                    tmp[r] = (a / (1.0f + expf(-a))) * b;
+                }
+                for (int64_t o = 0; o < D; ++o) {
+                    float acc = 0.0f;
+                    for (int64_t r = 0; r < dyn_rank; ++r) acc += tmp[r]*dyno_w2[r*D + o];
+                    o_proj[o] += acc;
+                }
+            }
+            for (int64_t d = 0; d < D; ++d) {
+                *(float *) ((char *) dst->data + d*dst->nb[0] + h*dst->nb[1] + s*dst->nb[2]) = o_own_acc[d] + o_proj[d];
+            }
+        } else {
+            for (int64_t d = 0; d < D; ++d) {
+                *(float *) ((char *) dst->data + d*dst->nb[0] + h*dst->nb[1] + s*dst->nb[2]) = o_own_acc[d] + o_don[d];
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -14753,6 +15234,7 @@ static const struct {
     { "ggml_internal_qsa_tail_mask", ggml_compute_forward_internal_qsa_tail_mask },
     { "ggml_internal_qsa_body_mask", ggml_compute_forward_internal_qsa_body_mask },
     { "ggml_internal_top_k_rows",    ggml_compute_forward_top_k_rows            },
+    { "ggml_internal_lastkv_attn",   ggml_compute_forward_internal_lastkv_attn   },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

@@ -2853,6 +2853,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KVARN_WINDOW_CHUNK"));
     add_opt(common_arg(
+        {"--lastkv"},
+        "enable LastKV donor/consumer attention for O(1) KV cache memory",
+        [](common_params & params) {
+            params.lastkv = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lastkv-mode"}, "MODE",
+        "LastKV attention mode: sliding_1c, blend, sliding_1c_blend_1c (default: sliding_1c)",
+        [](common_params & params, const std::string & value) {
+            params.lastkv_mode = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lastkv-chunk-size"}, "N",
+        "LastKV chunk size C in tokens (default: 1024)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("lastkv-chunk-size must be positive");
+            }
+            params.lastkv_chunk_size = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lastkv-sink"}, "N",
+        "LastKV attention sink tokens (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("lastkv-sink must be non-negative");
+            }
+            params.lastkv_sink = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lastkv-donor"}, "N",
+        "LastKV donor layer index (-1 = last layer)",
+        [](common_params & params, int value) {
+            params.lastkv_donor = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--lastkv-alphas"}, "PATH",
+        "safetensors file with LastKV adapters and blend gates",
+        [](common_params & params, const std::string & value) {
+            params.lastkv_alphas = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--kv-tail-tokens"}, "SPEC",
         "exact KV-cache tail: 0, auto, N, positional list, or named group list\n"
         "KVarN always retains an intrinsic 128-token exact suffix\n"

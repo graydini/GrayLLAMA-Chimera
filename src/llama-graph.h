@@ -490,6 +490,8 @@ public:
     ggml_tensor * self_tail_run_desc = nullptr;
 
     ggml_tensor * self_kq_mask_tail = nullptr; // F32/F16 [tail_tokens, n_batch/n_stream, 1, n_stream]
+    ggml_tensor * self_lastkv_own_mask = nullptr; // F32 [n_kv, n_tokens, 1, 1]
+    ggml_tensor * self_lastkv_don_mask = nullptr; // F32 [n_kv, n_tokens, 1, 1]
 
     llm_attn_mask self_attn_mask;
 

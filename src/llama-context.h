@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-lastkv.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -428,6 +429,7 @@ private:
     bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
+    std::unique_ptr<llama_lastkv_state> lastkv;
     llama_adapter_loras_ptr loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
